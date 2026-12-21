@@ -19,8 +19,9 @@ import time
 from collections import deque
 from typing import Any
 
-SERVER_INFO = {"name": "mutforge-mcp", "version": "0.3.0"}
+SERVER_INFO = {"name": "mutforge-mcp", "version": "0.4.0"}
 PROTOCOL_VERSION = "2024-11-05"
+MAX_CANCELLED_IDS = 1024
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -77,29 +78,44 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "mutforge_inspect_sample",
+        "description": "Decode a binary capture field-by-field against a FrameSpec, returning byte offsets, parsed values, and mismatches against auto-repaired length_of/checksum fields.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec_path": {"type": "string", "description": "Path to FrameSpec JSON file"},
+                "sample_path": {"type": "string", "description": "Path to binary sample file"},
+            },
+            "required": ["spec_path", "sample_path"],
+        },
+    },
+    {
         "name": "mutforge_run_fuzz",
         "description": "Run a fail-closed LibFuzzer campaign in an isolated run directory (with fast nonce+hash runtime handshake and run.json manifest) and stream stderr progress notifications.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "binary": {"type": "string", "description": "Path to LibFuzzer binary"},
+                "binary": {"type": "string", "description": "Path to LibFuzzer binary (optional when resume=true)"},
                 "spec_path": {"type": "string", "description": "Optional FrameSpec JSON path"},
                 "time_sec": {"type": "integer", "description": "Campaign duration in seconds (default 15)"},
                 "corpus": {"type": "string", "description": "Optional initial seed corpus directory"},
+                "auto_seed": {"type": "integer", "description": "Optional count of generated initial seeds"},
                 "dict_file": {"type": "string", "description": "Optional LibFuzzer dictionary file"},
                 "jobs": {"type": "integer", "description": "Optional LibFuzzer -jobs value"},
                 "workers": {"type": "integer", "description": "Optional LibFuzzer -workers value"},
                 "rss_limit_mb": {"type": "integer", "description": "Optional LibFuzzer -rss_limit_mb value"},
+                "timeout_per_input": {"type": "integer", "description": "Optional LibFuzzer -timeout value (sec)"},
+                "target_cwd": {"type": "string", "description": "Optional working directory for target execution"},
                 "fuzzer_args": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional extra raw LibFuzzer flags",
                 },
                 "out_dir": {"type": "string", "description": "Working directory for corpus/artifacts/logs"},
+                "resume": {"type": "boolean", "description": "Resume existing run in out_dir using run.json"},
                 "overwrite": {"type": "boolean", "description": "Clear managed corpus/artifacts in out_dir if present"},
                 "filter": {"type": "string", "description": "Optional filename filter for coverage summary"},
             },
-            "required": ["binary"],
         },
     },
     {
@@ -131,6 +147,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional C entry function name for emitted reproducer (default LLVMFuzzerTestOneInput)",
                 },
+                "target_cwd": {"type": "string", "description": "Optional working directory for target binary"},
             },
             "required": ["binary", "crash_input"],
         },
@@ -144,6 +161,7 @@ TOOLS: list[dict[str, Any]] = [
                 "before_binary": {"type": "string", "description": "Path to vulnerable binary"},
                 "after_binary": {"type": "string", "description": "Path to patched binary"},
                 "poc": {"type": "string", "description": "Path to PoC input file"},
+                "target_cwd": {"type": "string", "description": "Optional working directory for target binaries"},
             },
             "required": ["before_binary", "after_binary", "poc"],
         },
@@ -160,8 +178,20 @@ class StdinQueue:
         self._buf = b""
         self.messages: deque[dict[str, Any]] = deque()
         self.protocol_errors: deque[tuple[int, str]] = deque()
-        self.cancelled_ids: set[Any] = set()
+        self.cancelled_ids: deque[Any] = deque(maxlen=MAX_CANCELLED_IDS)
         os.set_blocking(self.fd, False)
+
+    def has_cancelled(self, req_id: Any) -> bool:
+        return req_id is not None and req_id in self.cancelled_ids
+
+    def consume_cancelled(self, req_id: Any) -> bool:
+        if req_id is None:
+            return False
+        try:
+            self.cancelled_ids.remove(req_id)
+            return True
+        except ValueError:
+            return False
 
     def _drain_lines(self) -> None:
         while b"\n" in self._buf:
@@ -178,12 +208,13 @@ class StdinQueue:
                 self.protocol_errors.append((-32600, "Invalid Request: expected JSON object"))
                 continue
             method = msg.get("method")
-            if method == "notifications/cancelled":
+            if msg.get("jsonrpc") == "2.0" and method == "notifications/cancelled":
                 params = msg.get("params")
                 if isinstance(params, dict):
                     cid = params.get("requestId")
-                    if cid is not None:
-                        self.cancelled_ids.add(cid)
+                    if isinstance(cid, (str, int)) and not isinstance(cid, bool):
+                        if cid not in self.cancelled_ids:
+                            self.cancelled_ids.append(cid)
             else:
                 self.messages.append(msg)
 
@@ -246,6 +277,32 @@ def resolve_mutforge_bin() -> str:
     raise FileNotFoundError("mutforge binary not found; set MUTFORGE_BIN or add mutforge to PATH")
 
 
+def compute_fuzz_timeout(args: dict[str, Any]) -> int:
+    """Scale MCP outer timeout with multi-job waves, matching MutForge CLI's wave model."""
+    time_sec = max(1, int(args.get("time_sec", 15)))
+    jobs = max(1, int(args.get("jobs", 1)))
+    workers = max(0, int(args.get("workers", 0)))
+    for raw_flag in args.get("fuzzer_args", []):
+        s = str(raw_flag)
+        if s.startswith("-jobs="):
+            try:
+                parsed = int(s[6:])
+                if parsed >= 1:
+                    jobs = parsed
+            except ValueError:
+                pass
+        elif s.startswith("-workers="):
+            try:
+                parsed = int(s[9:])
+                if parsed >= 1:
+                    workers = parsed
+            except ValueError:
+                pass
+    eff_workers = workers if workers > 0 else 1
+    waves = (jobs + eff_workers - 1) // eff_workers
+    return max(60, waves * time_sec + max(45, waves * 10 + 30))
+
+
 def terminate_process_group_gracefully(proc: subprocess.Popen[bytes]) -> None:
     """Send SIGTERM first so mutforge forwards SIGKILL to its child fuzzer group, then escalate if needed."""
     try:
@@ -270,10 +327,9 @@ def run_cli_streaming(
     req_id: Any = None,
     progress_token: Any = None,
 ) -> tuple[int, str, str, bool]:
-    # Check if a pipelined cancellation ALREADY arrived in the same read batch!
+    # Check if a pipelined cancellation already arrived in the same read batch.
     stdin_q.read_nonblocking()
-    if req_id is not None and req_id in stdin_q.cancelled_ids:
-        stdin_q.cancelled_ids.discard(req_id)
+    if stdin_q.consume_cancelled(req_id):
         return -1, "", "", True
 
     binary = resolve_mutforge_bin()
@@ -298,44 +354,53 @@ def run_cli_streaming(
     deadline = time.monotonic() + timeout
     open_fds = {out_fd, err_fd}
 
-    while open_fds:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            terminate_process_group_gracefully(proc)
-            proc.wait()
-            raise subprocess.TimeoutExpired([binary, *args], timeout)
+    try:
+        while open_fds:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                terminate_process_group_gracefully(proc)
+                proc.wait()
+                raise subprocess.TimeoutExpired([binary, *args], timeout)
 
-        watch = list(open_fds)
-        if not stdin_q.eof:
-            watch.append(stdin_q.fd)
-        ready, _, _ = select.select(watch, [], [], min(0.2, remaining))
+            watch = list(open_fds)
+            if not stdin_q.eof:
+                watch.append(stdin_q.fd)
+            ready, _, _ = select.select(watch, [], [], min(0.2, remaining))
 
-        for fd in ready:
-            if fd == out_fd:
-                chunk = os.read(out_fd, 65536)
-                if not chunk:
-                    open_fds.discard(out_fd)
-                else:
-                    stdout_chunks.append(chunk)
-            elif fd == err_fd:
-                chunk = os.read(err_fd, 65536)
-                if not chunk:
-                    open_fds.discard(err_fd)
-                else:
-                    stderr_chunks.append(chunk)
-                    stderr_line_buf += chunk
-                    while b"\n" in stderr_line_buf:
-                        line, stderr_line_buf = stderr_line_buf.split(b"\n", 1)
-                        text_line = line.decode("utf-8", errors="replace").strip()
-                        if text_line and progress_token is not None:
-                            progress_step += 1
-                            send_progress(progress_token, progress_step, text_line)
-            elif fd == stdin_q.fd:
-                stdin_q.read_nonblocking()
-                if req_id is not None and req_id in stdin_q.cancelled_ids:
-                    stdin_q.cancelled_ids.discard(req_id)
-                    cancelled = True
-                    terminate_process_group_gracefully(proc)
+            for fd in ready:
+                if fd == out_fd:
+                    try:
+                        chunk = os.read(out_fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        open_fds.discard(out_fd)
+                    else:
+                        stdout_chunks.append(chunk)
+                elif fd == err_fd:
+                    try:
+                        chunk = os.read(err_fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        open_fds.discard(err_fd)
+                    else:
+                        stderr_chunks.append(chunk)
+                        stderr_line_buf += chunk
+                        while b"\n" in stderr_line_buf:
+                            line, stderr_line_buf = stderr_line_buf.split(b"\n", 1)
+                            text_line = line.decode("utf-8", errors="replace").strip()
+                            if text_line and progress_token is not None:
+                                progress_step += 1
+                                send_progress(progress_token, progress_step, text_line)
+                elif fd == stdin_q.fd:
+                    stdin_q.read_nonblocking()
+                    if stdin_q.consume_cancelled(req_id):
+                        cancelled = True
+                        terminate_process_group_gracefully(proc)
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
 
     rc = proc.wait()
     return (
@@ -378,15 +443,23 @@ def dispatch_tool(
         cli_args = ["validate", args["spec_path"]]
         for sample in args.get("samples", []):
             cli_args += ["--sample", str(sample)]
+    elif name == "mutforge_inspect_sample":
+        cli_args = ["inspect", args["spec_path"], args["sample_path"], "--json"]
     elif name == "mutforge_run_fuzz":
-        cli_args = ["fuzz", args["binary"]]
+        cli_args = ["fuzz"]
+        if args.get("binary"):
+            cli_args.append(str(args["binary"]))
+        elif not args.get("resume"):
+            raise KeyError("binary")
         if args.get("spec_path"):
             cli_args += ["--spec", str(args["spec_path"])]
         time_sec = int(args.get("time_sec", 15))
         cli_args += ["--time", str(time_sec)]
-        timeout = max(60, time_sec + 45)
+        timeout = compute_fuzz_timeout(args)
         if args.get("corpus"):
             cli_args += ["--corpus", str(args["corpus"])]
+        if "auto_seed" in args:
+            cli_args += ["--auto-seed", str(int(args["auto_seed"]))]
         if args.get("dict_file"):
             cli_args += ["--dict", str(args["dict_file"])]
         if "jobs" in args:
@@ -395,10 +468,16 @@ def dispatch_tool(
             cli_args += ["--workers", str(int(args["workers"]))]
         if "rss_limit_mb" in args:
             cli_args += ["--rss-limit-mb", str(int(args["rss_limit_mb"]))]
+        if "timeout_per_input" in args:
+            cli_args += ["--timeout-per-input", str(int(args["timeout_per_input"]))]
+        if args.get("target_cwd"):
+            cli_args += ["--target-cwd", str(args["target_cwd"])]
         for flag in args.get("fuzzer_args", []):
             cli_args += ["--fuzzer-arg", str(flag)]
         if args.get("out_dir"):
             cli_args += ["--out", str(args["out_dir"])]
+        if args.get("resume"):
+            cli_args += ["--resume"]
         if args.get("overwrite"):
             cli_args += ["--overwrite"]
         if args.get("filter"):
@@ -419,6 +498,8 @@ def dispatch_tool(
             cli_args += ["--emit-repro", str(args["emit_repro_c"])]
         if args.get("target_fn"):
             cli_args += ["--target-fn", str(args["target_fn"])]
+        if args.get("target_cwd"):
+            cli_args += ["--target-cwd", str(args["target_cwd"])]
     elif name == "mutforge_verify_patch":
         cli_args = [
             "verify-patch",
@@ -429,6 +510,8 @@ def dispatch_tool(
             "--poc",
             args["poc"],
         ]
+        if args.get("target_cwd"):
+            cli_args += ["--target-cwd", str(args["target_cwd"])]
     else:
         return {"isError": True, "content": [{"type": "text", "text": f"Unknown tool: {name}"}]}
 
@@ -456,8 +539,15 @@ def dispatch_tool(
 
 
 def handle_message(msg: dict[str, Any], stdin_q: StdinQueue) -> dict[str, Any] | None:
+    has_id = "id" in msg
     req_id = msg.get("id")
-    if req_id is not None and not isinstance(req_id, (str, int)):
+    if msg.get("jsonrpc") != "2.0":
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'"},
+        }
+    if req_id is not None and (isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
         return {
             "jsonrpc": "2.0",
             "id": None,
@@ -527,7 +617,7 @@ def handle_message(msg: dict[str, Any], stdin_q: StdinQueue) -> dict[str, Any] |
                 "id": req_id,
                 "result": {"isError": True, "content": [{"type": "text", "text": str(exc)}]},
             }
-    if req_id is None:
+    if not has_id:
         return None
     return {
         "jsonrpc": "2.0",
