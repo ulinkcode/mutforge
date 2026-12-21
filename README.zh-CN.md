@@ -4,18 +4,18 @@
 
 [English](README.md) | 简体中文
 
-零第三方依赖的 C++20 结构感知变异器、覆盖率卡点分支分析器与崩溃验真工具，面向 LibFuzzer（附带 AFL++ C ABI 共享库原型与 stdio MCP 服务）。
+零第三方依赖的 C++20 结构感知变异器、覆盖率卡点分支分析器与崩溃验真工具，面向 LibFuzzer 与 AFL++（附带 stdio MCP 服务）。
 
 ## 简介
 
-MutForge 通过声明式 JSON（[FrameSpec 参考文档](docs/framespec.md)）描述二进制协议帧结构（`const_bytes`、`uint`、`bitfield`、`bytes`、`length_of`、`checksum`、`tlv_list`、`chunk_list`、`switch`），在原生 C++20 变异热路径中自动维护长度、位域与校验和（`crc32_ieee`、`crc16_modbus`、`adler32`、`sum16`、`inet_csum16`、`xor8`）。
+MutForge 通过声明式 JSON（[FrameSpec 参考文档](docs/framespec.md)）描述二进制协议帧或多帧流结构（`const_bytes`、`uint`、`varint`、`bitfield`、`bytes`、`cstring`、`length_of`、`count_of`、`checksum`、`tlv_list`、`chunk_list`、`switch`、`repeat`、`struct`、`$defs`/`ref`），在原生 C++20 变异热路径中自动维护长度（定长/变长）、条目计数、位域与校验和（`crc32_ieee`、`crc16_modbus`、`adler32`、`sum16`、`inet_csum16`、`xor8`）。
 
 核心组件：
-- `mutforge::fuzzer_rt` — 静态库，导出 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`（`MUTFORGE_SPEC` 无效时进程启动即 fail-closed 退出，并写入按 PID 隔离的原子握手标记供 `fuzz --spec` / `bench` 校验）
-- `mutforge::core` / `mutforge::engine` — 可复用的 C++20 SDK，涵盖 FrameSpec 解析、线格式编解码、变异、覆盖率卡点分析与 ASan/UBSan/MSan/TSan/LSan/信号崩溃验真
-- `libmutforge_afl.so` — AFL++ 自定义变异 C ABI 原型（通过 `tests/test_afl_bridge.cpp` 做 `dlopen` ABI 单测，CI 未运行端到端 `afl-fuzz`）
-- `mutforge` CLI — `extract`、`draft`、`validate`、`inspect`、`seed`、`fuzz`、`frontier`、`prove`、`verify-patch`、`bench`
-- `mcp/mutforge_mcp.py` — 仅依赖 Python 标准库的 stdio MCP 服务（封装 8 个 CLI 工具，支持 `notifications/progress` 流式进度与无竞态 `notifications/cancelled` 取消）
+- `mutforge::fuzzer_rt` — 静态库，导出 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`（`MUTFORGE_SPEC` 无效时进程启动即 fail-closed 退出，并写入按 PID 隔离的原子 SHA-256 握手标记供 `fuzz --spec` / `bench` 校验）
+- `mutforge::core` / `mutforge::engine` — 可复用的 C++20 SDK，涵盖 FrameSpec 解析、线格式编解码、递归结构变异/交叉、字典注入、覆盖率卡点分析（含阻塞类型提示与字面量提取）与 ASan/UBSan/MSan/TSan/LSan/信号崩溃验真
+- `libmutforge_afl.so` — AFL++ 自定义变异 C ABI 共享库（导出 `afl_custom_init`、`afl_custom_fuzz`、`afl_custom_havoc_mutation_probability`、`afl_custom_havoc_mutation`、`afl_custom_post_process`、`afl_custom_deinit`），支持原子 SHA-256 握手与快速 `repair()`，并集成于 `mutforge fuzz --engine aflpp`
+- `mutforge` CLI — `init`、`extract`、`draft`、`dict`、`validate`、`inspect`、`seed`、`fuzz`、`frontier`、`prove`、`verify-patch`、`bench`
+- `mcp/mutforge_mcp.py` — 仅依赖 Python 标准库的 stdio MCP 服务（封装 10 个 CLI 工具，支持 `notifications/progress` 流式进度与无竞态 `notifications/cancelled` 取消）
 
 无第三方 C++/Python 依赖。详见 [docs/framespec.md](docs/framespec.md)、[docs/framespec.schema.json](docs/framespec.schema.json) 和 [docs/architecture.md](docs/architecture.md)。
 
@@ -58,18 +58,19 @@ cmake --install build --prefix /usr/local
 
 ### 编写与调试 FrameSpec
 
-从 C/C++ 源码生成协议草稿，对照真实抓包做严格校验与逐字段解码排错：
+一键初始化双模靶标工程，提取字典，批量校验真实抓包并逐字段解码/修复报文：
 
 ```bash
-# 提取 Clang AST 摘要（函数/结构体/枚举 IR）
+# 初始化包含 spec、双模 LibFuzzer/AFL++ harness 与 CMakeLists 的工程
+./build/mutforge init --name my_proto -o /tmp/my_proto_fuzz --source targets/demo_proto/demo_proto.c --struct DemoFrameHeader
+
+# 提取 Clang AST 摘要与 .dict 字典
 ./build/mutforge extract targets/demo_proto/demo_proto.c --symbol demo_proto_parse
+./build/mutforge dict targets/demo_proto/demo_proto.c -o /tmp/my_proto.dict
 
-# 按 C 结构体生成可编辑 FrameSpec 草稿
-./build/mutforge draft targets/demo_proto/demo_proto.c --struct DemoFrameHeader -o my.spec.json
-
-# 生成合法样本，执行严格校验并逐字段解码查看偏移/值/校验和
-./build/mutforge seed targets/demo_proto/demo_proto.spec.json -o /tmp/demo_seeds --count 1
-./build/mutforge validate targets/demo_proto/demo_proto.spec.json --sample /tmp/demo_seeds/seed_00000.bin
+# 生成样本、按目录批量严格校验（含失败聚类）并解码/修复单帧
+./build/mutforge seed targets/demo_proto/demo_proto.spec.json -o /tmp/demo_seeds --count 4
+./build/mutforge validate targets/demo_proto/demo_proto.spec.json --sample-dir /tmp/demo_seeds
 ./build/mutforge inspect targets/demo_proto/demo_proto.spec.json /tmp/demo_seeds/seed_00000.bin
 ```
 
@@ -78,7 +79,7 @@ cmake --install build --prefix /usr/local
 通过 `find_package(mutforge)` 链接 `mutforge::fuzzer_rt`，无需修改 `LLVMFuzzerTestOneInput`：
 
 ```cmake
-find_package(mutforge REQUIRED)
+find_package(mutforge 0.5 REQUIRED)
 target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
 ```
 
@@ -86,9 +87,20 @@ target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
 MUTFORGE_SPEC=examples/png.spec.json ./my_fuzzer corpus/
 ```
 
-默认变异配置会主动注入少量异常帧以覆盖解析器错误处理路径：`MUTFORGE_BAD_LENGTH_PCT=3`、`MUTFORGE_BAD_CHECKSUM_PCT=3`、`MUTFORGE_RAW_FALLBACK_PCT=5`。若需严格只生成完全修复的合法帧，可将上述环境变量设为 `0`。
+默认变异配置会主动注入少量异常帧以覆盖解析器错误处理路径：`MUTFORGE_BAD_LENGTH_PCT=3`、`MUTFORGE_BAD_CHECKSUM_PCT=3`、`MUTFORGE_RAW_FALLBACK_PCT=5`。若需严格只生成完全修复的合法帧，可将上述环境变量设为 `0`。可选 `MUTFORGE_DICT=/path/to/proto.dict` 可向 `bytes`/`cstring`/TLV 字段注入字典 token。
 
-### AFL++（C ABI 原型）
+### AFL++ 集成
+
+推荐直接通过统一 CLI 启动（自动管理 `AFL_CUSTOM_MUTATOR_LIBRARY`、自动生成初始种子、校验 SHA-256 握手、解析 `fuzzer_stats` 与崩溃去重）：
+
+```bash
+AFL_USE_ASAN=1 AFL_USE_UBSAN=1 afl-clang-fast++ -DMUTFORGE_AFL_STANDALONE \
+  -std=c++20 targets/demo_proto/fuzz_demo.cpp targets/demo_proto/demo_proto.c -o demo_afl
+./build/mutforge fuzz ./demo_afl --engine aflpp \
+  --spec targets/demo_proto/demo_proto.spec.json --time 30
+```
+
+也可手动加载 `libmutforge_afl.so`：
 
 ```bash
 AFL_CUSTOM_MUTATOR_LIBRARY=./build/libmutforge_afl.so \
@@ -138,7 +150,7 @@ CRASH=$(find ./bench_demo/mutforge/artifacts -type f | head -n 1)
 }
 ```
 
-提供工具：`mutforge_extract_ir`、`mutforge_draft_spec`、`mutforge_validate_spec`、`mutforge_inspect_sample`、`mutforge_run_fuzz`、`mutforge_stuck_branches`、`mutforge_prove_crash`、`mutforge_verify_patch`。
+提供工具：`mutforge_extract_ir`、`mutforge_draft_spec`、`mutforge_extract_dict`、`mutforge_validate_spec`、`mutforge_inspect_sample`、`mutforge_repair_sample`、`mutforge_run_fuzz`、`mutforge_stuck_branches`、`mutforge_prove_crash`、`mutforge_verify_patch`。
 
 ## 实测数据
 
@@ -186,12 +198,14 @@ LibFuzzer 触发首个崩溃后会提前终止且 ASan 退出前未刷新 `.prof
 
 - [examples/png.spec.json](examples/png.spec.json) — PNG（`IHDR` + 逐块 CRC32 的 `chunk_list` + `IEND`）
 - [examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json) — Modbus RTU（功能码 `switch` + 小端 `crc16_modbus`）
+- [examples/modbus_tcp.spec.json](examples/modbus_tcp.spec.json) — Modbus TCP 多帧 MBAP + PDU 流（`repeat` + `length_of` + `switch`）
+- [examples/mqtt.spec.json](examples/mqtt.spec.json) — MQTT v3.1.1 多包会话流（`repeat` + `length_of` `encoding: "mqtt"` + `switch`）
+- [examples/dns.spec.json](examples/dns.spec.json) — RFC 1035 DNS（`$defs` + `count_of` + `repeat` 问答记录与 RDATA 长度绑定；暂未建模压缩指针）
 - [examples/uds.spec.json](examples/uds.spec.json) — ISO 14229 UDS（车联网诊断服务 `switch`）
 - [examples/icmp.spec.json](examples/icmp.spec.json) — ICMPv4（自覆盖 `inet_csum16` + 类型 `switch`）
 - [examples/coap.spec.json](examples/coap.spec.json) — RFC 7252 CoAP UDP（`bitfield` 与 `tkl` 长度绑定）
 - [examples/someip.spec.json](examples/someip.spec.json) — AUTOSAR SOME/IP 报文头骨架
 - [examples/doip.spec.json](examples/doip.spec.json) — ISO 13400 DoIP 帧
-- [examples/dns.spec.json](examples/dns.spec.json) — RFC 1035 DNS **协议头骨架**（12 字节头与 16-bit `bitfield` 标志位；域名与 RR section 保留为不透明 `bytes`）
 - [examples/zlib.spec.json](examples/zlib.spec.json) — RFC 1950 zlib **封装骨架**（头部与 `adler32`；deflate 比特流保留为不透明 `bytes`）
 
 ## 协议

@@ -4,18 +4,18 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Zero-dependency C++20 structure-aware mutator, coverage frontier analyzer, and crash prover for LibFuzzer (with an AFL++ C ABI shared library and stdio MCP server).
+Zero-dependency C++20 structure-aware mutator, coverage frontier analyzer, and crash prover for LibFuzzer and AFL++ (with a stdio MCP server).
 
 ## Overview
 
-MutForge loads a declarative JSON [FrameSpec](docs/framespec.md) (`const_bytes`, `uint`, `bitfield`, `bytes`, `length_of`, `checksum`, `tlv_list`, `chunk_list`, `switch`) and repairs lengths, bitfields, and checksums (`crc32_ieee`, `crc16_modbus`, `adler32`, `sum16`, `inet_csum16`, `xor8`) in native C++20 on every mutation.
+MutForge loads a declarative JSON [FrameSpec](docs/framespec.md) (`const_bytes`, `uint`, `varint`, `bitfield`, `bytes`, `cstring`, `length_of`, `count_of`, `checksum`, `tlv_list`, `chunk_list`, `switch`, `repeat`, `struct`, `$defs`/`ref`) and repairs lengths (fixed or varint), item counts, bitfields, and checksums (`crc32_ieee`, `crc16_modbus`, `adler32`, `sum16`, `inet_csum16`, `xor8`) in native C++20 on every mutation.
 
 Components:
-- `mutforge::fuzzer_rt` — static library exporting `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver` (fails closed at startup if `MUTFORGE_SPEC` cannot be loaded, and writes a per-PID atomic handshake verified by `fuzz --spec` and `bench`)
-- `mutforge::core` / `mutforge::engine` — reusable C++20 SDK for FrameSpec parsing, wire serialization, mutation, `llvm-cov` frontier analysis, and ASan/UBSan/MSan/TSan/LSan/signal crash proving
-- `libmutforge_afl.so` — AFL++ custom mutator C ABI prototype (`afl_custom_init`, `afl_custom_fuzz`, `afl_custom_post_process`, `afl_custom_deinit`; verified via `dlopen` ABI tests in `tests/test_afl_bridge.cpp`, end-to-end `afl-fuzz` is not run in CI)
-- `mutforge` CLI — `extract`, `draft`, `validate`, `inspect`, `seed`, `fuzz`, `frontier`, `prove`, `verify-patch`, `bench`
-- `mcp/mutforge_mcp.py` — stdlib-only stdio MCP server exposing 8 CLI workflows, with streaming `notifications/progress` and race-free `notifications/cancelled`
+- `mutforge::fuzzer_rt` — static library exporting `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver` (fails closed at startup if `MUTFORGE_SPEC` cannot be loaded, and writes a per-PID atomic SHA-256 handshake verified by `fuzz --spec` and `bench`)
+- `mutforge::core` / `mutforge::engine` — reusable C++20 SDK for FrameSpec parsing, wire serialization, recursive structural mutation/crossover, dictionary injection, `llvm-cov` frontier analysis (with blocker hints), and ASan/UBSan/MSan/TSan/LSan/signal crash proving
+- `libmutforge_afl.so` — AFL++ custom mutator C ABI (`afl_custom_init`, `afl_custom_fuzz`, `afl_custom_havoc_mutation_probability`, `afl_custom_havoc_mutation`, `afl_custom_post_process`, `afl_custom_deinit`) with shared atomic SHA-256 handshake and fast `repair()`, integrated via `mutforge fuzz --engine aflpp`
+- `mutforge` CLI — `init`, `extract`, `draft`, `dict`, `validate`, `inspect`, `seed`, `fuzz`, `frontier`, `prove`, `verify-patch`, `bench`
+- `mcp/mutforge_mcp.py` — stdlib-only stdio MCP server exposing 10 CLI workflows, with streaming `notifications/progress` and race-free `notifications/cancelled`
 
 No external C++ or Python dependencies. See [docs/framespec.md](docs/framespec.md), [docs/framespec.schema.json](docs/framespec.schema.json), and [docs/architecture.md](docs/architecture.md).
 
@@ -58,18 +58,19 @@ cmake --install build --prefix /usr/local
 
 ### Authoring and Debugging a FrameSpec
 
-Scaffold a skeleton from C/C++ source, validate it against real packet captures, and inspect field-by-field decoding:
+Scaffold a full dual-mode target project or a spec skeleton from C/C++ source, extract a dictionary, batch-validate real captures, and inspect/repair frames:
 
 ```bash
-# Inspect Clang AST IR (functions, structs, enums)
+# Scaffold a ready-to-build LibFuzzer + AFL++ project
+./build/mutforge init --name my_proto -o /tmp/my_proto_fuzz --source targets/demo_proto/demo_proto.c --struct DemoFrameHeader
+
+# Inspect Clang AST IR (functions, structs, enums) and extract a .dict file
 ./build/mutforge extract targets/demo_proto/demo_proto.c --symbol demo_proto_parse
+./build/mutforge dict targets/demo_proto/demo_proto.c -o /tmp/my_proto.dict
 
-# Scaffold an editable FrameSpec from a C struct
-./build/mutforge draft targets/demo_proto/demo_proto.c --struct DemoFrameHeader -o my.spec.json
-
-# Generate a sample, validate constraints + checksums, and inspect every decoded field
-./build/mutforge seed targets/demo_proto/demo_proto.spec.json -o /tmp/demo_seeds --count 1
-./build/mutforge validate targets/demo_proto/demo_proto.spec.json --sample /tmp/demo_seeds/seed_00000.bin
+# Generate samples, batch-validate with failure clustering, and inspect/repair a capture
+./build/mutforge seed targets/demo_proto/demo_proto.spec.json -o /tmp/demo_seeds --count 4
+./build/mutforge validate targets/demo_proto/demo_proto.spec.json --sample-dir /tmp/demo_seeds
 ./build/mutforge inspect targets/demo_proto/demo_proto.spec.json /tmp/demo_seeds/seed_00000.bin
 ```
 
@@ -78,7 +79,7 @@ Scaffold a skeleton from C/C++ source, validate it against real packet captures,
 Link `mutforge::fuzzer_rt` without modifying `LLVMFuzzerTestOneInput`:
 
 ```cmake
-find_package(mutforge REQUIRED)
+find_package(mutforge 0.5 REQUIRED)
 target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
 ```
 
@@ -86,9 +87,20 @@ target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
 MUTFORGE_SPEC=examples/png.spec.json ./my_fuzzer corpus/
 ```
 
-By default, the mutator injects a small rate of malformed frames to exercise error-handling paths: `MUTFORGE_BAD_LENGTH_PCT=3`, `MUTFORGE_BAD_CHECKSUM_PCT=3`, and `MUTFORGE_RAW_FALLBACK_PCT=5`. Set any of these environment variables to `0` for strictly repaired frames only.
+By default, the mutator injects a small rate of malformed frames to exercise error-handling paths: `MUTFORGE_BAD_LENGTH_PCT=3`, `MUTFORGE_BAD_CHECKSUM_PCT=3`, and `MUTFORGE_RAW_FALLBACK_PCT=5`. Set any of these environment variables to `0` for strictly repaired frames only. Optional `MUTFORGE_DICT=/path/to/proto.dict` enables dictionary token injection into `bytes`/`cstring`/TLV fields.
 
-### AFL++ (C ABI prototype)
+### AFL++ Integration
+
+Run directly through the unified CLI (handles `AFL_CUSTOM_MUTATOR_LIBRARY`, auto-seeding, SHA-256 handshake verification, `fuzzer_stats`, and crash triage):
+
+```bash
+AFL_USE_ASAN=1 AFL_USE_UBSAN=1 afl-clang-fast++ -DMUTFORGE_AFL_STANDALONE \
+  -std=c++20 targets/demo_proto/fuzz_demo.cpp targets/demo_proto/demo_proto.c -o demo_afl
+./build/mutforge fuzz ./demo_afl --engine aflpp \
+  --spec targets/demo_proto/demo_proto.spec.json --time 30
+```
+
+Or load `libmutforge_afl.so` manually:
 
 ```bash
 AFL_CUSTOM_MUTATOR_LIBRARY=./build/libmutforge_afl.so \
@@ -138,7 +150,7 @@ CRASH=$(find ./bench_demo/mutforge/artifacts -type f | head -n 1)
 }
 ```
 
-Tools: `mutforge_extract_ir`, `mutforge_draft_spec`, `mutforge_validate_spec`, `mutforge_inspect_sample`, `mutforge_run_fuzz`, `mutforge_stuck_branches`, `mutforge_prove_crash`, `mutforge_verify_patch`.
+Tools: `mutforge_extract_ir`, `mutforge_draft_spec`, `mutforge_extract_dict`, `mutforge_validate_spec`, `mutforge_inspect_sample`, `mutforge_repair_sample`, `mutforge_run_fuzz`, `mutforge_stuck_branches`, `mutforge_prove_crash`, `mutforge_verify_patch`.
 
 ## Benchmarks
 
@@ -186,12 +198,14 @@ For thin unchecksummed headers like CoAP UDP, byte-level LibFuzzer already penet
 
 - [examples/png.spec.json](examples/png.spec.json) — PNG (`IHDR` + `chunk_list` with per-chunk CRC32 + `IEND`)
 - [examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json) — Modbus RTU (`switch` over function codes + LE `crc16_modbus`)
+- [examples/modbus_tcp.spec.json](examples/modbus_tcp.spec.json) — Modbus TCP multi-frame MBAP + PDU session (`repeat` + `length_of` + `switch`)
+- [examples/mqtt.spec.json](examples/mqtt.spec.json) — MQTT v3.1.1 multi-packet stream (`repeat` + `length_of` `encoding: "mqtt"` + `switch`)
+- [examples/dns.spec.json](examples/dns.spec.json) — RFC 1035 DNS (`$defs` + `count_of` + `repeat` questions/answers + RDATA length binding; compression pointers not modeled)
 - [examples/uds.spec.json](examples/uds.spec.json) — ISO 14229 UDS (`switch` over automotive diagnostic service IDs)
 - [examples/icmp.spec.json](examples/icmp.spec.json) — ICMPv4 (self-covering `inet_csum16` + `switch` on type)
 - [examples/coap.spec.json](examples/coap.spec.json) — RFC 7252 CoAP UDP (`bitfield` with `tkl` length binding)
 - [examples/someip.spec.json](examples/someip.spec.json) — AUTOSAR SOME/IP header skeleton
 - [examples/doip.spec.json](examples/doip.spec.json) — ISO 13400 DoIP frame
-- [examples/dns.spec.json](examples/dns.spec.json) — RFC 1035 DNS **header skeleton** (12-byte header & 16-bit `bitfield` flags; question/RR sections kept as opaque `bytes`)
 - [examples/zlib.spec.json](examples/zlib.spec.json) — RFC 1950 zlib **envelope skeleton** (header + `adler32`; deflate bitstream kept as opaque `bytes`)
 
 ## License

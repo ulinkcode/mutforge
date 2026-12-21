@@ -69,10 +69,12 @@ def main() -> int:
     # 2. tools/list
     r2 = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
     tool_names = [t["name"] for t in r2["result"]["tools"]]
-    assert len(tool_names) == 8, tool_names
+    assert len(tool_names) == 10, tool_names
     assert "mutforge_extract_ir" in tool_names
     assert "mutforge_draft_spec" in tool_names
+    assert "mutforge_extract_dict" in tool_names
     assert "mutforge_inspect_sample" in tool_names
+    assert "mutforge_repair_sample" in tool_names
     assert "mutforge_verify_patch" in tool_names
     checks += 1
 
@@ -91,7 +93,7 @@ def main() -> int:
     assert payload3["roundtrip_seeds_verified"] == 16
     checks += 1
 
-    # 3b. tools/call -> mutforge_inspect_sample
+    # 3b. tools/call -> mutforge_inspect_sample + mutforge_repair_sample + mutforge_extract_dict
     with tempfile.TemporaryDirectory(prefix="mutforge_mcp_inspect_") as insp_tmp:
         seed_dir = Path(insp_tmp) / "seeds"
         subprocess.run([str(mutforge_bin), "seed", str(demo_spec), "-o", str(seed_dir), "--count", "1"], check=True)
@@ -107,6 +109,40 @@ def main() -> int:
         assert not r3b["result"]["isError"], r3b
         payload3b = json.loads(r3b["result"]["content"][0]["text"])
         assert payload3b["parsed"] is True and payload3b["strict_valid"] is True, payload3b
+
+        bad_path = Path(insp_tmp) / "bad.bin"
+        fixed_path = Path(insp_tmp) / "fixed.bin"
+        raw = bytearray((seed_dir / "seed_00000.bin").read_bytes())
+        raw[-1] ^= 0xFF
+        bad_path.write_bytes(raw)
+        r3c = rpc({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "mutforge_repair_sample",
+                "arguments": {
+                    "spec_path": str(demo_spec),
+                    "sample_path": str(bad_path),
+                    "out_path": str(fixed_path),
+                },
+            },
+        })
+        assert not r3c["result"]["isError"], r3c
+        payload3c = json.loads(r3c["result"]["content"][0]["text"])
+        assert payload3c["repaired"] is True and fixed_path.is_file(), payload3c
+
+        r3d = rpc({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {
+                "name": "mutforge_extract_dict",
+                "arguments": {"sources": [str(demo_c)], "max_tokens": 16},
+            },
+        })
+        assert not r3d["result"]["isError"], r3d
+        assert "tok_001=" in r3d["result"]["content"][0]["text"]
         checks += 1
 
     # 4. tools/call -> mutforge_extract_ir
@@ -326,7 +362,7 @@ def main() -> int:
         assert err_msg["error"]["code"] == -32600, err_msg
     # Confirm server is still alive and responsive after malformed inputs.
     r_alive = rpc({"jsonrpc": "2.0", "id": 101, "method": "tools/list", "params": {}})
-    assert len(r_alive["result"]["tools"]) == 8
+    assert len(r_alive["result"]["tools"]) == 10
     # Explicit "id": null on unknown method must return JSON-RPC -32601 (unlike a notification without "id").
     proc.stdin.write('{"jsonrpc":"2.0","id":null,"method":"unknown/method"}\n')
     proc.stdin.flush()
@@ -345,7 +381,7 @@ def main() -> int:
     )
     proc.stdin.flush()
     r_alive2 = rpc({"jsonrpc": "2.0", "id": 102, "method": "tools/list", "params": {}})
-    assert len(r_alive2["result"]["tools"]) == 8
+    assert len(r_alive2["result"]["tools"]) == 10
     checks += 1
 
     # 11. Unit check: multi-job wave timeout scales above single-job time_sec

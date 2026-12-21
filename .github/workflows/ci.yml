@@ -58,6 +58,10 @@ jobs:
           ! setarch x86_64 -R ./build/mutforge verify-patch --before /bin/false --after /bin/true --poc /tmp/mf_ci_input.bin
           setarch x86_64 -R ./build/mutforge draft targets/demo_proto/demo_proto.c --struct DemoFrameHeader -o /tmp/mf_ci_draft.spec.json
           setarch x86_64 -R ./build/mutforge validate /tmp/mf_ci_draft.spec.json
+          setarch x86_64 -R ./build/mutforge dict targets/demo_proto/demo_proto.c -o /tmp/mf_ci.dict
+          test -s /tmp/mf_ci.dict
+          setarch x86_64 -R ./build/mutforge init --name ci_proto -o /tmp/mf_ci_init
+          setarch x86_64 -R ./build/mutforge validate /tmp/mf_ci_init/ci_proto.spec.json
 
       - name: Run demo_proto end-to-end benchmark and patch verification
         run: |
@@ -101,7 +105,7 @@ jobs:
           cmake --build build-gcc -j"$(nproc)"
           ctest --test-dir build-gcc --output-on-failure
           ./build-gcc/mutforge_mutator_microbench --iterations 10000 > /tmp/microbench.json
-          python3 -c "import json; d=json.load(open('/tmp/microbench.json')); assert len(d['cases'])==3"
+          python3 -c "import json; d=json.load(open('/tmp/microbench.json')); assert len(d['cases'])==5"
           cmake --install build-gcc --prefix /tmp/mf_install
 
       - name: Verify downstream find_package(mutforge) SDK (core + fuzzer_rt + combined ODR check)
@@ -113,7 +117,7 @@ jobs:
           cat > /tmp/mf_consumer/CMakeLists.txt << 'EOF'
           cmake_minimum_required(VERSION 3.20)
           project(consumer LANGUAGES CXX)
-          find_package(mutforge 0.4 REQUIRED)
+          find_package(mutforge 0.5 REQUIRED)
           add_executable(consumer_rt main_rt.cpp)
           target_link_libraries(consumer_rt PRIVATE mutforge::fuzzer_rt)
           add_executable(consumer_core main_core.cpp)
@@ -172,3 +176,38 @@ jobs:
 
       - name: Run quickstart smoke
         run: docker run --rm -e MUTFORGE_QUICKSTART_SECONDS=2 mutforge-libmodbus
+
+  aflpp-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install AFL++, Clang, Ninja, CMake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y afl++ clang llvm ninja-build cmake python3
+
+      - name: Build MutForge CLI and libmutforge_afl.so (Release)
+        run: |
+          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMUTFORGE_BUILD_DEMO_FUZZERS=OFF \
+            -DMUTFORGE_BUILD_TESTS=ON
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+      - name: Build demo_proto for AFL++ and run end-to-end fuzz + prove
+        run: |
+          AFL_USE_ASAN=1 AFL_USE_UBSAN=1 afl-clang-fast -c targets/demo_proto/demo_proto.c -o /tmp/demo_proto_afl.o -g -O1
+          AFL_USE_ASAN=1 AFL_USE_UBSAN=1 afl-clang-fast++ -DMUTFORGE_AFL_STANDALONE -std=c++20 \
+            targets/demo_proto/fuzz_demo.cpp /tmp/demo_proto_afl.o -o /tmp/demo_afl_target -g -O1
+          setarch x86_64 -R ./build/mutforge fuzz /tmp/demo_afl_target \
+            --engine aflpp \
+            --spec targets/demo_proto/demo_proto.spec.json \
+            --time 15 \
+            --out /tmp/mf_ci_afl | tee /tmp/mf_ci_afl.json
+          python3 -c "import json; d=json.load(open('/tmp/mf_ci_afl.json')); assert d['engine']=='aflpp' and d['runtime_verified'] is True and d['total_runs']>0"
+          CRASH=$(python3 -c "import json; print(json.load(open('/tmp/mf_ci_afl.json'))['first_crash'])")
+          if [ -n "$CRASH" ]; then
+            setarch x86_64 -R ./build/mutforge prove --binary /tmp/demo_afl_target --crash "$CRASH"
+          fi

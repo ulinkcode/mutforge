@@ -19,7 +19,7 @@ import time
 from collections import deque
 from typing import Any
 
-SERVER_INFO = {"name": "mutforge-mcp", "version": "0.4.0"}
+SERVER_INFO = {"name": "mutforge-mcp", "version": "0.5.0"}
 PROTOCOL_VERSION = "2024-11-05"
 MAX_CANCELLED_IDS = 1024
 
@@ -62,8 +62,25 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "mutforge_extract_dict",
+        "description": "Extract magic bytes, string literals, and multi-byte hex/fourCC constants from C/C++ sources (and optional frontier JSON) into a LibFuzzer/AFL++ .dict file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sources": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "C/C++ source files to scan",
+                },
+                "frontier_json": {"type": "string", "description": "Optional frontier JSON to prioritize stuck-branch literals"},
+                "out_path": {"type": "string", "description": "Optional output .dict file path"},
+                "max_tokens": {"type": "integer", "description": "Maximum tokens to emit (default 256)"},
+            },
+        },
+    },
+    {
         "name": "mutforge_validate_spec",
-        "description": "Strictly validate a FrameSpec JSON (rejects unknown keys, out-of-range values, and impossible min sizes), verify 16 self-roundtrip seeds, and strictly validate optional binary sample files (checking all constraints, lengths, checksums, and exact round-trip equality).",
+        "description": "Strictly validate a FrameSpec JSON (rejects unknown keys, out-of-range values, and impossible min sizes), verify 16 self-roundtrip seeds, and strictly validate optional binary sample files or directories with failure clustering.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -73,13 +90,14 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional real binary capture files to strictly validate against the spec",
                 },
+                "sample_dir": {"type": "string", "description": "Optional directory of binary captures to validate with failure clustering"},
             },
             "required": ["spec_path"],
         },
     },
     {
         "name": "mutforge_inspect_sample",
-        "description": "Decode a binary capture field-by-field against a FrameSpec, returning byte offsets, parsed values, and mismatches against auto-repaired length_of/checksum fields.",
+        "description": "Decode a binary capture field-by-field against a FrameSpec, returning byte offsets, parsed values, and mismatches against auto-repaired length_of/count_of/checksum fields.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -90,21 +108,41 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "mutforge_run_fuzz",
-        "description": "Run a fail-closed LibFuzzer campaign in an isolated run directory (with fast nonce+hash runtime handshake and run.json manifest) and stream stderr progress notifications.",
+        "name": "mutforge_repair_sample",
+        "description": "Auto-repair lengths, counts, and checksums of a wire-parseable binary sample under a FrameSpec and write the repaired frame to out_path.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "binary": {"type": "string", "description": "Path to LibFuzzer binary (optional when resume=true)"},
+                "spec_path": {"type": "string", "description": "Path to FrameSpec JSON file"},
+                "sample_path": {"type": "string", "description": "Path to binary sample file"},
+                "out_path": {"type": "string", "description": "Output path for the repaired binary frame"},
+            },
+            "required": ["spec_path", "sample_path", "out_path"],
+        },
+    },
+    {
+        "name": "mutforge_run_fuzz",
+        "description": "Run a fail-closed LibFuzzer or AFL++ campaign in an isolated run directory (with fast nonce+hash runtime handshake and run.json manifest) and stream stderr progress notifications.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "engine": {"type": "string", "description": "Fuzzing engine: libfuzzer (default) or aflpp"},
+                "binary": {"type": "string", "description": "Path to LibFuzzer or AFL++ target binary (optional when resume=true)"},
                 "spec_path": {"type": "string", "description": "Optional FrameSpec JSON path"},
                 "time_sec": {"type": "integer", "description": "Campaign duration in seconds (default 15)"},
                 "corpus": {"type": "string", "description": "Optional initial seed corpus directory"},
                 "auto_seed": {"type": "integer", "description": "Optional count of generated initial seeds"},
-                "dict_file": {"type": "string", "description": "Optional LibFuzzer dictionary file"},
+                "dict_file": {"type": "string", "description": "Optional dictionary file"},
                 "jobs": {"type": "integer", "description": "Optional LibFuzzer -jobs value"},
                 "workers": {"type": "integer", "description": "Optional LibFuzzer -workers value"},
                 "rss_limit_mb": {"type": "integer", "description": "Optional LibFuzzer -rss_limit_mb value"},
                 "timeout_per_input": {"type": "integer", "description": "Optional LibFuzzer -timeout value (sec)"},
+                "afl_only": {"type": "boolean", "description": "Set AFL_CUSTOM_MUTATOR_ONLY=1 when engine=aflpp"},
+                "target_args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional target argv for engine=aflpp (default ['@@'])",
+                },
                 "target_cwd": {"type": "string", "description": "Optional working directory for target execution"},
                 "fuzzer_args": {
                     "type": "array",
@@ -439,18 +477,32 @@ def dispatch_tool(
             cli_args += ["--compile-db", str(args["compile_db"])]
         for flag in args.get("clang_args", []):
             cli_args += ["--arg", str(flag)]
+    elif name == "mutforge_extract_dict":
+        cli_args = ["dict", *[str(s) for s in args.get("sources", [])]]
+        if args.get("frontier_json"):
+            cli_args += ["--frontier", str(args["frontier_json"])]
+        if args.get("out_path"):
+            cli_args += ["-o", str(args["out_path"])]
+        if "max_tokens" in args:
+            cli_args += ["--max-tokens", str(int(args["max_tokens"]))]
     elif name == "mutforge_validate_spec":
         cli_args = ["validate", args["spec_path"]]
         for sample in args.get("samples", []):
             cli_args += ["--sample", str(sample)]
+        if args.get("sample_dir"):
+            cli_args += ["--sample-dir", str(args["sample_dir"])]
     elif name == "mutforge_inspect_sample":
         cli_args = ["inspect", args["spec_path"], args["sample_path"], "--json"]
+    elif name == "mutforge_repair_sample":
+        cli_args = ["inspect", args["spec_path"], args["sample_path"], "--repair", args["out_path"], "--json"]
     elif name == "mutforge_run_fuzz":
         cli_args = ["fuzz"]
         if args.get("binary"):
             cli_args.append(str(args["binary"]))
         elif not args.get("resume"):
             raise KeyError("binary")
+        if args.get("engine"):
+            cli_args += ["--engine", str(args["engine"])]
         if args.get("spec_path"):
             cli_args += ["--spec", str(args["spec_path"])]
         time_sec = int(args.get("time_sec", 15))
@@ -470,6 +522,10 @@ def dispatch_tool(
             cli_args += ["--rss-limit-mb", str(int(args["rss_limit_mb"]))]
         if "timeout_per_input" in args:
             cli_args += ["--timeout-per-input", str(int(args["timeout_per_input"]))]
+        if args.get("afl_only"):
+            cli_args += ["--afl-only"]
+        for targ in args.get("target_args", []):
+            cli_args += ["--target-arg", str(targ)]
         if args.get("target_cwd"):
             cli_args += ["--target-cwd", str(args["target_cwd"])]
         for flag in args.get("fuzzer_args", []):
@@ -526,7 +582,9 @@ def dispatch_tool(
     strict_rc_tools = {
         "mutforge_extract_ir",
         "mutforge_draft_spec",
+        "mutforge_extract_dict",
         "mutforge_validate_spec",
+        "mutforge_repair_sample",
         "mutforge_run_fuzz",
         "mutforge_stuck_branches",
     }

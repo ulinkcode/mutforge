@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+- **FrameSpec v2 primitives**: `cstring` (configurable `terminator` and `printable`/`ascii`/`any` charset), `varint` (`uleb128`, `mqtt`, `vlq`), varint `length_of` (reverse-order convergence with automatic span shifting), `count_of`, `bitfield` part `count_of`, `repeat` (struct arrays / multi-frame streams with self-delimiting validation), `struct`, and root `$defs` / `ref` / `item_ref` reuse with cycle detection.
+- **New/upgraded multi-frame protocol specs**: upgraded `examples/dns.spec.json` to full RFC 1035 packet (`$defs`, `count_of`, `repeat`), added `examples/mqtt.spec.json` (multi-packet MQTT v3.1.1 stream using `encoding: "mqtt"`), and added `examples/modbus_tcp.spec.json` (multi-frame Modbus TCP MBAP + PDU stream).
+- **Deep structural crossover & dictionary injection**: recursive `crossover_values` across `bytes`/`cstring`/`tlv_list`/`chunk_list`/`repeat`/`struct`/`switch`, `load_dict_file()` / `MUTFORGE_DICT`, and fast compiled `StructureMutator::repair()`.
+- **First-class AFL++ support**: shared per-PID atomic SHA-256 handshake (`src/handshake_internal.hpp`), `afl_custom_havoc_mutation_probability`, `afl_custom_havoc_mutation`, fast `repair()` in `afl_custom_post_process`, `mutforge fuzz --engine aflpp` (`--afl-only`, `--target-arg`, `fuzzer_stats` parsing, unified crash triage), standalone `MUTFORGE_AFL_STANDALONE` mode in `targets/demo_proto/fuzz_demo.cpp`, and `aflpp-e2e` CI job.
+- **Developer workflow & debugging commands**:
+  - `mutforge dict` — extracts string literals, fourCC constants, and multi-byte hex constants (prioritizing stuck `--frontier` literals) into `.dict` format.
+  - `mutforge init` — scaffolds `<proto>.spec.json`, dual-mode LibFuzzer/AFL++ harness, `CMakeLists.txt` (`find_package(mutforge 0.5)`), and `README.txt`.
+  - `mutforge validate --sample-dir <dir>` — batch validation with `pass_rate` and `failure_clusters`.
+  - `mutforge inspect --repair <out.bin>` — one-step auto-repair of parseable frames.
+  - `cov_frontier` blocker classification (`blocker_hint` and `extracted_literals`).
+- **MCP v0.5.0 (10 tools)**: added `mutforge_extract_dict` and `mutforge_repair_sample`, plus `sample_dir` on `mutforge_validate_spec` and `engine`/`afl_only`/`target_args` on `mutforge_run_fuzz`.
+- **Release workflow**: added `.github/workflows/release.yml` to build and publish Linux x86_64 release tarballs and `SHA256SUMS.txt` on `v*` tags.
+- Added `dns` and `mqtt` cases to `benchmarks/mutator_microbench.cpp` (5 specs total) and expanded `fuzz_mutforge_parsers` to self-fuzz `mutate`, `crossover`, `repair`, and `inspect_frame`.
+
 ## 0.4.0
 
 ### Architecture & Performance

@@ -3,16 +3,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 
-def run_cli(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False, timeout=90)
+def run_cli(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=90)
 
 
 def stat_sum(job_logs: Path) -> tuple[int, int]:
@@ -336,6 +339,121 @@ def main() -> int:
             caller,
         )
         assert bad_seed.returncode == 2, bad_seed.stderr
+
+        # v0.5.0: `inspect --repair` repairs corrupted CRC32 and produces a strictly valid frame.
+        repaired_bin = tmp / "repaired.bin"
+        repair_rc = run_cli(
+            [mutforge, "inspect", demo_spec, str(bad_sample), "--repair", str(repaired_bin), "--json"],
+            caller,
+        )
+        assert repair_rc.returncode == 0, repair_rc.stderr + repair_rc.stdout
+        repair_json = json.loads(repair_rc.stdout)
+        assert repair_json["repaired"] is True and repaired_bin.is_file(), repair_json
+        reval = run_cli([mutforge, "validate", demo_spec, "--sample", str(repaired_bin)], caller)
+        assert reval.returncode == 0, reval.stderr + reval.stdout
+
+        # v0.5.0: `validate --sample-dir` reports pass_rate and failure_clusters.
+        sdir = tmp / "sample_batch"
+        sdir.mkdir()
+        (sdir / "good.bin").write_bytes(sample_bin.read_bytes())
+        (sdir / "bad1.bin").write_bytes(bad_sample.read_bytes())
+        (sdir / "bad2.bin").write_bytes(bad_sample.read_bytes())
+        sdir_rc = run_cli([mutforge, "validate", demo_spec, "--sample-dir", str(sdir)], caller)
+        assert sdir_rc.returncode == 1, sdir_rc.stdout
+        sdir_json = json.loads(sdir_rc.stdout)
+        assert sdir_json["samples_checked"] == 3 and sdir_json["samples_passed"] == 1, sdir_json
+        assert sdir_json["samples_failed"] == 2 and len(sdir_json["failure_clusters"]) == 1, sdir_json
+        assert sdir_json["failure_clusters"][0]["count"] == 2, sdir_json
+
+        # v0.5.0: `mutforge dict` extracts magic/hex literals and honors --frontier.
+        src_demo = Path(__file__).resolve().parent.parent / "targets" / "demo_proto" / "demo_proto.c"
+        dict_out_file = tmp / "auto.dict"
+        dict_gen = run_cli([mutforge, "dict", str(src_demo), "-o", str(dict_out_file)], caller)
+        assert dict_gen.returncode == 0 and dict_out_file.is_file(), dict_gen.stderr
+        assert "tok_001=" in dict_out_file.read_text(encoding="utf-8")
+
+        # v0.5.0: `mutforge init` scaffolds valid spec + dual-mode harness + CMakeLists.txt.
+        proj_dir = tmp / "scaffold_proj"
+        init_rc = run_cli(
+            [mutforge, "init", "--name", "myproto", "-o", str(proj_dir), "--endian", "le"],
+            caller,
+        )
+        assert init_rc.returncode == 0, init_rc.stderr + init_rc.stdout
+        init_json = json.loads(init_rc.stdout)
+        assert Path(init_json["spec_path"]).is_file()
+        assert Path(init_json["harness_path"]).is_file()
+        assert Path(init_json["cmake_path"]).is_file()
+        assert "find_package(mutforge 0.5 REQUIRED)" in Path(init_json["cmake_path"]).read_text(encoding="utf-8")
+        assert run_cli([mutforge, "validate", init_json["spec_path"]], caller).returncode == 0
+
+        # v0.5.0: `mutforge fuzz --engine aflpp` orchestration + fail-closed handshake check (via stub afl-fuzz).
+        stub_afl = tmp / "fake_afl_fuzz.py"
+        stub_afl.write_text(
+            "#!/usr/bin/env python3\n"
+            "import hashlib, json, os, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "out_dir = Path(args[args.index('-o') + 1])\n"
+            "d = out_dir / 'default'\n"
+            "(d / 'crashes').mkdir(parents=True, exist_ok=True)\n"
+            "(d / 'fuzzer_stats').write_text('execs_done : 4200\\nexecs_per_sec : 2100.0\\nbitmap_cvg : 18.50%\\n', encoding='utf-8')\n"
+            "assert os.environ.get('AFL_CUSTOM_MUTATOR_LIBRARY'), 'missing AFL_CUSTOM_MUTATOR_LIBRARY'\n"
+            "assert os.environ.get('MUTFORGE_SPEC'), 'missing MUTFORGE_SPEC'\n"
+            "if os.environ.get('MUTFORGE_STUB_NO_HS') != '1':\n"
+            "    spec_p = Path(os.environ['MUTFORGE_SPEC'])\n"
+            "    spec_doc = json.loads(spec_p.read_text(encoding='utf-8'))\n"
+            "    hs = {\n"
+            "        'ready': True,\n"
+            "        'hash_algorithm': 'sha256',\n"
+            "        'nonce': os.environ['MUTFORGE_HANDSHAKE_NONCE'],\n"
+            "        'spec_sha256': hashlib.sha256(spec_p.read_bytes()).hexdigest(),\n"
+            "        'spec_name': spec_doc['name'],\n"
+            "        'pid': os.getpid(),\n"
+            "    }\n"
+            "    Path(os.environ['MUTFORGE_HANDSHAKE_FILE']).write_text(json.dumps(hs), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        stub_afl.chmod(stub_afl.stat().st_mode | stat.S_IXUSR)
+
+        afl_env = os.environ.copy()
+        afl_env["MUTFORGE_AFL_FUZZ"] = str(stub_afl)
+        afl_ok_out = tmp / "afl_ok"
+        afl_ok = run_cli(
+            [
+                mutforge,
+                "fuzz",
+                fuzzer,
+                "--engine",
+                "aflpp",
+                "--spec",
+                demo_spec,
+                "--afl-only",
+                "--time",
+                "1",
+                "--out",
+                str(afl_ok_out),
+            ],
+            caller,
+            env=afl_env,
+        )
+        assert afl_ok.returncode == 0, afl_ok.stderr + afl_ok.stdout
+        afl_ok_rep = json.loads(afl_ok.stdout)
+        assert afl_ok_rep["engine"] == "aflpp" and afl_ok_rep["runtime_verified"] is True, afl_ok_rep
+        assert afl_ok_rep["total_runs"] == 4200 and afl_ok_rep["initial_seeds"] == 8, afl_ok_rep
+        assert abs(afl_ok_rep["bitmap_cvg_percent"] - 18.5) < 0.01, afl_ok_rep
+
+        # Missing handshake under --engine aflpp MUST fail closed with runtime_not_loaded.
+        afl_bad_env = afl_env.copy()
+        afl_bad_env["MUTFORGE_STUB_NO_HS"] = "1"
+        afl_bad_out = tmp / "afl_bad"
+        afl_bad = run_cli(
+            [mutforge, "fuzz", fuzzer, "--engine", "aflpp", "--spec", demo_spec, "--time", "1", "--out", str(afl_bad_out)],
+            caller,
+            env=afl_bad_env,
+        )
+        assert afl_bad.returncode != 0, afl_bad.stdout
+        afl_bad_rep = json.loads(afl_bad.stdout)
+        assert afl_bad_rep["stop_reason"] == "runtime_not_loaded", afl_bad_rep
 
     print("CLI_CONTRACTS_PASS")
     return 0

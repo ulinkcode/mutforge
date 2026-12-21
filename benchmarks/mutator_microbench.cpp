@@ -81,6 +81,8 @@ int main(int argc, char** argv) {
         {"modbus_rtu", root / "examples/modbus_rtu.spec.json"},
         {"png", root / "examples/png.spec.json"},
         {"demo_proto", root / "targets/demo_proto/demo_proto.spec.json"},
+        {"dns", root / "examples/dns.spec.json"},
+        {"mqtt", root / "examples/mqtt.spec.json"},
     };
     std::string selected = "all";
     size_t iterations = 100000;
@@ -100,7 +102,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else {
-            std::cerr << "Usage: mutforge_mutator_microbench [--case modbus_rtu|png|demo_proto|all] "
+            std::cerr << "Usage: mutforge_mutator_microbench [--case modbus_rtu|png|demo_proto|dns|mqtt|all] "
                          "[--iterations N]\n";
             return 2;
         }
