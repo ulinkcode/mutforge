@@ -19,7 +19,7 @@ docker build -f benchmarks/libmodbus/Dockerfile -t mutforge-libmodbus .
 docker run --rm mutforge-libmodbus quickstart
 ```
 
-正式证据使用 3 组相同随机种子、每组 5 分钟的配对实验；完整结果和复算命令见 [`benchmarks/evidence/libmodbus-v3.1.11/`](benchmarks/evidence/libmodbus-v3.1.11/README.md)。
+正式证据使用 3 组相同随机种子、每组 5 分钟的配对实验：双方三轮覆盖均完整，MutForge 中位分支覆盖从 Plain 的 22.55% 提升到 28.19%（+5.64 个百分点），并以 3/3 胜出；完整原始结果和复算命令见 [`benchmarks/evidence/libmodbus-v3.1.11/`](benchmarks/evidence/libmodbus-v3.1.11/README.md)。
 
 包含组件：
 - `mutforge_fuzzer_rt` — 静态库，导出 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`（`MUTFORGE_SPEC` 加载失败时进程启动即 fail-closed 退出，并写入供 `fuzz --spec` / `bench` 校验的运行时握手标记）

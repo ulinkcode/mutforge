@@ -11,6 +11,7 @@
 - Fast startup JSON runtime handshake (nonce + SHA-256 spec hash) verifying `mutforge_fuzzer_rt` activation before spending fuzzing budgets.
 - `run.json` SHA-256 provenance manifest (recording binary, spec, dictionary, input/initial corpus, auto-seed count, effective `extra_fuzzer_args`/`jobs`/`workers`, and per-run history in `runs[]`) verified strictly by `--resume`; LibFuzzer passthrough flags (`--dict`, `--jobs`, `--workers`, `--rss-limit-mb`, `--timeout-per-input`, `--fuzzer-arg`) with wave-aware outer timeout, isolated `job_logs/`, and summed per-job statistics; configurable toolchain paths (`MUTFORGE_CLANG`, `MUTFORGE_LLVM_PROFDATA`, `MUTFORGE_LLVM_COV`).
 - `bench --json` machine-readable v1 report, repeated paired libmodbus evidence runner, and a pinned Docker quickstart image.
+- Committed libmodbus v3.1.11 evidence bundle: three 5-minute paired runs completed with full coverage; median branch coverage improved from 22.55% to 28.19% (+5.64 pp), with MutForge winning 3/3 pairs.
 - Installable `mutforge::core` CMake target and installed MCP/Schema/example assets under `share/mutforge/`.
 
 ### Changed

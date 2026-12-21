@@ -19,7 +19,7 @@ docker build -f benchmarks/libmodbus/Dockerfile -t mutforge-libmodbus .
 docker run --rm mutforge-libmodbus quickstart
 ```
 
-The formal evidence bundle uses three 5-minute paired runs with identical seeds; see [`benchmarks/evidence/libmodbus-v3.1.11/`](benchmarks/evidence/libmodbus-v3.1.11/README.md) for results and reproduction commands.
+The formal evidence bundle uses three 5-minute paired runs with identical seeds: all six runs had complete coverage, MutForge's median branch coverage rose from 22.55% (Plain) to 28.19% (+5.64 percentage points), and MutForge won 3/3 pairs. Raw results and reproduction commands are in [`benchmarks/evidence/libmodbus-v3.1.11/`](benchmarks/evidence/libmodbus-v3.1.11/README.md).
 
 Components:
 - `mutforge_fuzzer_rt` — static library exporting `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver` (fails closed at startup if `MUTFORGE_SPEC` cannot be loaded, and writes a runtime handshake marker verified by `fuzz --spec` and `bench`)

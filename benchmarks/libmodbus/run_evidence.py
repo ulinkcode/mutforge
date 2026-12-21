@@ -178,26 +178,45 @@ def main() -> int:
         },
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    verdict_note = (
+        "The coverage acceptance criterion passed."
+        if passed
+        else "The coverage acceptance threshold was not met; report this as a negative result."
+    )
     markdown = [
         "# libmodbus v3.1.11 evidence bundle",
         "",
         f"Verdict: **{'PASS' if passed else 'NOT PASSED'}**",
         "",
-        "| Run | Seed | Plain branches | MutForge branches | Delta pp | Complete |",
-        "| ---: | ---: | ---: | ---: | ---: | :--- |",
+        "| Run | Seed | Plain branches | MutForge branches | Delta pp | Plain exec/s | MutForge exec/s | Plain crashes | MutForge crashes | Complete |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
     ]
     for r in rows:
         markdown.append(
             f"| {r['run']} | {r['seed']} | {r['plain_branch_percent']:.2f}% | "
             f"{r['mutforge_branch_percent']:.2f}% | "
             f"{float(r['mutforge_branch_percent']) - float(r['plain_branch_percent']):+.2f} | "
+            f"{int(r['plain_execs_per_sec']):,} | {int(r['mutforge_execs_per_sec']):,} | "
+            f"{int(r['plain_unique_crashes'])} | {int(r['mutforge_unique_crashes'])} | "
             f"{'yes' if r['coverage_complete'] else 'no'} |"
         )
     markdown += [
         "",
         f"Median delta: **{delta:+.2f} percentage points**; MutForge wins: **{wins}/{args.runs}**.",
         "",
-        "Reproduce with the command recorded in each `run-XX.command.json` and `build.log`.",
+        f"{verdict_note} MutForge executes fewer inputs per second by design;",
+        "throughput is reported above and was not part of the pass threshold.",
+        "",
+        "From the repository root, regenerate this bundle on Linux/WSL2 with:",
+        "",
+        "```bash",
+        "setarch x86_64 -R python3 benchmarks/libmodbus/run_evidence.py \\",
+        "  ./build benchmarks/evidence/libmodbus-v3.1.11 \\",
+        "  --duration 300 --runs 3 --seed-base 1000 --overwrite",
+        "```",
+        "",
+        "The machine-specific commands, working directories, and seeds used for these runs are recorded in",
+        "`run-XX.command.json`; compiler and host details are in `summary.json` and `build.log`.",
         "",
     ]
     (output / "README.md").write_text("\n".join(markdown), encoding="utf-8")

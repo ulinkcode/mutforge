@@ -1,0 +1,98 @@
+[mutforge] running /tmp/mf-evidence-work/modbus_fuzzer_plain (budget=300s, jobs=1, workers=auto, initial_seeds=0, out=/tmp/mf-evidence-work/benchmark-run-03/plain)...
+[mutforge] #1048576	pulse  cov: 139 ft: 186 corp: 16/677b lim: 4096 exec/s: 524288 rss: 178Mb
+[mutforge] #2097152	pulse  cov: 139 ft: 186 corp: 16/639b lim: 4096 exec/s: 524288 rss: 324Mb
+[mutforge] #4191967	REDUCE cov: 139 ft: 186 corp: 16/612b lim: 4096 exec/s: 465774 rss: 512Mb L: 69/257 MS: 5 InsertByte-ChangeByte-InsertByte-EraseBytes-ChangeBit-
+[mutforge] #5657012	REDUCE cov: 152 ft: 199 corp: 17/616b lim: 4096 exec/s: 514273 rss: 560Mb L: 4/257 MS: 5 ChangeBinInt-ChangeBinInt-ShuffleBytes-CopyPart-ChangeByte-
+[mutforge] #8116617	NEW    cov: 167 ft: 214 corp: 20/628b lim: 4096 exec/s: 477448 rss: 571Mb L: 4/257 MS: 2 ChangeBinInt-ChangeByte-
+[mutforge] #10780871	NEW    cov: 187 ft: 234 corp: 24/821b lim: 4096 exec/s: 468733 rss: 571Mb L: 183/257 MS: 3 PersAutoDict-CrossOver-InsertRepeatedBytes- DE: "\001\000UUUm\237\240"-
+[mutforge] #13494956	REDUCE cov: 187 ft: 234 corp: 24/762b lim: 4096 exec/s: 465343 rss: 578Mb L: 124/257 MS: 5 PersAutoDict-ShuffleBytes-EraseBytes-ChangeBinInt-ChangeBit- DE: "D\240mUUU\000\000"-
+[mutforge] #15185925	REDUCE cov: 187 ft: 234 corp: 24/760b lim: 4096 exec/s: 460179 rss: 580Mb L: 122/257 MS: 4 CMP-InsertByte-InsertByte-EraseBytes- DE: "\010\000"-
+[mutforge] #16374353	REDUCE cov: 187 ft: 234 corp: 24/738b lim: 4096 exec/s: 454843 rss: 580Mb L: 100/257 MS: 3 ChangeBit-EraseBytes-InsertByte-
+[mutforge] #19527923	REDUCE cov: 187 ft: 234 corp: 24/717b lim: 4096 exec/s: 454137 rss: 580Mb L: 46/257 MS: 5 ChangeBinInt-EraseBytes-EraseBytes-InsertByte-CMP- DE: "\246\033"-
+[mutforge] #20864367	NEW    cov: 197 ft: 244 corp: 25/724b lim: 4096 exec/s: 453573 rss: 580Mb L: 7/257 MS: 4 CMP-InsertByte-CopyPart-CMP- DE: "\002\000"-"\244y"-
+[mutforge] #22129519	NEW    cov: 198 ft: 245 corp: 26/750b lim: 4096 exec/s: 461031 rss: 580Mb L: 79/257 MS: 4 CrossOver-InsertRepeatedBytes-EraseBytes-ChangeByte-
+[mutforge] #24048872	REDUCE cov: 198 ft: 245 corp: 26/738b lim: 4096 exec/s: 462478 rss: 581Mb L: 24/257 MS: 5 InsertByte-EraseBytes-InsertByte-InsertByte-CMP- DE: "q\024"-
+[mutforge] #25307108	REDUCE cov: 216 ft: 264 corp: 27/744b lim: 4096 exec/s: 460129 rss: 581Mb L: 13/257 MS: 4 ShuffleBytes-EraseBytes-PersAutoDict-EraseBytes- DE: "\000\000"-
+[mutforge] #26761617	REDUCE cov: 216 ft: 264 corp: 27/730b lim: 4096 exec/s: 461407 rss: 586Mb L: 9/257 MS: 5 EraseBytes-ChangeByte-ChangeByte-ShuffleBytes-CrossOver-
+[mutforge] #28833000	REDUCE cov: 216 ft: 264 corp: 27/703b lim: 4096 exec/s: 465048 rss: 586Mb L: 8/257 MS: 3 PersAutoDict-ChangeBit-EraseBytes- DE: "\000\000"-
+[mutforge] #33554432	pulse  cov: 235 ft: 284 corp: 28/765b lim: 4096 exec/s: 472597 rss: 586Mb
+[mutforge] #34784700	REDUCE cov: 235 ft: 284 corp: 28/741b lim: 4096 exec/s: 476502 rss: 586Mb L: 55/257 MS: 5 ChangeBinInt-InsertByte-ChangeByte-ChangeByte-EraseBytes-
+[mutforge] #37682069	REDUCE cov: 235 ft: 284 corp: 28/701b lim: 4096 exec/s: 483103 rss: 586Mb L: 43/257 MS: 4 ChangeByte-ChangeByte-InsertByte-EraseBytes-
+[mutforge] #39377391	REDUCE cov: 235 ft: 284 corp: 28/676b lim: 4096 exec/s: 486140 rss: 586Mb L: 18/257 MS: 5 ShuffleBytes-ChangeBinInt-InsertByte-ChangeByte-EraseBytes-
+[mutforge] #41093103	REDUCE cov: 238 ft: 300 corp: 30/984b lim: 4096 exec/s: 489203 rss: 678Mb L: 64/257 MS: 4 InsertRepeatedBytes-ChangeBinInt-ChangeBinInt-ChangeBinInt-
+[mutforge] #42656048	NEW    cov: 258 ft: 320 corp: 31/1049b lim: 4096 exec/s: 490299 rss: 722Mb L: 65/257 MS: 5 ChangeBit-ShuffleBytes-InsertByte-ShuffleBytes-ChangeBinInt-
+[mutforge] #44767283	REDUCE cov: 258 ft: 320 corp: 31/1029b lim: 4096 exec/s: 491948 rss: 722Mb L: 45/257 MS: 5 CrossOver-InsertByte-CopyPart-CMP-EraseBytes- DE: "\000\000\000\000\000\000\000\000"-
+[mutforge] #46218276	REDUCE cov: 258 ft: 320 corp: 31/1010b lim: 4096 exec/s: 496970 rss: 722Mb L: 45/257 MS: 3 CrossOver-EraseBytes-CrossOver-
+[mutforge] #49107820	REDUCE cov: 258 ft: 320 corp: 31/1007b lim: 4096 exec/s: 501100 rss: 722Mb L: 42/257 MS: 4 ChangeBinInt-ChangeByte-EraseBytes-ShuffleBytes-
+[mutforge] #55919057	REDUCE cov: 258 ft: 330 corp: 32/999b lim: 4096 exec/s: 517769 rss: 722Mb L: 22/257 MS: 5 ShuffleBytes-EraseBytes-CrossOver-EraseBytes-CopyPart-
+[mutforge] #58402117	REDUCE cov: 258 ft: 330 corp: 32/986b lim: 4096 exec/s: 521447 rss: 722Mb L: 32/257 MS: 5 CrossOver-ChangeBit-EraseBytes-PersAutoDict-CMP- DE: "\001\244"-"\001\305"-
+[mutforge] #62497653	REDUCE cov: 262 ft: 335 corp: 34/1019b lim: 4096 exec/s: 529641 rss: 722Mb L: 36/257 MS: 3 CMP-EraseBytes-ChangeByte- DE: "\025\000\000\000"-
+[mutforge] #64870124	REDUCE cov: 262 ft: 347 corp: 35/1045b lim: 4096 exec/s: 536116 rss: 722Mb L: 32/257 MS: 4 ShuffleBytes-ChangeBit-EraseBytes-PersAutoDict- DE: "\000\000"-
+[mutforge] #67108864	pulse  cov: 262 ft: 347 corp: 35/1041b lim: 4096 exec/s: 536870 rss: 722Mb
+[mutforge] #68885133	REDUCE cov: 262 ft: 347 corp: 35/1020b lim: 4096 exec/s: 542402 rss: 722Mb L: 20/257 MS: 5 EraseBytes-ChangeByte-EraseBytes-ChangeByte-CMP- DE: "\252\206"-
+[mutforge] #70947896	REDUCE cov: 281 ft: 366 corp: 36/1031b lim: 4096 exec/s: 545753 rss: 722Mb L: 11/257 MS: 3 ChangeBinInt-ChangeBit-ChangeBinInt-
+[mutforge] #72541831	REDUCE cov: 281 ft: 366 corp: 36/1029b lim: 4096 exec/s: 549559 rss: 722Mb L: 30/257 MS: 5 EraseBytes-InsertByte-ChangeBinInt-InsertByte-PersAutoDict- DE: "\010\000"-
+[mutforge] #76379242	NEW    cov: 289 ft: 374 corp: 38/1252b lim: 4096 exec/s: 557512 rss: 722Mb L: 40/257 MS: 2 ChangeBinInt-PersAutoDict- DE: "D\240mUUU\000\000"-
+[mutforge] #78011732	REDUCE cov: 289 ft: 374 corp: 38/1200b lim: 4096 exec/s: 561235 rss: 722Mb L: 131/257 MS: 5 EraseBytes-InsertByte-ChangeByte-InsertByte-PersAutoDict- DE: "\244y"-
+[mutforge] #80534804	REDUCE cov: 289 ft: 386 corp: 39/1222b lim: 4096 exec/s: 563180 rss: 722Mb L: 122/257 MS: 4 PersAutoDict-EraseBytes-CMP-CrossOver- DE: "\000\240mUUU\000\000"-"\001\323"-
+[mutforge] #82538146	NEW    cov: 296 ft: 393 corp: 41/1234b lim: 4096 exec/s: 569228 rss: 722Mb L: 6/257 MS: 3 CrossOver-EraseBytes-CrossOver-
+[mutforge] #87041665	REDUCE cov: 305 ft: 402 corp: 42/1226b lim: 4096 exec/s: 576434 rss: 722Mb L: 19/257 MS: 4 ShuffleBytes-CopyPart-CrossOver-EraseBytes-
+[mutforge] #88994573	REDUCE cov: 305 ft: 414 corp: 43/1268b lim: 4096 exec/s: 581663 rss: 722Mb L: 44/257 MS: 2 InsertRepeatedBytes-ChangeBit-
+[mutforge] #94438490	REDUCE cov: 325 ft: 446 corp: 45/1506b lim: 4096 exec/s: 590240 rss: 722Mb L: 221/257 MS: 5 InsertRepeatedBytes-CopyPart-PersAutoDict-CopyPart-CrossOver- DE: "\002\000"-
+[mutforge] #98801054	REDUCE cov: 325 ft: 446 corp: 45/1389b lim: 4096 exec/s: 595187 rss: 722Mb L: 27/257 MS: 4 CrossOver-InsertByte-PersAutoDict-EraseBytes- DE: "\000\000\000\010"-
+[mutforge] #102087236	REDUCE cov: 325 ft: 446 corp: 45/1375b lim: 4096 exec/s: 600513 rss: 722Mb L: 23/257 MS: 2 ChangeByte-EraseBytes-
+[mutforge] #104738441	REDUCE cov: 325 ft: 446 corp: 45/1336b lim: 4096 exec/s: 605424 rss: 722Mb L: 83/257 MS: 5 EraseBytes-ChangeBinInt-ChangeBinInt-PersAutoDict-CMP- DE: "\000\000"-"H\000\000\000"-
+[mutforge] #106551827	REDUCE cov: 325 ft: 458 corp: 46/1388b lim: 4096 exec/s: 605408 rss: 722Mb L: 88/257 MS: 3 ShuffleBytes-CopyPart-PersAutoDict- DE: "\000\000\000\010"-
+[mutforge] #109285001	REDUCE cov: 325 ft: 458 corp: 46/1380b lim: 4096 exec/s: 610530 rss: 722Mb L: 80/257 MS: 4 ShuffleBytes-ShuffleBytes-EraseBytes-CrossOver-
+[mutforge] #111916920	REDUCE cov: 325 ft: 458 corp: 46/1366b lim: 4096 exec/s: 611567 rss: 722Mb L: 66/257 MS: 4 CrossOver-ChangeBinInt-EraseBytes-ChangeBinInt-
+[mutforge] #118116805	REDUCE cov: 325 ft: 458 corp: 46/1335b lim: 4096 exec/s: 618412 rss: 722Mb L: 57/257 MS: 5 PersAutoDict-CMP-CopyPart-EraseBytes-PersAutoDict- DE: "\001\323"-"\001\000\001\000"-"\000\240mUUU\000\000"-
+[mutforge] #121537330	REDUCE cov: 325 ft: 458 corp: 46/1312b lim: 4096 exec/s: 623268 rss: 722Mb L: 43/257 MS: 5 ChangeBinInt-ChangeByte-CrossOver-ChangeBinInt-EraseBytes-
+[mutforge] #123503589	REDUCE cov: 325 ft: 458 corp: 46/1308b lim: 4096 exec/s: 623755 rss: 722Mb L: 26/257 MS: 3 EraseBytes-CopyPart-CMP- DE: "8\316\377\377\377\177\000\000"-
+[mutforge] #125297328	REDUCE cov: 325 ft: 458 corp: 46/1303b lim: 4096 exec/s: 626486 rss: 722Mb L: 52/257 MS: 4 ShuffleBytes-ChangeBit-EraseBytes-PersAutoDict- DE: "8\316\377\377\377\177\000\000"-
+[mutforge] #132287596	REDUCE cov: 325 ft: 458 corp: 46/1260b lim: 4096 exec/s: 632955 rss: 722Mb L: 47/257 MS: 3 ChangeBit-EraseBytes-ChangeBinInt-
+[mutforge] #134076224	REDUCE cov: 325 ft: 458 corp: 46/1248b lim: 4096 exec/s: 635432 rss: 722Mb L: 33/257 MS: 5 ChangeBit-ChangeByte-ChangeByte-EraseBytes-InsertByte-
+[mutforge] #141024949	REDUCE cov: 325 ft: 458 corp: 46/1230b lim: 4096 exec/s: 643949 rss: 722Mb L: 15/257 MS: 5 CopyPart-CrossOver-PersAutoDict-EraseBytes-EraseBytes- DE: "\001\323"-
+[mutforge] #143125076	REDUCE cov: 338 ft: 471 corp: 47/1206b lim: 4096 exec/s: 644707 rss: 722Mb L: 14/257 MS: 3 ShuffleBytes-EraseBytes-ChangeBinInt-
+[mutforge] #164208784	REDUCE cov: 338 ft: 471 corp: 47/1204b lim: 4096 exec/s: 667515 rss: 722Mb L: 24/257 MS: 3 EraseBytes-ChangeBit-InsertByte-
+[mutforge] #165950995	NEW    cov: 367 ft: 500 corp: 50/1232b lim: 4096 exec/s: 669157 rss: 722Mb L: 10/257 MS: 3 ChangeBit-ChangeByte-ChangeBit-
+[mutforge] #186675333	REDUCE cov: 367 ft: 500 corp: 50/1220b lim: 4096 exec/s: 688838 rss: 722Mb L: 41/257 MS: 5 InsertByte-PersAutoDict-CrossOver-ChangeASCIIInt-EraseBytes- DE: "\001\305"-
+[mutforge] #189419557	REDUCE cov: 367 ft: 500 corp: 50/1218b lim: 4096 exec/s: 691312 rss: 722Mb L: 9/257 MS: 4 EraseBytes-CopyPart-ChangeByte-CrossOver-
+[mutforge] #191441174	REDUCE cov: 367 ft: 500 corp: 50/1217b lim: 4096 exec/s: 693627 rss: 722Mb L: 7/257 MS: 2 EraseBytes-CMP- DE: "\341\210"-
+[mutforge] #193732566	REDUCE cov: 367 ft: 500 corp: 50/1215b lim: 4096 exec/s: 694381 rss: 722Mb L: 7/257 MS: 2 ChangeByte-EraseBytes-
+[mutforge] #195989938	REDUCE cov: 367 ft: 500 corp: 50/1214b lim: 4096 exec/s: 697473 rss: 722Mb L: 6/257 MS: 2 EraseBytes-CMP- DE: "\365\345"-
+[mutforge] #203608401	REDUCE cov: 367 ft: 500 corp: 50/1200b lim: 4096 exec/s: 702097 rss: 722Mb L: 27/257 MS: 3 ChangeByte-EraseBytes-ChangeByte-
+[mutforge] #207265248	REDUCE cov: 367 ft: 500 corp: 50/1193b lim: 4096 exec/s: 704983 rss: 722Mb L: 7/257 MS: 2 EraseBytes-CMP- DE: "$D"-
+[mutforge] #213407388	DONE   cov: 367 ft: 500 corp: 50/1193b lim: 4096 exec/s: 708994 rss: 722Mb
+[mutforge] finished in 301.04s (execs=213407388, stop_reason=time_budget, coverage_scope=campaign, unique_crashes=0)
+[mutforge] running /tmp/mf-evidence-work/modbus_fuzzer_mutforge (budget=300s, jobs=1, workers=auto, initial_seeds=0, out=/tmp/mf-evidence-work/benchmark-run-03/mutforge)...
+[mutforge] #123699	REDUCE cov: 471 ft: 863 corp: 81/1190b lim: 4096 exec/s: 123699 rss: 445Mb L: 11/132 MS: 1 CustomCrossOver-
+[mutforge] #262144	pulse  cov: 475 ft: 867 corp: 85/1228b lim: 4096 exec/s: 65536 rss: 453Mb
+[mutforge] #451501	REDUCE cov: 476 ft: 870 corp: 88/1259b lim: 4096 exec/s: 64500 rss: 455Mb L: 14/132 MS: 1 CustomCrossOver-
+[mutforge] #648165	REDUCE cov: 477 ft: 871 corp: 89/1238b lim: 4096 exec/s: 64816 rss: 455Mb L: 77/132 MS: 2 EraseBytes-Custom-
+[mutforge] #801694	REDUCE cov: 478 ft: 872 corp: 90/1310b lim: 4096 exec/s: 66807 rss: 455Mb L: 21/132 MS: 2 Custom-CustomCrossOver-
+[mutforge] #980171	REDUCE cov: 479 ft: 873 corp: 91/1325b lim: 4096 exec/s: 65344 rss: 455Mb L: 37/132 MS: 2 EraseBytes-Custom-
+[mutforge] #1112046	REDUCE cov: 480 ft: 874 corp: 92/1288b lim: 4096 exec/s: 65414 rss: 457Mb L: 23/132 MS: 2 EraseBytes-Custom-
+[mutforge] #1321745	REDUCE cov: 480 ft: 889 corp: 93/1282b lim: 4096 exec/s: 62940 rss: 458Mb L: 18/132 MS: 2 EraseBytes-Custom-
+[mutforge] #1697697	REDUCE cov: 480 ft: 889 corp: 93/1267b lim: 4096 exec/s: 62877 rss: 458Mb L: 50/132 MS: 2 EraseBytes-Custom-
+[mutforge] #1899705	REDUCE cov: 480 ft: 889 corp: 93/1238b lim: 4096 exec/s: 63323 rss: 458Mb L: 25/132 MS: 2 EraseBytes-Custom-
+[mutforge] #2097152	pulse  cov: 480 ft: 889 corp: 93/1231b lim: 4096 exec/s: 63550 rss: 458Mb
+[mutforge] #2275513	REDUCE cov: 480 ft: 889 corp: 93/1218b lim: 4096 exec/s: 63208 rss: 458Mb L: 13/132 MS: 2 EraseBytes-Custom-
+[mutforge] #2429044	NEW    cov: 481 ft: 890 corp: 94/1477b lim: 4096 exec/s: 62283 rss: 458Mb L: 259/259 MS: 2 InsertRepeatedBytes-Custom-
+[mutforge] #2818580	REDUCE cov: 481 ft: 890 corp: 94/1476b lim: 4096 exec/s: 62635 rss: 458Mb L: 12/259 MS: 2 EraseBytes-Custom-
+[mutforge] #3552756	REDUCE cov: 481 ft: 890 corp: 94/1475b lim: 4096 exec/s: 62329 rss: 459Mb L: 11/259 MS: 2 EraseBytes-Custom-
+[mutforge] #4194304	pulse  cov: 481 ft: 890 corp: 94/1475b lim: 4096 exec/s: 62601 rss: 460Mb
+[mutforge] #5191842	REDUCE cov: 481 ft: 890 corp: 94/1474b lim: 4096 exec/s: 62552 rss: 460Mb L: 10/259 MS: 2 EraseBytes-Custom-
+[mutforge] #5786453	REDUCE cov: 481 ft: 890 corp: 94/1473b lim: 4096 exec/s: 62219 rss: 460Mb L: 131/259 MS: 2 EraseBytes-Custom-
+[mutforge] #6007479	REDUCE cov: 481 ft: 890 corp: 94/1472b lim: 4096 exec/s: 61932 rss: 460Mb L: 9/259 MS: 2 EraseBytes-Custom-
+[mutforge] #6748774	REDUCE cov: 481 ft: 890 corp: 94/1428b lim: 4096 exec/s: 62488 rss: 460Mb L: 87/259 MS: 6 Custom-CustomCrossOver-Custom-Custom-InsertRepeatedBytes-Custom-
+[mutforge] #7418520	REDUCE cov: 481 ft: 890 corp: 94/1426b lim: 4096 exec/s: 62340 rss: 460Mb L: 257/257 MS: 2 EraseBytes-Custom-
+[mutforge] #8050436	REDUCE cov: 481 ft: 890 corp: 94/1424b lim: 4096 exec/s: 61926 rss: 460Mb L: 85/257 MS: 2 EraseBytes-Custom-
+[mutforge] #8239322	REDUCE cov: 481 ft: 890 corp: 94/1421b lim: 4096 exec/s: 61949 rss: 460Mb L: 82/257 MS: 2 EraseBytes-Custom-
+[mutforge] #8388608	pulse  cov: 481 ft: 890 corp: 94/1421b lim: 4096 exec/s: 62137 rss: 460Mb
+[mutforge] #8536814	REDUCE cov: 481 ft: 890 corp: 94/1417b lim: 4096 exec/s: 61860 rss: 460Mb L: 10/257 MS: 2 CustomCrossOver-CustomCrossOver-
+[mutforge] #11497215	REDUCE cov: 481 ft: 890 corp: 94/1415b lim: 4096 exec/s: 61812 rss: 461Mb L: 11/257 MS: 2 EraseBytes-Custom-
+[mutforge] #13575486	REDUCE cov: 481 ft: 890 corp: 94/1414b lim: 4096 exec/s: 61427 rss: 461Mb L: 9/257 MS: 2 EraseBytes-Custom-
+[mutforge] #16777216	pulse  cov: 481 ft: 890 corp: 94/1414b lim: 4096 exec/s: 61455 rss: 461Mb
+[mutforge] #17985992	REDUCE cov: 481 ft: 890 corp: 94/1413b lim: 4096 exec/s: 61385 rss: 461Mb L: 81/257 MS: 2 EraseBytes-Custom-
+[mutforge] #18453427	DONE   cov: 481 ft: 890 corp: 94/1413b lim: 4096 exec/s: 61307 rss: 461Mb
+[mutforge] finished in 301.03s (execs=18453427, stop_reason=time_budget, coverage_scope=campaign, unique_crashes=0)
