@@ -21,7 +21,7 @@ docker run --rm mutforge-libmodbus quickstart
 
 正式证据使用 3 组相同随机种子、每组 5 分钟的配对实验：双方三轮覆盖均完整，MutForge 中位分支覆盖从 Plain 的 22.55% 提升到 28.19%（+5.64 个百分点），并以 3/3 胜出；完整原始结果和复算命令见 [`benchmarks/evidence/libmodbus-v3.1.11/`](benchmarks/evidence/libmodbus-v3.1.11/README.md)。
 
-v0.4 包含热路径优化：在 release 微基准、每档 100 万次、5 轮交替运行的中位数下，`modbus_rtu` / `png` / `demo_proto` 的 ns/op 下降约 50.1% / 53.2% / 54.6%（2.01×–2.20×），完整 100 万步 mutation 轨迹哈希一致；峰值 RSS 中位数 4,408 → 4,448 KiB（+0.9%，低于 1.25× 门限），原始五轮与环境信息见 [`benchmarks/evidence/mutator-v0.4/`](benchmarks/evidence/mutator-v0.4/README.md)。
+v0.4 包含热路径优化：在 release 微基准、每档 100 万次、5 轮交替运行的中位数下，`modbus_rtu` / `png` / `demo_proto` 的 ns/op 下降约 50.1% / 53.0% / 54.2%（2.00×–2.18×），完整 100 万步 mutation 轨迹哈希一致，峰值 RSS 中位数均为 4,416 KiB；原始五轮与环境信息见 [`benchmarks/evidence/mutator-v0.4/`](benchmarks/evidence/mutator-v0.4/README.md)。
 
 v0.4 的 libmodbus 三轮结果同样覆盖完整：MutForge 中位分支覆盖 28.19%，Plain 21.51%（+6.68 个百分点，3/3 胜出）；MutForge 中位吞吐为 70,659 exec/s，较 v0.3 的 59,332 提升约 19%，但未达到 120,000 exec/s 门槛，因此未进入 60 分钟长跑。完整负面结果见 [`benchmarks/evidence/libmodbus-v3.1.11-v0.4/`](benchmarks/evidence/libmodbus-v3.1.11-v0.4/README.md)。
 

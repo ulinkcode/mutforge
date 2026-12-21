@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "iterations": 1000000,
+  "cases": [
+    {
+      "name": "modbus_rtu",
+      "ns_per_op": 172.987,
+      "ops_per_sec": 5780780.0,
+      "final_size": 24,
+      "trajectory_fnv1a": "fc9c6ee3a362ea0b"
+    },
+    {
+      "name": "png",
+      "ns_per_op": 279.762,
+      "ops_per_sec": 3574470.0,
+      "final_size": 88,
+      "trajectory_fnv1a": "4d91333e863c9fc7"
+    },
+    {
+      "name": "demo_proto",
+      "ns_per_op": 224.663,
+      "ops_per_sec": 4451110.0,
+      "final_size": 171,
+      "trajectory_fnv1a": "5a4b2565b2de43c1"
+    }
+  ],
+  "peak_rss_kib": 4416
+}

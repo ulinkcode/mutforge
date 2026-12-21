@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "iterations_per_case": 1000000,
+  "rounds": 5,
+  "performance_threshold_passed": true,
+  "rss_threshold_passed": true,
+  "overall_gate_passed": true,
+  "cases": {
+    "modbus_rtu": {
+      "baseline_ns_per_op": 345.978,
+      "optimized_ns_per_op": 172.798,
+      "speedup": 2.0022106737346497,
+      "ns_reduction_percent": 50.05520582233552,
+      "semantic_trajectory_equal": true,
+      "final_size": 24,
+      "trajectory_fnv1a": "fc9c6ee3a362ea0b"
+    },
+    "png": {
+      "baseline_ns_per_op": 595.138,
+      "optimized_ns_per_op": 279.762,
+      "speedup": 2.127301063046447,
+      "ns_reduction_percent": 52.99207914802954,
+      "semantic_trajectory_equal": true,
+      "final_size": 88,
+      "trajectory_fnv1a": "4d91333e863c9fc7"
+    },
+    "demo_proto": {
+      "baseline_ns_per_op": 493.386,
+      "optimized_ns_per_op": 226.092,
+      "speedup": 2.1822355501300357,
+      "ns_reduction_percent": 54.175432622733524,
+      "semantic_trajectory_equal": true,
+      "final_size": 171,
+      "trajectory_fnv1a": "5a4b2565b2de43c1"
+    }
+  },
+  "peak_rss_kib": {
+    "baseline_median": 4416.0,
+    "optimized_median": 4416.0
+  },
+  "environment": {
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.35",
+    "cpu_model": "Intel(R) Core(TM) Ultra 9 275HX",
+    "memory_total": "20479836 kB",
+    "cpu_count": 20,
+    "clang": "Ubuntu clang version 14.0.0-1ubuntu1.1\nTarget: x86_64-pc-linux-gnu\nThread model: posix\nInstalledDir: /usr/bin",
+    "llvm_package_version": "1:14.0-55~exp2",
+    "repo_head": "99bb80772c97cdce70db25c3ec468b12071ef285",
+    "baseline_binary_sha256": "564772aeee944aaafb2c6a37f97ec8943e14f2a31120252b42c2a8a5de84ec99",
+    "optimized_binary_sha256": "56552bc4f14ffe2c48e8333aa09c88bd86ec5a7181a263f3748d60cbc53deb9f"
+  }
+}

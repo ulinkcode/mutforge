@@ -55,7 +55,8 @@ def main() -> int:
     binaries = {"baseline": args.baseline_bin.resolve(), "optimized": args.optimized_bin.resolve()}
     raw: dict[str, list[dict[str, object]]] = {"baseline": [], "optimized": []}
     for round_index in range(args.rounds):
-        for label in ("baseline", "optimized"):
+        order = ("baseline", "optimized") if round_index % 2 == 0 else ("optimized", "baseline")
+        for label in order:
             binary = binaries[label]
             argv = [str(binary), "--case", "all", "--iterations", str(args.iterations)]
             proc = subprocess.run(argv, capture_output=True, text=True, check=False)

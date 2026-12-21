@@ -602,6 +602,7 @@ struct MutatorWorkspace {
     FrameInstance second;
     FrameInstance child;
     SerializeResult serialized;
+    uint32_t calls_since_bound = 0;
 };
 
 thread_local MutatorWorkspace g_workspace;
@@ -690,7 +691,7 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
 
     const size_t out_len = std::min(res.bytes.size(), max_size);
     std::memcpy(data, res.bytes.data(), out_len);
-    if (use_workspace &&
+    if (use_workspace && ((++g_workspace.calls_since_bound & 255U) == 0U) &&
         (g_workspace.serialized.bytes.capacity() > std::max<size_t>(spec_.max_frame_size * 2, 1) ||
          g_workspace.serialized.field_spans.capacity() > std::max<size_t>(spec_.fields.size() * 2, 1))) {
         bound_workspace(spec_);
