@@ -685,6 +685,7 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
         }
         if (val.switch_case_idx != case_idx || val.switch_values.size() != branch_plan->spec.fields.size()) {
             val.switch_case_idx = case_idx;
+            val.switch_values.clear();
             generate_values_into(*branch_plan, val.switch_values, rng, false);
         } else {
             mutate_sub_values(*branch_plan, val.switch_values, rng, raw_mutator, raw_scratch, dict);
@@ -995,7 +996,7 @@ std::vector<std::vector<uint8_t>> load_dict_file(const std::string& path) {
     return tokens;
 }
 
-MutatorConfig mutator_config_from_env() noexcept {
+MutatorConfig mutator_config_from_env_impl(bool strict_dict) {
     MutatorConfig cfg;
     auto read_pct = [](const char* name, uint32_t def) noexcept -> uint32_t {
         const char* val = std::getenv(name);
@@ -1014,14 +1015,28 @@ MutatorConfig mutator_config_from_env() noexcept {
     cfg.bad_checksum_percent = read_pct("MUTFORGE_BAD_CHECKSUM_PCT", cfg.bad_checksum_percent);
     cfg.raw_fallback_percent = read_pct("MUTFORGE_RAW_FALLBACK_PCT", cfg.raw_fallback_percent);
     if (const char* dict_path = std::getenv("MUTFORGE_DICT"); dict_path && *dict_path) {
-        try {
+        if (strict_dict) {
             cfg.dict_tokens = load_dict_file(dict_path);
-        } catch (...) {
-            // Keep default empty dict if optional env var cannot be loaded.
+        } else {
+            try {
+                cfg.dict_tokens = load_dict_file(dict_path);
+            } catch (...) {
+                // Keep default empty dict for legacy non-strict callers.
+            }
         }
     }
     return cfg;
 }
+
+MutatorConfig mutator_config_from_env() noexcept {
+    try {
+        return mutator_config_from_env_impl(false);
+    } catch (...) {
+        return MutatorConfig{};
+    }
+}
+
+MutatorConfig mutator_config_from_env_strict() { return mutator_config_from_env_impl(true); }
 
 StructureMutator::StructureMutator(FrameSpec spec, MutatorConfig cfg)
     : impl_(std::make_unique<Impl>(CompiledSpec::compile(std::move(spec)), cfg)) {}

@@ -37,7 +37,7 @@ struct AflMutatorState {
     std::vector<uint8_t> post_buf;
 
     AflMutatorState(mutforge::FrameSpec spec, uint32_t s)
-        : mutator(std::move(spec), mutforge::mutator_config_from_env()), seed(s == 0 ? 1U : s),
+        : mutator(std::move(spec), mutforge::mutator_config_from_env_strict()), seed(s == 0 ? 1U : s),
           havoc_pct(read_havoc_probability()) {}
 
     uint32_t next_seed() noexcept {

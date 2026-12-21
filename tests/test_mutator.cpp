@@ -359,4 +359,72 @@ MF_TEST(dict_loader_parses_escapes_and_mutator_injects_tokens) {
     MF_EXPECT(saw_hello);
 }
 
+MF_TEST(switch_same_field_count_mixed_kinds_clears_stale_values) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "mixed_same_count",
+      "max_frame_size": 128,
+      "fields": [
+        { "name": "kind", "type": "u8", "min": 1, "max": 2, "enum": [1, 2] },
+        {
+          "name": "body",
+          "type": "switch",
+          "discriminator": "kind",
+          "cases": [
+            {
+              "when": 1,
+              "fields": [
+                { "name": "tag1", "type": "u8" },
+                { "name": "data1", "type": "bytes", "min_len": 1, "max_len": 8 }
+              ]
+            },
+            {
+              "when": 2,
+              "fields": [
+                { "name": "cnt2", "type": "count_of", "width": 1, "target": "items2" },
+                {
+                  "name": "items2",
+                  "type": "repeat",
+                  "count_field": "cnt2",
+                  "min_items": 1,
+                  "max_items": 4,
+                  "item_fields": [{ "name": "v", "type": "u16", "endian": "be" }]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    })"));
+    MutatorConfig cfg;
+    cfg.bad_length_percent = 0;
+    cfg.bad_checksum_percent = 0;
+    cfg.raw_fallback_percent = 0;
+    StructureMutator mut(spec, cfg);
+    std::vector<uint8_t> buf(128, 0);
+    size_t sz = 0;
+    for (uint32_t seed = 1; seed <= 200; ++seed) {
+        sz = mut.mutate(buf.data(), sz, buf.size(), seed);
+        MF_EXPECT(sz >= 2 && sz <= buf.size());
+        std::string reason;
+        if (!validate_sample_strict(spec, {buf.data(), sz}, &reason)) {
+            MF_EXPECT(reason.find("not in allowed enum") != std::string::npos);
+        }
+    }
+}
+
+MF_TEST(mutator_config_from_env_strict_rejects_bad_dict) {
+    setenv("MUTFORGE_DICT", "/definitely/missing_mutforge_dict.dict", 1);
+    bool threw = false;
+    try {
+        (void)mutator_config_from_env_strict();
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    MF_EXPECT(threw);
+    // Legacy non-strict helper remains noexcept and returns empty dict tokens.
+    const auto fallback = mutator_config_from_env();
+    MF_EXPECT(fallback.dict_tokens.empty());
+    unsetenv("MUTFORGE_DICT");
+}
+
 int main() { return mutforge::test::run_all(); }

@@ -22,8 +22,8 @@ const mutforge::StructureMutator* get_mutator() {
             const std::string spec_sha256 = mutforge::sha256_file_hex(spec_path);
             auto spec = mutforge::FrameSpec::load_file(spec_path);
             const std::string spec_name = spec.name;
-            auto mut =
-                std::make_unique<mutforge::StructureMutator>(std::move(spec), mutforge::mutator_config_from_env());
+            auto mut = std::make_unique<mutforge::StructureMutator>(std::move(spec),
+                                                                    mutforge::mutator_config_from_env_strict());
             (void)mutforge::internal::write_handshake_if_requested(spec_name, spec_sha256, "[mutforge_rt]", true);
             return mut;
         } catch (const std::exception& e) {

@@ -26,6 +26,9 @@ struct MutatorConfig {
 // Reads optional MUTFORGE_BAD_LENGTH_PCT / MUTFORGE_BAD_CHECKSUM_PCT / MUTFORGE_RAW_FALLBACK_PCT / MUTFORGE_DICT.
 [[nodiscard]] MutatorConfig mutator_config_from_env() noexcept;
 
+// Same as mutator_config_from_env(), except throws std::runtime_error if MUTFORGE_DICT is set and invalid/unreadable.
+[[nodiscard]] MutatorConfig mutator_config_from_env_strict();
+
 class StructureMutator {
   public:
     explicit StructureMutator(FrameSpec spec, MutatorConfig cfg = {});

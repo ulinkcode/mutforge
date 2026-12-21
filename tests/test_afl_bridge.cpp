@@ -101,6 +101,12 @@ MF_TEST(afl_bridge_dlopen_fuzz_havoc_handshake_and_post_process) {
         read_uint(std::span<const uint8_t>(repaired_ptr, repaired_len), repaired_len - 4, 4, Endian::Big);
     MF_EXPECT_EQ(wire, static_cast<uint64_t>(calc));
 
+    // Fail closed: invalid MUTFORGE_DICT must return nullptr.
+    setenv("MUTFORGE_SPEC", spec_path.c_str(), 1);
+    setenv("MUTFORGE_DICT", "/definitely/missing_dict.dict", 1);
+    MF_EXPECT(init_fn(nullptr, 1U) == nullptr);
+    unsetenv("MUTFORGE_DICT");
+
     // Fail closed: invalid MUTFORGE_SPEC must return nullptr.
     setenv("MUTFORGE_SPEC", "/definitely/missing_spec.json", 1);
     MF_EXPECT(init_fn(nullptr, 1U) == nullptr);
