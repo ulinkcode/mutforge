@@ -188,6 +188,9 @@ FrontierReport analyze_profdata(const std::string& binary_path, const std::strin
         }
         throw std::runtime_error(msg);
     }
+    if (proc.truncated) {
+        throw std::runtime_error("llvm-cov export output exceeded 64 MiB buffer limit");
+    }
     return analyze_llvm_cov_json(Json::parse(proc.output), opts);
 }
 

@@ -47,7 +47,7 @@ void append_capped(std::string& dst, const char* data, size_t n, size_t cap, boo
 
 ProcessResult run_process(const std::vector<std::string>& argv,
                           const std::vector<std::pair<std::string, std::string>>& env_overrides, int timeout_sec,
-                          bool capture_stderr, bool disable_aslr) {
+                          bool capture_stderr, bool disable_aslr, const OutputCallback& on_stdout) {
     if (argv.empty()) {
         throw std::runtime_error("run_process: empty argv");
     }
@@ -167,11 +167,15 @@ ProcessResult run_process(const std::vector<std::string>& argv,
 
         int rc = poll(pfds, nfds, poll_ms);
         if (rc > 0) {
-            auto drain = [&](int fd, std::string& dst, size_t cap, bool& open_flag) {
+            auto drain = [&](int fd, std::string& dst, size_t cap, bool& open_flag, const OutputCallback& cb) {
                 for (;;) {
                     ssize_t n = read(fd, buf, sizeof(buf));
                     if (n > 0) {
-                        append_capped(dst, buf, static_cast<size_t>(n), cap, result.truncated);
+                        if (cb) {
+                            cb(std::string_view(buf, static_cast<size_t>(n)));
+                        } else {
+                            append_capped(dst, buf, static_cast<size_t>(n), cap, result.truncated);
+                        }
                     } else if (n == 0) {
                         open_flag = false;
                         break;
@@ -184,10 +188,10 @@ ProcessResult run_process(const std::vector<std::string>& argv,
                 }
             };
             if (out_slot >= 0 && (pfds[out_slot].revents & (POLLIN | POLLHUP | POLLERR))) {
-                drain(out_pipe[0], result.output, kMaxStdoutBytes, out_open);
+                drain(out_pipe[0], result.output, kMaxStdoutBytes, out_open, on_stdout);
             }
             if (err_slot >= 0 && (pfds[err_slot].revents & (POLLIN | POLLHUP | POLLERR))) {
-                drain(err_pipe[0], result.stderr_output, kMaxStderrBytes, err_open);
+                drain(err_pipe[0], result.stderr_output, kMaxStderrBytes, err_open, {});
             }
         } else if (rc < 0 && errno != EINTR) {
             break;

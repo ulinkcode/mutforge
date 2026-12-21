@@ -1,6 +1,8 @@
 #pragma once
 
+#include <functional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -14,9 +16,13 @@ struct ProcessResult {
     std::string stderr_output; // populated separately when capture_stderr=false
 };
 
+using OutputCallback = std::function<void(std::string_view)>;
+
 // Safely executes argv without invoking a shell (no command injection).
+// If on_stdout is provided, stdout chunks are streamed directly to it instead of buffering in ProcessResult::output.
 [[nodiscard]] ProcessResult run_process(const std::vector<std::string>& argv,
                                         const std::vector<std::pair<std::string, std::string>>& env_overrides = {},
-                                        int timeout_sec = 0, bool capture_stderr = true, bool disable_aslr = false);
+                                        int timeout_sec = 0, bool capture_stderr = true, bool disable_aslr = false,
+                                        const OutputCallback& on_stdout = {});
 
 } // namespace mutforge

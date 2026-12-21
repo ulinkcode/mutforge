@@ -252,6 +252,98 @@ bool is_cpp_source(const std::string& path) {
     return ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".hpp" || ext == ".hh" || ext == ".hxx";
 }
 
+// Streaming pre-filter for `clang -Xclang -ast-dump=json`: collapses huge `CompoundStmt`
+// function-body subtrees down to `{"id": "...", "kind": "CompoundStmt"}` on the fly so real-world
+// multi-thousand-line C/C++ translation units stay small (~1-2 MiB instead of 100+ MiB).
+class CompoundStmtStripper {
+  public:
+    void feed(std::string_view chunk) {
+        pending_.append(chunk);
+        size_t start = 0;
+        for (;;) {
+            const size_t nl = pending_.find('\n', start);
+            if (nl == std::string::npos) {
+                break;
+            }
+            process_line(std::string_view(pending_.data() + start, nl - start));
+            start = nl + 1;
+        }
+        if (start > 0) {
+            pending_.erase(0, start);
+        }
+    }
+
+    void finish() {
+        if (!pending_.empty()) {
+            process_line(pending_);
+            pending_.clear();
+        }
+    }
+
+    std::string& output() noexcept { return out_; }
+
+  private:
+    std::string pending_;
+    std::string out_;
+    int depth_ = 0;
+    bool in_str_ = false;
+    bool esc_ = false;
+    int skip_until_depth_ = -1;
+
+    void advance_json_state(std::string_view line) noexcept {
+        for (char c : line) {
+            if (in_str_) {
+                if (esc_) {
+                    esc_ = false;
+                } else if (c == '\\') {
+                    esc_ = true;
+                } else if (c == '"') {
+                    in_str_ = false;
+                }
+            } else {
+                if (c == '"') {
+                    in_str_ = true;
+                } else if (c == '{') {
+                    ++depth_;
+                } else if (c == '}') {
+                    --depth_;
+                }
+            }
+        }
+    }
+
+    void process_line(std::string_view line) {
+        if (skip_until_depth_ >= 0) {
+            advance_json_state(line);
+            if (depth_ < skip_until_depth_) {
+                out_.append(line);
+                out_.push_back('\n');
+                skip_until_depth_ = -1;
+            }
+            return;
+        }
+
+        const bool is_compound_kind = (line.find("\"kind\": \"CompoundStmt\"") != std::string_view::npos);
+        advance_json_state(line);
+        if (is_compound_kind && !in_str_ && depth_ > 0) {
+            std::string_view trimmed = line;
+            while (!trimmed.empty() && (trimmed.back() == '\r' || trimmed.back() == ' ')) {
+                trimmed.remove_suffix(1);
+            }
+            if (!trimmed.empty() && trimmed.back() == ',') {
+                trimmed.remove_suffix(1);
+            }
+            out_.append(trimmed);
+            out_.push_back('\n');
+            skip_until_depth_ = depth_;
+            return;
+        }
+
+        out_.append(line);
+        out_.push_back('\n');
+    }
+};
+
 } // namespace
 
 std::vector<std::string> load_compile_db_flags(const std::string& compile_db_path, const std::string& source_file) {
@@ -425,7 +517,9 @@ ProtocolIR extract_protocol_ir(const std::string& source_file, const std::string
     }
     argv.push_back(source_file);
 
-    auto proc = run_process(argv, {}, 30, false);
+    CompoundStmtStripper stripper;
+    auto proc = run_process(argv, {}, 60, false, false, [&](std::string_view chunk) { stripper.feed(chunk); });
+    stripper.finish();
     if (proc.exit_code != 0) {
         std::string msg = "clang AST dump failed with exit code " + std::to_string(proc.exit_code);
         if (!proc.stderr_output.empty()) {
@@ -433,7 +527,7 @@ ProtocolIR extract_protocol_ir(const std::string& source_file, const std::string
         }
         throw std::runtime_error(msg);
     }
-    return extract_protocol_ir_from_ast(Json::parse(proc.output), source_file, symbol_filter);
+    return extract_protocol_ir_from_ast(Json::parse(stripper.output()), source_file, symbol_filter);
 }
 
 } // namespace mutforge
