@@ -23,6 +23,9 @@ add_library(mutforge_core STATIC
     src/crash_prover.cpp
     src/proto_extract.cpp
 )
+add_library(mutforge::core ALIAS mutforge_core)
+set_target_properties(mutforge_core PROPERTIES EXPORT_NAME core)
+target_compile_features(mutforge_core PUBLIC cxx_std_20)
 target_include_directories(mutforge_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -132,13 +135,20 @@ if(MUTFORGE_BUILD_TESTS)
     add_test(NAME test_afl_bridge COMMAND test_afl_bridge)
 endif()
 
-install(TARGETS mutforge mutforge_fuzzer_rt mutforge_afl
+install(TARGETS mutforge mutforge_core mutforge_fuzzer_rt mutforge_afl
     EXPORT mutforgeTargets
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(DIRECTORY include/mutforge DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES
+    mcp/mutforge_mcp.py
+    docs/framespec.schema.json
+    docs/framespec.md
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/mutforge
+)
+install(DIRECTORY examples DESTINATION ${CMAKE_INSTALL_DATADIR}/mutforge)
 install(EXPORT mutforgeTargets
     FILE mutforgeTargets.cmake
     NAMESPACE mutforge::

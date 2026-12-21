@@ -2,6 +2,7 @@
 #include <mutforge/process.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -180,16 +181,19 @@ FrontierReport analyze_llvm_cov_json(const Json& cov_json, const FrontierOptions
 
 FrontierReport analyze_profdata(const std::string& binary_path, const std::string& profdata_path,
                                 const FrontierOptions& opts) {
-    auto proc = run_process({"llvm-cov", "export", binary_path, "-instr-profile=" + profdata_path}, {}, 60, false);
+    const char* env_cov = std::getenv("MUTFORGE_LLVM_COV");
+    const std::string llvm_cov_bin = (env_cov && *env_cov) ? std::string(env_cov) : std::string("llvm-cov");
+    auto proc = run_process(
+        {llvm_cov_bin, "export", "-skip-expansions", binary_path, "-instr-profile=" + profdata_path}, {}, 60, false);
     if (proc.exit_code != 0) {
-        std::string msg = "llvm-cov export failed with exit code " + std::to_string(proc.exit_code);
+        std::string msg = llvm_cov_bin + " export failed with exit code " + std::to_string(proc.exit_code);
         if (!proc.stderr_output.empty()) {
             msg += ": " + proc.stderr_output.substr(0, 400);
         }
         throw std::runtime_error(msg);
     }
     if (proc.truncated) {
-        throw std::runtime_error("llvm-cov export output exceeded 64 MiB buffer limit");
+        throw std::runtime_error(llvm_cov_bin + " export output exceeded 64 MiB buffer limit");
     }
     return analyze_llvm_cov_json(Json::parse(proc.output), opts);
 }

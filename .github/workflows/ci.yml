@@ -97,17 +97,22 @@ jobs:
           ctest --test-dir build-gcc --output-on-failure
           cmake --install build-gcc --prefix /tmp/mf_install
 
-      - name: Verify downstream find_package(mutforge) consumer
+      - name: Verify downstream find_package(mutforge) SDK (core + fuzzer_rt + assets)
         run: |
+          test -f /tmp/mf_install/share/mutforge/mutforge_mcp.py
+          test -f /tmp/mf_install/share/mutforge/framespec.schema.json
+          test -f /tmp/mf_install/share/mutforge/examples/png.spec.json
           mkdir -p /tmp/mf_consumer
           cat > /tmp/mf_consumer/CMakeLists.txt << 'EOF'
           cmake_minimum_required(VERSION 3.20)
           project(consumer LANGUAGES CXX)
-          find_package(mutforge REQUIRED)
-          add_executable(consumer main.cpp)
-          target_link_libraries(consumer PRIVATE mutforge::fuzzer_rt)
+          find_package(mutforge 0.3 REQUIRED)
+          add_executable(consumer_rt main_rt.cpp)
+          target_link_libraries(consumer_rt PRIVATE mutforge::fuzzer_rt)
+          add_executable(consumer_core main_core.cpp)
+          target_link_libraries(consumer_core PRIVATE mutforge::core)
           EOF
-          cat > /tmp/mf_consumer/main.cpp << 'EOF'
+          cat > /tmp/mf_consumer/main_rt.cpp << 'EOF'
           #include <mutforge/mutator.hpp>
           extern "C" size_t LLVMFuzzerMutate(uint8_t*, size_t, size_t) { return 0; }
           int main() {
@@ -117,7 +122,19 @@ jobs:
               return mut.generate_bytes(1, 16).size() == 1 ? 0 : 1;
           }
           EOF
+          cat > /tmp/mf_consumer/main_core.cpp << 'EOF'
+          #include <mutforge/crash_prover.hpp>
+          #include <mutforge/frame_spec.hpp>
+          int main() {
+              auto rep = mutforge::parse_sanitizer_output("ok", 0);
+              auto spec = mutforge::FrameSpec::from_json(mutforge::Json::parse(
+                  "{\"name\":\"t\",\"fields\":[{\"name\":\"a\",\"type\":\"u8\"}]}"));
+              uint8_t b = 42;
+              return (!rep.crashed && mutforge::validate_sample_strict(spec, {&b, 1})) ? 0 : 1;
+          }
+          EOF
           CC=gcc CXX=g++ cmake -S /tmp/mf_consumer -B /tmp/mf_consumer/build -G Ninja \
             -DCMAKE_PREFIX_PATH=/tmp/mf_install
           cmake --build /tmp/mf_consumer/build
-          /tmp/mf_consumer/build/consumer
+          /tmp/mf_consumer/build/consumer_rt
+          /tmp/mf_consumer/build/consumer_core

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -159,13 +160,73 @@ void clear_managed_campaign_outputs(const fs::path& work_dir) {
         if (fs::exists(d))
             fs::remove_all(d);
     }
-    const fs::path managed_files[] = {work_dir / "fuzzer.log", work_dir / "campaign.profraw",
-                                      work_dir / "campaign.profdata", work_dir / "replay.profraw",
-                                      work_dir / ".mutforge_rt_handshake"};
+    const fs::path managed_files[] = {
+        work_dir / "fuzzer.log",     work_dir / "campaign.profraw",       work_dir / "campaign.profdata",
+        work_dir / "replay.profraw", work_dir / ".mutforge_rt_handshake", work_dir / ".mutforge_rt_handshake.tmp",
+        work_dir / "run.json"};
     for (const auto& f : managed_files) {
         std::error_code ec;
         fs::remove(f, ec);
     }
+    if (fs::exists(work_dir) && fs::is_directory(work_dir)) {
+        for (const auto& entry : fs::directory_iterator(work_dir)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("replay_art_", 0) == 0 && name.size() > 8 &&
+                name.compare(name.size() - 8, 8, ".profraw") == 0) {
+                std::error_code ec;
+                fs::remove(entry.path(), ec);
+            }
+        }
+    }
+}
+
+std::string fnv1a_file_hex(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs)
+        throw std::runtime_error("cannot hash file: " + path);
+    uint64_t h = 14695981039346656037ULL;
+    char buf[8192];
+    while (ifs.read(buf, sizeof(buf)) || ifs.gcount() > 0) {
+        const std::streamsize n = ifs.gcount();
+        for (std::streamsize i = 0; i < n; ++i) {
+            h ^= static_cast<unsigned char>(buf[i]);
+            h *= 1099511628211ULL;
+        }
+    }
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(hex);
+}
+
+std::string generate_nonce_hex() {
+    uint64_t v = 0;
+    std::ifstream urand("/dev/urandom", std::ios::binary);
+    if (urand && urand.read(reinterpret_cast<char*>(&v), sizeof(v))) {
+        // filled from OS CSPRNG
+    } else {
+        struct timespec ts {};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        v = static_cast<uint64_t>(ts.tv_nsec) ^ (static_cast<uint64_t>(ts.tv_sec) << 21U) ^
+            (static_cast<uint64_t>(getpid()) << 43U);
+    }
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(v));
+    return std::string(hex);
+}
+
+std::string read_env_or(const char* name, std::string_view fallback) {
+    if (const char* v = std::getenv(name); v && *v)
+        return std::string(v);
+    return std::string(fallback);
+}
+
+std::string current_utc_iso8601() {
+    const std::time_t now = std::time(nullptr);
+    struct tm tm_buf {};
+    gmtime_r(&now, &tm_buf);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_buf);
+    return std::string(buf);
 }
 
 std::string to_lower_copy(std::string_view sv) {
@@ -486,13 +547,28 @@ int cmd_draft(const std::vector<std::string>& args) {
     for (size_t fi = 0; fi < chosen->fields.size();) {
         const auto& f = chosen->fields[fi];
         if (f.is_bitfield && f.bit_width > 0) {
+            const std::string& base_ty = !f.desugared_type.empty() ? f.desugared_type : f.type;
+            size_t storage_bytes = scalar_type_bytes(base_ty);
+            if (storage_bytes == 0)
+                storage_bytes = 4; // conservative default when storage unit is unknown
+            const size_t storage_bits = storage_bytes * 8;
             size_t total_bits = 0;
+            bool mixed_storage = false;
+            bool has_anonymous = false;
             Json parts = Json::array();
             while (fi < chosen->fields.size() && chosen->fields[fi].is_bitfield && chosen->fields[fi].bit_width > 0) {
                 const auto& bf = chosen->fields[fi];
-                if (total_bits + bf.bit_width > 64)
+                const std::string& cur_ty = !bf.desugared_type.empty() ? bf.desugared_type : bf.type;
+                const size_t cur_bytes = scalar_type_bytes(cur_ty);
+                if (cur_bytes != 0 && cur_bytes != storage_bytes) {
+                    mixed_storage = true;
                     break;
-                std::string pname = bf.name.empty() ? ("pad_bits_" + std::to_string(fi)) : bf.name;
+                }
+                if (total_bits + bf.bit_width > storage_bits)
+                    break;
+                if (bf.name.empty())
+                    has_anonymous = true;
+                std::string pname = bf.name.empty() ? ("anon_bits_" + std::to_string(fi)) : bf.name;
                 while (!used_names.insert(pname).second) {
                     pname += "_" + std::to_string(fi);
                 }
@@ -502,19 +578,11 @@ int cmd_draft(const std::vector<std::string>& args) {
                 parts.as_array().push_back(std::move(pj));
                 total_bits += bf.bit_width;
                 ++fi;
-                if (total_bits == 8 || total_bits == 16 || total_bits == 32 || total_bits == 64) {
+                if (total_bits == storage_bits) {
                     break;
                 }
             }
-            size_t width_bytes = 1;
-            if (total_bits <= 8)
-                width_bytes = 1;
-            else if (total_bits <= 16)
-                width_bytes = 2;
-            else if (total_bits <= 32)
-                width_bytes = 4;
-            else
-                width_bytes = 8;
+            const size_t width_bytes = storage_bytes;
             if (total_bits < width_bytes * 8) {
                 Json pad = Json::object();
                 std::string pad_name = "bf_pad_" + std::to_string(bf_group_idx);
@@ -527,6 +595,12 @@ int cmd_draft(const std::vector<std::string>& args) {
             while (!used_names.insert(grp_name).second) {
                 grp_name += "_x";
             }
+            if (!chosen->is_packed && width_bytes > 1 && (host_offset % width_bytes) != 0) {
+                const size_t pad = width_bytes - (host_offset % width_bytes);
+                notes.push_back("WARNING: unpacked struct '" + chosen->name + "' has " + std::to_string(pad) +
+                                "-byte C host alignment padding before bitfield group '" + grp_name + "'");
+                host_offset += pad;
+            }
             Json bfj = Json::object();
             bfj["name"] = grp_name;
             bfj["type"] = "bitfield";
@@ -536,7 +610,17 @@ int cmd_draft(const std::vector<std::string>& args) {
             bfj["parts"] = std::move(parts);
             fields.as_array().push_back(std::move(bfj));
             notes.push_back("WARNING: grouped C bitfields into '" + grp_name + "' (" + std::to_string(width_bytes) +
-                            "B) — C bitfield MSB/LSB order is compiler/ABI-dependent; verify against wire captures");
+                            "B storage unit from '" + base_ty +
+                            "') — C bitfield MSB/LSB order and packing are compiler/ABI-dependent; verify against wire "
+                            "captures");
+            if (mixed_storage) {
+                notes.push_back("WARNING: consecutive C bitfields in '" + chosen->name +
+                                "' mix underlying storage types — verify exact byte boundaries");
+            }
+            if (has_anonymous) {
+                notes.push_back("WARNING: struct '" + chosen->name +
+                                "' contains anonymous C bitfield padding — verify wire bits");
+            }
             host_offset += width_bytes;
             max_align = std::max(max_align, width_bytes);
             continue;
@@ -763,6 +847,7 @@ struct CampaignOptions {
     size_t auto_seed_count = 0; // Explicit only; default 0 for fair comparison
     bool resume = false;
     bool overwrite = false;
+    std::vector<std::string> extra_fuzzer_args;
 };
 
 struct CampaignStats {
@@ -772,6 +857,7 @@ struct CampaignStats {
                              // hard_timeout, no_fuzzer_stats, nonzero_exit, signal
     std::string error;
     std::string run_dir;
+    std::string manifest_path;
     int time_budget_sec = 0;
     size_t initial_seeds = 0;
     int exit_code = -1;
@@ -785,6 +871,9 @@ struct CampaignStats {
     bool dedup_complete = true;
     std::string first_crash;
     bool coverage_ok = false;
+    bool coverage_complete = false;
+    std::string coverage_scope = "none"; // campaign, corpus_and_artifacts, corpus_only, none
+    std::string coverage_note;
     std::string coverage_error;
     FrontierReport frontier;
 };
@@ -820,15 +909,134 @@ std::string extract_last_nonempty_line(std::string_view text) {
     return line;
 }
 
+bool verify_handshake_json(const fs::path& hs_path, const std::string& expected_nonce,
+                           const std::string& expected_spec_hash, const std::string& expected_spec_name) {
+    if (!fs::exists(hs_path))
+        return false;
+    std::ifstream ifs(hs_path);
+    if (!ifs)
+        return false;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    try {
+        Json j = Json::parse(oss.str());
+        if (!j.is_object())
+            return false;
+        const auto* ready = j.find("ready");
+        const auto* nonce = j.find("nonce");
+        const auto* sh = j.find("spec_hash");
+        const auto* sn = j.find("spec_name");
+        return ready && ready->is_bool() && ready->as_bool() && nonce && nonce->is_string() &&
+               nonce->as_string() == expected_nonce && sh && sh->is_string() && sh->as_string() == expected_spec_hash &&
+               sn && sn->is_string() && sn->as_string() == expected_spec_name;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Fast startup probe (-runs=0, ~15ms) verifying mutforge_fuzzer_rt loaded the exact spec with a fresh nonce
+// BEFORE spending any fuzzing budget (or running the Plain side of `bench`).
+bool preflight_runtime_handshake(const std::string& bin_path, const std::string& spec_path,
+                                 const std::string& spec_hash, const std::string& spec_name,
+                                 const fs::path& probe_hs_path, std::string& out_reason, std::string& out_error) {
+    std::error_code ec;
+    fs::remove(probe_hs_path, ec);
+    const std::string nonce = generate_nonce_hex();
+    auto probe = run_process({bin_path, "-runs=0"},
+                             {{"MUTFORGE_SPEC", spec_path},
+                              {"MUTFORGE_HANDSHAKE_FILE", probe_hs_path.string()},
+                              {"MUTFORGE_HANDSHAKE_NONCE", nonce},
+                              {"ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0"}},
+                             10, true, true);
+    const bool ok = verify_handshake_json(probe_hs_path, nonce, spec_hash, spec_name);
+    fs::remove(probe_hs_path, ec);
+    if (ok) {
+        return true;
+    }
+    if (probe.launch_failed) {
+        out_reason = "launch_error";
+        out_error = "failed to execute fuzzer binary: " + bin_path;
+    } else if (probe.output.find("[mutforge_rt] fatal:") != std::string::npos) {
+        out_reason = "runtime_error";
+        out_error = "MutForge runtime aborted during startup probe: " + extract_last_nonempty_line(probe.output);
+    } else {
+        out_reason = "runtime_not_loaded";
+        out_error = "fast startup probe failed: '" + bin_path +
+                    "' did not load mutforge_fuzzer_rt for MUTFORGE_SPEC (did you pass a plain LibFuzzer binary or "
+                    "forget to link mutforge::fuzzer_rt?)";
+    }
+    return false;
+}
+
+Json current_mutator_env_json() {
+    Json m = Json::object();
+    m["MUTFORGE_BAD_LENGTH_PCT"] = read_env_or("MUTFORGE_BAD_LENGTH_PCT", "3");
+    m["MUTFORGE_BAD_CHECKSUM_PCT"] = read_env_or("MUTFORGE_BAD_CHECKSUM_PCT", "3");
+    m["MUTFORGE_RAW_FALLBACK_PCT"] = read_env_or("MUTFORGE_RAW_FALLBACK_PCT", "5");
+    return m;
+}
+
+Json build_run_manifest(const CampaignOptions& opt, const std::string& bin_hash, const std::string& spec_hash) {
+    Json j = Json::object();
+    j["schema_version"] = 1;
+    j["created_utc"] = current_utc_iso8601();
+    j["binary_path"] = opt.bin_path;
+    j["binary_hash"] = bin_hash;
+    j["spec_path"] = opt.spec_path;
+    j["spec_hash"] = spec_hash;
+    j["mutator_env"] = current_mutator_env_json();
+    Json fa = Json::array();
+    for (const auto& a : opt.extra_fuzzer_args) {
+        fa.as_array().push_back(a);
+    }
+    j["extra_fuzzer_args"] = std::move(fa);
+    j["llvm_profdata"] = read_env_or("MUTFORGE_LLVM_PROFDATA", "llvm-profdata");
+    j["llvm_cov"] = read_env_or("MUTFORGE_LLVM_COV", "llvm-cov");
+    return j;
+}
+
+void verify_resume_manifest(const fs::path& manifest_path, const std::string& bin_hash, const std::string& spec_hash) {
+    if (!fs::exists(manifest_path)) {
+        throw std::runtime_error("--resume requires an existing run.json manifest to verify experiment identity: " +
+                                 manifest_path.string());
+    }
+    std::ifstream ifs(manifest_path);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    Json prev = Json::parse(oss.str());
+    if (!prev.is_object()) {
+        throw std::runtime_error("corrupt run.json manifest in " + manifest_path.string());
+    }
+    auto check_str = [&](const char* key, const std::string& expected, const char* label) {
+        const auto* v = prev.find(key);
+        const std::string got = (v && v->is_string()) ? v->as_string() : "";
+        if (got != expected) {
+            throw std::runtime_error(std::string("--resume mismatch: ") + label + " changed (recorded '" + got +
+                                     "', current '" + expected + "'); use a fresh --out or --overwrite");
+        }
+    };
+    check_str("binary_hash", bin_hash, "target binary");
+    check_str("spec_hash", spec_hash, "FrameSpec");
+
+    const auto* prev_env = prev.find("mutator_env");
+    const Json cur_env = current_mutator_env_json();
+    if (!prev_env || !prev_env->is_object() || prev_env->dump() != cur_env.dump()) {
+        throw std::runtime_error("--resume mismatch: mutator environment (MUTFORGE_*_PCT) changed since original run");
+    }
+}
+
 CampaignStats run_campaign(const CampaignOptions& opt) {
     CampaignStats stats;
     stats.run_dir = opt.work_dir.string();
     stats.time_budget_sec = opt.duration_sec;
 
     ensure_executable_file(opt.bin_path, "fuzzer binary");
+    const std::string bin_hash = fnv1a_file_hex(opt.bin_path);
     std::optional<FrameSpec> loaded_spec;
+    std::string spec_hash;
     if (!opt.spec_path.empty()) {
         loaded_spec = FrameSpec::load_file(opt.spec_path);
+        spec_hash = fnv1a_file_hex(opt.spec_path);
     }
     if (!opt.seed_corpus.empty()) {
         if (!fs::exists(opt.seed_corpus) || !fs::is_directory(opt.seed_corpus)) {
@@ -839,6 +1047,8 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     const fs::path corpus_dir = opt.work_dir / "corpus";
     const fs::path artifact_dir = opt.work_dir / "artifacts";
     const fs::path handshake_file = opt.work_dir / ".mutforge_rt_handshake";
+    const fs::path manifest_path = opt.work_dir / "run.json";
+    stats.manifest_path = manifest_path.string();
 
     if (opt.resume) {
         const bool has_prior_run = fs::exists(opt.work_dir) && fs::is_directory(opt.work_dir) &&
@@ -848,6 +1058,7 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
                 "--resume requires an existing MutForge run directory with corpus/ or fuzzer.log: " +
                 opt.work_dir.string());
         }
+        verify_resume_manifest(manifest_path, bin_hash, spec_hash);
     } else if (dir_has_entries(corpus_dir) || dir_has_entries(artifact_dir)) {
         if (opt.overwrite) {
             clear_managed_campaign_outputs(opt.work_dir);
@@ -860,6 +1071,25 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
 
     fs::create_directories(corpus_dir);
     fs::create_directories(artifact_dir);
+
+    // Fast pre-flight handshake probe (~15ms) before spending any fuzzing budget!
+    if (!opt.spec_path.empty() && loaded_spec) {
+        std::string pre_reason;
+        std::string pre_err;
+        if (!preflight_runtime_handshake(opt.bin_path, opt.spec_path, spec_hash, loaded_spec->name, handshake_file,
+                                         pre_reason, pre_err)) {
+            stats.ok = false;
+            stats.runtime_verified = false;
+            stats.stop_reason = pre_reason;
+            stats.error = pre_err;
+            return stats;
+        }
+    }
+
+    if (!opt.resume) {
+        write_text_file(manifest_path.string(), build_run_manifest(opt, bin_hash, spec_hash).dump(2) + "\n");
+    }
+
     {
         std::error_code ec;
         fs::remove(handshake_file, ec);
@@ -898,6 +1128,7 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
 
     const fs::path profraw = opt.work_dir / "campaign.profraw";
     const fs::path profdata = opt.work_dir / "campaign.profdata";
+    const std::string campaign_nonce = generate_nonce_hex();
 
     std::vector<std::pair<std::string, std::string>> env = {
         {"LLVM_PROFILE_FILE", profraw.string()},
@@ -907,7 +1138,19 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     if (!opt.spec_path.empty()) {
         env.emplace_back("MUTFORGE_SPEC", opt.spec_path);
         env.emplace_back("MUTFORGE_HANDSHAKE_FILE", handshake_file.string());
+        env.emplace_back("MUTFORGE_HANDSHAKE_NONCE", campaign_nonce);
     }
+
+    std::vector<std::string> argv = {
+        opt.bin_path,
+        "-max_total_time=" + std::to_string(opt.duration_sec),
+        "-artifact_prefix=" + artifact_dir.string() + "/",
+        "-print_final_stats=1",
+    };
+    for (const auto& extra : opt.extra_fuzzer_args) {
+        argv.push_back(extra);
+    }
+    argv.push_back(corpus_dir.string());
 
     std::cerr << "[mutforge] running " << opt.bin_path << " (budget=" << opt.duration_sec
               << "s, initial_seeds=" << stats.initial_seeds << ", out=" << opt.work_dir.string() << ")...\n";
@@ -918,38 +1161,35 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     std::string fuzzer_log;
     std::string pending_line;
 
-    auto proc =
-        run_process({opt.bin_path, "-max_total_time=" + std::to_string(opt.duration_sec),
-                     "-artifact_prefix=" + artifact_dir.string() + "/", "-print_final_stats=1", corpus_dir.string()},
-                    env, opt.duration_sec + 15, true, true, [&](std::string_view chunk) {
-                        if (chunk.size() >= kMaxFuzzerLogBytes) {
-                            fuzzer_log.assign(chunk.substr(chunk.size() - kMaxFuzzerLogBytes));
-                        } else {
-                            if (fuzzer_log.size() + chunk.size() > kMaxFuzzerLogBytes) {
-                                const size_t drop = (fuzzer_log.size() + chunk.size()) - kMaxFuzzerLogBytes;
-                                fuzzer_log.erase(0, drop);
-                            }
-                            fuzzer_log.append(chunk);
-                        }
+    auto proc = run_process(argv, env, opt.duration_sec + 15, true, true, [&](std::string_view chunk) {
+        if (chunk.size() >= kMaxFuzzerLogBytes) {
+            fuzzer_log.assign(chunk.substr(chunk.size() - kMaxFuzzerLogBytes));
+        } else {
+            if (fuzzer_log.size() + chunk.size() > kMaxFuzzerLogBytes) {
+                const size_t drop = (fuzzer_log.size() + chunk.size()) - kMaxFuzzerLogBytes;
+                fuzzer_log.erase(0, drop);
+            }
+            fuzzer_log.append(chunk);
+        }
 
-                        // Emit throttled LibFuzzer progress lines to stderr so long campaigns stay responsive.
-                        pending_line.append(chunk);
-                        size_t nl = 0;
-                        while ((nl = pending_line.find('\n')) != std::string::npos) {
-                            std::string line = pending_line.substr(0, nl);
-                            pending_line.erase(0, nl + 1);
-                            if (!line.empty() && line[0] == '#') {
-                                const double now = monotonic_sec();
-                                if (now - last_progress_t >= 2.0) {
-                                    std::cerr << "[mutforge] " << line << "\n";
-                                    last_progress_t = now;
-                                }
-                            }
-                        }
-                        if (pending_line.size() > 4096) {
-                            pending_line.erase(0, pending_line.size() - 1024);
-                        }
-                    });
+        // Emit throttled LibFuzzer progress lines to stderr so long campaigns stay responsive.
+        pending_line.append(chunk);
+        size_t nl = 0;
+        while ((nl = pending_line.find('\n')) != std::string::npos) {
+            std::string line = pending_line.substr(0, nl);
+            pending_line.erase(0, nl + 1);
+            if (!line.empty() && line[0] == '#') {
+                const double now = monotonic_sec();
+                if (now - last_progress_t >= 2.0) {
+                    std::cerr << "[mutforge] " << line << "\n";
+                    last_progress_t = now;
+                }
+            }
+        }
+        if (pending_line.size() > 4096) {
+            pending_line.erase(0, pending_line.size() - 1024);
+        }
+    });
     const double t1 = monotonic_sec();
 
     stats.elapsed_sec = t1 - t0;
@@ -964,10 +1204,12 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
 
     // Deduplicate and verify ONLY real crashes in artifacts/.
     std::unordered_set<std::string> seen_hashes;
+    std::vector<fs::path> artifact_paths;
     for (const auto& entry : fs::directory_iterator(artifact_dir)) {
         if (!entry.is_regular_file())
             continue;
         ++stats.crash_files;
+        artifact_paths.push_back(entry.path());
         auto cr = prove_crash(opt.bin_path, entry.path().string(), 10);
         if (cr.crashed) {
             if (stats.first_crash.empty()) {
@@ -983,18 +1225,9 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     stats.unique_crashes = seen_hashes.size();
     stats.dedup_complete = (stats.undeduplicated_crashes == 0);
 
-    // Verify mutforge_fuzzer_rt handshake whenever --spec was requested.
+    // Verify campaign handshake JSON (matching nonce + spec_hash + spec_name).
     if (!opt.spec_path.empty() && loaded_spec) {
-        if (fs::exists(handshake_file)) {
-            std::ifstream hfs(handshake_file);
-            std::string marker;
-            std::string hs_spec_name;
-            std::getline(hfs, marker);
-            std::getline(hfs, hs_spec_name);
-            if (marker == "mutforge_rt_ready" && hs_spec_name == loaded_spec->name) {
-                stats.runtime_verified = true;
-            }
-        }
+        stats.runtime_verified = verify_handshake_json(handshake_file, campaign_nonce, spec_hash, loaded_spec->name);
     }
 
     // Fail-closed outcome classification.
@@ -1011,8 +1244,7 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
         stats.ok = false;
         stats.stop_reason = "runtime_not_loaded";
         stats.error = "MUTFORGE_SPEC was provided, but '" + opt.bin_path +
-                      "' never loaded mutforge_fuzzer_rt (did you pass a plain LibFuzzer binary or forget to link "
-                      "mutforge::fuzzer_rt?)";
+                      "' did not produce a valid campaign runtime handshake (nonce/spec_hash mismatch)";
     } else if (proc.timed_out) {
         stats.ok = false;
         stats.stop_reason = "hard_timeout";
@@ -1041,33 +1273,71 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
         stats.error = "fuzzer exited with code " + std::to_string(proc.exit_code) + " without a verified crash";
     }
 
-    // Collect source-based coverage only when campaign itself ran cleanly or found a crash.
+    // Collect source-based coverage and explicitly record coverage_scope / coverage_complete.
     if (stats.ok) {
-        const fs::path replay_profraw = opt.work_dir / "replay.profraw";
-        fs::path active_profraw;
+        std::vector<std::string> profraw_inputs;
         uint64_t cov_min_hits = 5;
 
         if (fs::exists(profraw) && fs::file_size(profraw) > 0) {
-            active_profraw = profraw;
+            profraw_inputs.push_back(profraw.string());
+            stats.coverage_scope = "campaign";
+            stats.coverage_complete = true;
         } else {
+            const fs::path replay_profraw = opt.work_dir / "replay.profraw";
             auto replay = run_process(
                 {opt.bin_path, "-runs=0", corpus_dir.string()},
                 {{"LLVM_PROFILE_FILE", replay_profraw.string()}, {"ASAN_OPTIONS", "detect_leaks=0"}}, 30, true, true);
             if (!replay.launch_failed && fs::exists(replay_profraw) && fs::file_size(replay_profraw) > 0) {
-                active_profraw = replay_profraw;
+                profraw_inputs.push_back(replay_profraw.string());
                 cov_min_hits = 1;
+            }
+            // Attempt to also capture coverage for crashing artifacts.
+            size_t art_flushed = 0;
+            for (size_t ai = 0; ai < artifact_paths.size(); ++ai) {
+                const fs::path art_profraw = opt.work_dir / ("replay_art_" + std::to_string(ai) + ".profraw");
+                (void)run_process(
+                    {opt.bin_path, artifact_paths[ai].string()},
+                    {{"LLVM_PROFILE_FILE", art_profraw.string()}, {"ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0"}},
+                    10, true, true);
+                if (fs::exists(art_profraw) && fs::file_size(art_profraw) > 0) {
+                    profraw_inputs.push_back(art_profraw.string());
+                    ++art_flushed;
+                }
+            }
+            if (artifact_paths.empty()) {
+                stats.coverage_scope = profraw_inputs.empty() ? "none" : "corpus_only";
+                stats.coverage_complete = !profraw_inputs.empty();
+            } else if (art_flushed == artifact_paths.size()) {
+                stats.coverage_scope = "corpus_and_artifacts";
+                stats.coverage_complete = true;
+            } else {
+                stats.coverage_scope = profraw_inputs.empty() ? "none" : "corpus_only";
+                stats.coverage_complete = false;
+                stats.coverage_note =
+                    "crashing process exited before LLVM profile flush; coverage reflects corpus replay only and "
+                    "excludes " +
+                    std::to_string(artifact_paths.size() - art_flushed) + " crashing artifact(s)";
             }
         }
 
-        if (active_profraw.empty()) {
+        if (profraw_inputs.empty()) {
             stats.coverage_ok = false;
+            stats.coverage_complete = false;
+            stats.coverage_scope = "none";
             stats.coverage_error = "no LLVM profile data produced (binary may lack -fcoverage-mapping)";
         } else {
-            auto merge = run_process(
-                {"llvm-profdata", "merge", "-sparse", active_profraw.string(), "-o", profdata.string()}, {}, 30, true);
+            const std::string profdata_bin = read_env_or("MUTFORGE_LLVM_PROFDATA", "llvm-profdata");
+            std::vector<std::string> merge_argv = {profdata_bin, "merge", "-sparse"};
+            for (const auto& p : profraw_inputs) {
+                merge_argv.push_back(p);
+            }
+            merge_argv.push_back("-o");
+            merge_argv.push_back(profdata.string());
+            auto merge = run_process(merge_argv, {}, 30, true);
             if (merge.launch_failed || merge.exit_code != 0 || !fs::exists(profdata)) {
                 stats.coverage_ok = false;
-                stats.coverage_error = "llvm-profdata merge failed (exit=" + std::to_string(merge.exit_code) +
+                stats.coverage_complete = false;
+                stats.coverage_error = profdata_bin + " merge failed (exit=" + std::to_string(merge.exit_code) +
                                        "): " + extract_last_nonempty_line(merge.output);
                 std::cerr << "[mutforge] warning: " << stats.coverage_error << "\n";
             } else {
@@ -1080,6 +1350,7 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
                     stats.coverage_ok = true;
                 } catch (const std::exception& e) {
                     stats.coverage_ok = false;
+                    stats.coverage_complete = false;
                     stats.coverage_error = std::string("llvm-cov export failed: ") + e.what();
                     std::cerr << "[mutforge] warning: " << stats.coverage_error << "\n";
                 }
@@ -1089,7 +1360,7 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
 
     std::cerr << "[mutforge] finished in " << std::fixed << std::setprecision(2) << stats.elapsed_sec
               << "s (execs=" << stats.total_runs << ", stop_reason=" << stats.stop_reason
-              << ", unique_crashes=" << stats.unique_crashes << ")\n";
+              << ", coverage_scope=" << stats.coverage_scope << ", unique_crashes=" << stats.unique_crashes << ")\n";
     return stats;
 }
 
@@ -1105,8 +1376,14 @@ void print_fuzz_help() {
               << "  --time <sec>              Fuzzing time budget in seconds (1..86400, default: 15)\n"
               << "  --corpus <dir>            Copy initial seeds from an existing corpus directory\n"
               << "  --auto-seed <N>           Explicitly generate N initial seeds from --spec (0..100000, default: 0)\n"
+              << "  --dict <file>             Pass LibFuzzer dictionary (-dict=<file>)\n"
+              << "  --jobs <N>                Pass LibFuzzer -jobs=<N>\n"
+              << "  --workers <N>             Pass LibFuzzer -workers=<N>\n"
+              << "  --rss-limit-mb <MB>       Pass LibFuzzer -rss_limit_mb=<MB>\n"
+              << "  --timeout-per-input <sec> Pass LibFuzzer -timeout=<sec>\n"
+              << "  --fuzzer-arg <flag>       Pass an extra raw LibFuzzer flag (repeatable)\n"
               << "  -o, --out <dir>           Output directory (default: ./mutforge_runs/fuzz_<timestamp>_<pid>)\n"
-              << "  --resume                  Reuse existing corpus/artifacts in --out\n"
+              << "  --resume                  Resume existing run in --out (verifies run.json identity)\n"
               << "  --overwrite               Clear managed corpus/artifacts/logs in --out before starting\n"
               << "  --filter <substr>         Filename substring filter for coverage summary\n"
               << "  -h, --help                Show this help\n";
@@ -1139,7 +1416,26 @@ int cmd_fuzz(const std::vector<std::string>& args) {
         else if (args[i] == "--auto-seed")
             opt.auto_seed_count = static_cast<size_t>(
                 parse_int_strict(require_value(args, i, "--auto-seed"), "--auto-seed", 0, kMaxSeedCount));
-        else if (args[i] == "--resume")
+        else if (args[i] == "--dict") {
+            const std::string dict_path = require_value(args, i, "--dict");
+            ensure_regular_file(dict_path, "dictionary file");
+            opt.extra_fuzzer_args.push_back("-dict=" + dict_path);
+        } else if (args[i] == "--jobs") {
+            const auto j = parse_int_strict(require_value(args, i, "--jobs"), "--jobs", 1, 1024);
+            opt.extra_fuzzer_args.push_back("-jobs=" + std::to_string(j));
+        } else if (args[i] == "--workers") {
+            const auto w = parse_int_strict(require_value(args, i, "--workers"), "--workers", 1, 1024);
+            opt.extra_fuzzer_args.push_back("-workers=" + std::to_string(w));
+        } else if (args[i] == "--rss-limit-mb") {
+            const auto mb = parse_int_strict(require_value(args, i, "--rss-limit-mb"), "--rss-limit-mb", 0, 1048576);
+            opt.extra_fuzzer_args.push_back("-rss_limit_mb=" + std::to_string(mb));
+        } else if (args[i] == "--timeout-per-input") {
+            const auto to =
+                parse_int_strict(require_value(args, i, "--timeout-per-input"), "--timeout-per-input", 1, 3600);
+            opt.extra_fuzzer_args.push_back("-timeout=" + std::to_string(to));
+        } else if (args[i] == "--fuzzer-arg") {
+            opt.extra_fuzzer_args.push_back(require_value(args, i, "--fuzzer-arg"));
+        } else if (args[i] == "--resume")
             opt.resume = true;
         else if (args[i] == "--overwrite")
             opt.overwrite = true;
@@ -1162,6 +1458,7 @@ int cmd_fuzz(const std::vector<std::string>& args) {
     if (!st.error.empty())
         report["error"] = st.error;
     report["run_dir"] = st.run_dir;
+    report["manifest_path"] = st.manifest_path;
     report["time_budget_sec"] = st.time_budget_sec;
     report["initial_seeds"] = st.initial_seeds;
     report["elapsed_sec"] = st.elapsed_sec;
@@ -1173,6 +1470,10 @@ int cmd_fuzz(const std::vector<std::string>& args) {
     report["dedup_complete"] = st.dedup_complete;
     report["first_crash"] = st.first_crash;
     report["coverage_ok"] = st.coverage_ok;
+    report["coverage_complete"] = st.coverage_complete;
+    report["coverage_scope"] = st.coverage_scope;
+    if (!st.coverage_note.empty())
+        report["coverage_note"] = st.coverage_note;
     if (!st.coverage_error.empty())
         report["coverage_error"] = st.coverage_error;
     report["coverage"] = st.frontier.to_json();
@@ -1291,11 +1592,23 @@ int cmd_prove(const std::vector<std::string>& args) {
     auto rep = prove_crash(bin_path, crash_path);
     std::string effective_poc = crash_path;
     bool minimized = false;
+    std::string minimize_note;
     if (rep.crashed && !min_out.empty()) {
-        minimized = minimize_crash_input(bin_path, crash_path, min_out);
-        if (minimized) {
-            effective_poc = min_out;
-            rep = prove_crash(bin_path, effective_poc);
+        if (minimize_crash_input(bin_path, crash_path, min_out)) {
+            auto min_rep = prove_crash(bin_path, min_out);
+            const bool same_crash = min_rep.crashed && (!rep.deduplicated ||
+                                                        (min_rep.deduplicated && min_rep.stack_hash == rep.stack_hash));
+            if (same_crash) {
+                minimized = true;
+                effective_poc = min_out;
+                rep = std::move(min_rep);
+            } else {
+                std::error_code ec;
+                fs::remove(min_out, ec);
+                minimize_note = "minimized input drifted to a different crash (expected stack_hash " + rep.stack_hash +
+                                ", got " + min_rep.stack_hash + "); keeping original PoC";
+                std::cerr << "[mutforge] warning: " << minimize_note << "\n";
+            }
         }
     }
     if (rep.crashed && !repro_c.empty()) {
@@ -1306,6 +1619,9 @@ int cmd_prove(const std::vector<std::string>& args) {
     out["poc_path"] = effective_poc;
     out["poc_bytes"] = fs::exists(effective_poc) ? static_cast<uint64_t>(fs::file_size(effective_poc)) : uint64_t{0};
     out["minimized"] = minimized;
+    if (!minimize_note.empty()) {
+        out["minimize_note"] = minimize_note;
+    }
     if (!repro_c.empty() && rep.crashed) {
         out["reproducer_c"] = repro_c;
     }
@@ -1436,6 +1752,22 @@ int cmd_bench(const std::vector<std::string>& args) {
     mf_opt.auto_seed_count = 0; // Strictly identical initial conditions!
     mf_opt.overwrite = overwrite;
 
+    // Fast pre-flight validation of both binaries and MutForge runtime handshake BEFORE spending Plain's time budget!
+    ensure_executable_file(plain_bin, "plain fuzzer binary");
+    ensure_executable_file(mf_bin, "mutforge fuzzer binary");
+    auto mf_spec = FrameSpec::load_file(spec_path);
+    const std::string mf_spec_hash = fnv1a_file_hex(spec_path);
+    fs::create_directories(base_dir);
+    {
+        std::string pre_reason;
+        std::string pre_err;
+        if (!preflight_runtime_handshake(mf_bin, spec_path, mf_spec_hash, mf_spec.name,
+                                         base_dir / ".mutforge_bench_preflight", pre_reason, pre_err)) {
+            std::cerr << "bench preflight failed on mutforge engine (" << pre_reason << "): " << pre_err << "\n";
+            return 1;
+        }
+    }
+
     auto plain_st = run_campaign(plain_opt);
     if (!plain_st.ok) {
         std::cerr << "bench failed on plain engine (" << plain_st.stop_reason << "): " << plain_st.error << "\n";
@@ -1470,20 +1802,25 @@ int cmd_bench(const std::vector<std::string>& args) {
 
     std::cout << "Run directory: " << base_dir.string() << " | Budget: " << duration
               << "s | Initial seeds: " << plain_st.initial_seeds << " (identical for both engines)\n";
+    if (!plain_st.coverage_note.empty())
+        std::cout << "Note (Plain): " << plain_st.coverage_note << "\n";
+    if (!mf_st.coverage_note.empty())
+        std::cout << "Note (MutForge): " << mf_st.coverage_note << "\n";
     std::cout << std::fixed << std::setprecision(1);
-    std::cout
-        << "\n| Engine | Elapsed (s) | Stop Reason | Execs | Branch Coverage | Line Coverage | Unique Crashes |\n";
-    std::cout << "| :--- | ---: | :--- | ---: | ---: | ---: | ---: |\n";
+    std::cout << "\n| Engine | Elapsed (s) | Stop Reason | Coverage Scope | Execs | Branch Coverage | Line Coverage | "
+                 "Unique Crashes |\n";
+    std::cout << "| :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |\n";
     std::cout << "| Plain LibFuzzer | " << plain_st.elapsed_sec << " | " << plain_st.stop_reason << " | "
-              << plain_st.total_runs << " | " << plain_st.frontier.summary.branches_covered << "/"
-              << plain_st.frontier.summary.branches_total << " ("
+              << plain_st.coverage_scope << " | " << plain_st.total_runs << " | "
+              << plain_st.frontier.summary.branches_covered << "/" << plain_st.frontier.summary.branches_total << " ("
               << pct(plain_st.frontier.summary.branches_covered, plain_st.frontier.summary.branches_total) << "%) | "
               << plain_st.frontier.summary.lines_covered << "/" << plain_st.frontier.summary.lines_total << " ("
               << pct(plain_st.frontier.summary.lines_covered, plain_st.frontier.summary.lines_total) << "%) | "
               << fmt_crashes(plain_st) << " |\n";
-    std::cout << "| **MutForge** | " << mf_st.elapsed_sec << " | " << mf_st.stop_reason << " | " << mf_st.total_runs
-              << " | " << mf_st.frontier.summary.branches_covered << "/" << mf_st.frontier.summary.branches_total
-              << " (" << pct(mf_st.frontier.summary.branches_covered, mf_st.frontier.summary.branches_total) << "%) | "
+    std::cout << "| **MutForge** | " << mf_st.elapsed_sec << " | " << mf_st.stop_reason << " | " << mf_st.coverage_scope
+              << " | " << mf_st.total_runs << " | " << mf_st.frontier.summary.branches_covered << "/"
+              << mf_st.frontier.summary.branches_total << " ("
+              << pct(mf_st.frontier.summary.branches_covered, mf_st.frontier.summary.branches_total) << "%) | "
               << mf_st.frontier.summary.lines_covered << "/" << mf_st.frontier.summary.lines_total << " ("
               << pct(mf_st.frontier.summary.lines_covered, mf_st.frontier.summary.lines_total) << "%) | "
               << fmt_crashes(mf_st) << " |\n\n";

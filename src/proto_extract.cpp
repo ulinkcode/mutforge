@@ -1,6 +1,7 @@
 #include <mutforge/process.hpp>
 #include <mutforge/proto_extract.hpp>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -524,8 +525,10 @@ ProtocolIR extract_protocol_ir_from_ast(const Json& ast_json, const std::string&
 
 ProtocolIR extract_protocol_ir(const std::string& source_file, const std::string& symbol_filter,
                                const std::vector<std::string>& extra_clang_args, const std::string& compile_db_path) {
-    std::vector<std::string> argv = {is_cpp_source(source_file) ? "clang++" : "clang", "-Xclang", "-ast-dump=json",
-                                     "-fsyntax-only"};
+    const bool cpp = is_cpp_source(source_file);
+    const char* env_cc = std::getenv(cpp ? "MUTFORGE_CLANGXX" : "MUTFORGE_CLANG");
+    const std::string compiler = (env_cc && *env_cc) ? std::string(env_cc) : std::string(cpp ? "clang++" : "clang");
+    std::vector<std::string> argv = {compiler, "-Xclang", "-ast-dump=json", "-fsyntax-only"};
     if (!compile_db_path.empty()) {
         for (const auto& a : load_compile_db_flags(compile_db_path, source_file)) {
             argv.push_back(a);

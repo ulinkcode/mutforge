@@ -38,7 +38,7 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
-安装可执行文件、头文件与变异库：
+安装可执行文件、C++ SDK（`mutforge::core`、`mutforge::fuzzer_rt`）、`libmutforge_afl.so`、头文件、MCP 脚本、JSON Schema 与示例协议：
 
 ```bash
 cmake --install build --prefix /usr/local
@@ -57,8 +57,9 @@ cmake --install build --prefix /usr/local
 # 按 C 结构体生成可编辑 FrameSpec 草稿
 ./build/mutforge draft targets/demo_proto/demo_proto.c --struct DemoFrameHeader -o my.spec.json
 
-# 严格校验（拒绝未知键与越界数值）并校验真实抓包样本
-./build/mutforge validate targets/demo_proto/demo_proto.spec.json --sample sample_packet.bin
+# 生成一份合法样本并执行严格校验（也可替换为真实抓包文件）
+./build/mutforge seed targets/demo_proto/demo_proto.spec.json -o /tmp/demo_seeds --count 1
+./build/mutforge validate targets/demo_proto/demo_proto.spec.json --sample /tmp/demo_seeds/seed_00000.bin
 ```
 
 ### LibFuzzer
@@ -86,7 +87,7 @@ afl-fuzz -i in/ -o out/ -- ./my_target @@
 
 ### CLI 基本流程（`demo_proto`）
 
-所有子命令均支持 `mutforge <command> --help`。`fuzz` 与 `bench` 默认在 `./mutforge_runs/` 下创建带时间戳的独立运行目录；若复用已有产物目录，必须显式传入 `--resume` 或 `--overwrite`。
+所有子命令均支持 `mutforge <command> --help`。`fuzz` 与 `bench` 默认在 `./mutforge_runs/` 下创建带时间戳的独立运行目录并写入 `run.json` 溯源清单；`--resume` 会核对目标二进制、spec 与变异环境变量哈希是否一致。`fuzz` 支持 `--dict`、`--jobs`、`--workers`、`--rss-limit-mb`、`--timeout-per-input` 及可重复的 `--fuzzer-arg` 透传；外部工具路径可通过 `MUTFORGE_CLANG`、`MUTFORGE_CLANGXX`、`MUTFORGE_LLVM_PROFDATA`、`MUTFORGE_LLVM_COV` 覆写。
 
 ```bash
 ./build/mutforge bench \
@@ -154,7 +155,7 @@ CRASH=$(find ./bench_demo/mutforge/artifacts -type f | head -n 1)
 
 ### `targets/demo_proto`（魔数 + 长度 + CRC32 + 有状态 TLV，15s 预算）
 
-注：LibFuzzer 触发首个崩溃后会提前终止，因此 MutForge 在 `0.9s` 即因 `crash_found` 停止，而 Plain LibFuzzer 跑满 15s 仍未触发崩溃。
+注：LibFuzzer 触发首个崩溃后会提前终止，因此 MutForge 在 `0.9s` 即因 `crash_found` 停止（`coverage_scope: corpus_only`，因 ASan 崩溃退出前未刷新 profraw，重放覆盖率仅含已保存语料、不含崩溃样本本身），而 Plain LibFuzzer 跑满 15s（`coverage_scope: campaign`）仍未触发崩溃。
 
 | 引擎 | 耗时 (s) | 停止原因 | 执行次数 | 分支覆盖率 | 行覆盖率 | 唯一崩溃 |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |

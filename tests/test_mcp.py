@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -105,7 +106,7 @@ def main() -> int:
     assert payload4["functions"][0]["buffer_entry_heuristic"] is True
     checks += 1
 
-    # 4b. tools/call -> mutforge_draft_spec
+    # 4b. tools/call -> mutforge_draft_spec (preserves stderr TODO/layout warnings)
     r4b = rpc({
         "jsonrpc": "2.0",
         "id": 40,
@@ -118,6 +119,8 @@ def main() -> int:
     assert not r4b["result"]["isError"], r4b
     payload4b = json.loads(r4b["result"]["content"][0]["text"])
     assert len(payload4b["fields"]) >= 5
+    assert len(r4b["result"]["content"]) >= 2, "expected stderr draft warnings as second content block"
+    assert "TODO" in r4b["result"]["content"][1]["text"] or "WARNING" in r4b["result"]["content"][1]["text"]
     checks += 1
 
     # 4c. Soundness negative check: fuzzing /bin/true must fail closed
@@ -244,6 +247,47 @@ def main() -> int:
                 payload8["before"]["stack_hash"],
                 payload7["stack_hash"],
             )
+            checks += 1
+
+            # 9. Pipelined notifications/cancelled race check (no response emitted for cancelled id)
+            cancel_dir = tmp_path / "cancel_fuzz"
+            t_cancel = time.monotonic()
+            pipelined = (
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mutforge_run_fuzz",
+                        "arguments": {"binary": str(fuzzer_plain), "time_sec": 15, "out_dir": str(cancel_dir)},
+                    },
+                })
+                + "\n"
+                + json.dumps({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": 99, "reason": "test pipelined cancel"},
+                })
+                + "\n"
+                + json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "tools/call",
+                    "params": {"name": "mutforge_validate_spec", "arguments": {"spec_path": str(demo_spec)}},
+                })
+                + "\n"
+            )
+            proc.stdin.write(pipelined)
+            proc.stdin.flush()
+            while True:
+                line = proc.stdout.readline()
+                assert line, "EOF waiting for response after pipelined cancel"
+                msg = json.loads(line)
+                if "id" in msg:
+                    assert msg["id"] == 100, f"cancelled request 99 must not produce a response, got {msg}"
+                    break
+            elapsed_cancel = time.monotonic() - t_cancel
+            assert elapsed_cancel < 3.0, f"pipelined cancel took too long: {elapsed_cancel:.2f}s"
             checks += 1
 
     proc.stdin.close()

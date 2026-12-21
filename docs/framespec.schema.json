@@ -84,6 +84,7 @@
         {
           "if": { "properties": { "type": { "const": "uint" } } },
           "then": {
+            "required": ["width"],
             "additionalProperties": false,
             "properties": {
               "name": {}, "type": {}, "description": {},

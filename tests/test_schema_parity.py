@@ -112,6 +112,11 @@ def main() -> int:
             {"name": "ok2", "fields": [{"name": "c", "type": "chunk_list", "layout": "tlvc", "checksum": "crc32_ieee"}]},
         ),
         (
+            "invalid_uint_missing_width",
+            False,
+            {"name": "bad_uint_no_width", "fields": [{"name": "v", "type": "uint"}]},
+        ),
+        (
             "invalid_u8_with_width",
             False,
             {"name": "bad_u8_width", "fields": [{"name": "a", "type": "u8", "width": 2}]},

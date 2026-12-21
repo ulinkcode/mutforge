@@ -38,7 +38,7 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
-Install binary, headers, and mutator libraries:
+Install binary, C++ SDK (`mutforge::core`, `mutforge::fuzzer_rt`), `libmutforge_afl.so`, headers, MCP server, JSON Schema, and example specs:
 
 ```bash
 cmake --install build --prefix /usr/local
@@ -57,8 +57,9 @@ Start from a C/C++ header or source file to scaffold a draft, then edit magic co
 # Scaffold an editable FrameSpec from a C struct
 ./build/mutforge draft targets/demo_proto/demo_proto.c --struct DemoFrameHeader -o my.spec.json
 
-# Strictly validate schema (rejects unknown keys & out-of-range values) and optional real captures
-./build/mutforge validate targets/demo_proto/demo_proto.spec.json --sample sample_packet.bin
+# Generate a valid seed and strictly validate it (or pass real captured packets)
+./build/mutforge seed targets/demo_proto/demo_proto.spec.json -o /tmp/demo_seeds --count 1
+./build/mutforge validate targets/demo_proto/demo_proto.spec.json --sample /tmp/demo_seeds/seed_00000.bin
 ```
 
 ### LibFuzzer
@@ -86,7 +87,7 @@ afl-fuzz -i in/ -o out/ -- ./my_target @@
 
 ### CLI workflow (`demo_proto`)
 
-Run `mutforge <command> --help` for per-subcommand flags. `fuzz` and `bench` create fresh timestamped directories under `./mutforge_runs/` by default and refuse to mix stale runs unless `--resume` or `--overwrite` is passed explicitly.
+Run `mutforge <command> --help` for per-subcommand flags. `fuzz` and `bench` create fresh timestamped directories under `./mutforge_runs/` with a `run.json` provenance manifest; `--resume` verifies that binary, spec, and mutator environment match `run.json`. `fuzz` also supports `--dict`, `--jobs`, `--workers`, `--rss-limit-mb`, `--timeout-per-input`, and repeatable `--fuzzer-arg`. Override toolchain paths via `MUTFORGE_CLANG`, `MUTFORGE_CLANGXX`, `MUTFORGE_LLVM_PROFDATA`, and `MUTFORGE_LLVM_COV`.
 
 ```bash
 ./build/mutforge bench \
@@ -154,7 +155,7 @@ Spec: [examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json) (`switch` o
 
 ### `targets/demo_proto` (magic + length + CRC32 + stateful TLV, 15s budget)
 
-Note: LibFuzzer terminates upon its first crash, so MutForge stopped early at `0.9s` (`crash_found`) while Plain LibFuzzer ran the full 15s budget without finding the bug.
+Note: LibFuzzer terminates upon its first crash, so MutForge stopped early at `0.9s` (`crash_found`, `coverage_scope: corpus_only` — ASan exits before LLVM profile flush, so the crashing artifact itself is excluded from coverage replay), while Plain LibFuzzer ran the full 15s budget (`coverage_scope: campaign`) without finding the bug.
 
 | Engine | Elapsed (s) | Stop Reason | Execs | Branch Coverage | Line Coverage | Unique Crashes |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
