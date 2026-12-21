@@ -26,7 +26,7 @@ jobs:
           CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DMUTFORGE_ENABLE_SANITIZERS=ON \
-            -DMUTFORGE_BUILD_DEMO_FUZZERS=ON
+            -DMUTFORGE_BUILD_DEMO_FUZZERS=ON \
             -DMUTFORGE_BUILD_BENCHMARKS=ON
           cmake --build build -j"$(nproc)"
 
