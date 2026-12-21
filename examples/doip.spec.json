@@ -1,0 +1,27 @@
+{
+  "name": "iso13400_doip_frame",
+  "max_frame_size": 1024,
+  "fields": [
+    { "name": "proto_version_pair", "type": "const_bytes", "hex": "02fd" },
+    {
+      "name": "payload_type",
+      "type": "u16",
+      "endian": "be",
+      "enum": [1, 2, 3, 4, 5, 6, 7, 8, 16385, 16386, 32769, 32770, 32771]
+    },
+    {
+      "name": "payload_length",
+      "type": "length_of",
+      "width": 4,
+      "endian": "be",
+      "target": "payload"
+    },
+    {
+      "name": "payload",
+      "type": "bytes",
+      "length_field": "payload_length",
+      "min_len": 0,
+      "max_len": 256
+    }
+  ]
+}

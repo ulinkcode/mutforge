@@ -1,0 +1,25 @@
+{
+  "name": "demo_proto_frame",
+  "max_frame_size": 1024,
+  "fields": [
+    { "name": "magic", "type": "const_bytes", "ascii": "MFP1" },
+    { "name": "version", "type": "u8", "enum": [1, 2] },
+    { "name": "msg_type", "type": "u8", "enum": [1, 2, 3, 4] },
+    { "name": "flags", "type": "u8", "min": 0, "max": 15 },
+    { "name": "reserved", "type": "u8", "min": 0, "max": 0 },
+    { "name": "payload_len", "type": "length_of", "width": 2, "endian": "be", "target": "tlvs" },
+    {
+      "name": "tlvs",
+      "type": "tlv_list",
+      "tag_width": 1,
+      "len_width": 1,
+      "endian": "be",
+      "tags": [16, 17, 32, 48, 64],
+      "min_items": 1,
+      "max_items": 8,
+      "min_val_len": 1,
+      "max_val_len": 96
+    },
+    { "name": "crc32", "type": "checksum", "algo": "crc32_ieee", "endian": "be", "from": "magic", "to": "tlvs" }
+  ]
+}
