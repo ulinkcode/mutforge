@@ -5,9 +5,11 @@
 #include <mutforge/mutator.hpp>
 #include <mutforge/proto_extract.hpp>
 
+#include <algorithm>
 #include <cstdio>
 #include <iomanip>
 #include <iostream>
+#include <unordered_map>
 
 namespace mutforge::cli {
 
@@ -26,19 +28,21 @@ void print_extract_help() {
 }
 
 void print_validate_help() {
-    std::cout << "Usage: mutforge validate <spec.json> [--sample <file>]...\n\n"
+    std::cout << "Usage: mutforge validate <spec.json> [--sample <file>]... [--sample-dir <dir>]...\n\n"
               << "Strictly validate FrameSpec schema (rejects unknown keys and out-of-range values),\n"
-              << "verify 16 self-generated round-trip seeds, and optionally parse real capture files.\n\n"
+              << "verify 16 self-generated round-trip seeds, and optionally validate real capture files.\n\n"
               << "Options:\n"
-              << "  --sample <file>           Parse a real binary sample against the spec (repeatable)\n"
+              << "  --sample <file>           Strictly validate a real binary sample (repeatable)\n"
+              << "  --sample-dir <dir>        Strictly validate all files in a directory with failure clustering\n"
               << "  -h, --help                Show this help\n";
 }
 
 void print_inspect_help() {
-    std::cout << "Usage: mutforge inspect <spec.json> <sample.bin> [--json]\n\n"
+    std::cout << "Usage: mutforge inspect <spec.json> <sample.bin> [--repair <out.bin>] [--json]\n\n"
               << "Decode a binary capture field-by-field against a FrameSpec, showing byte offsets,\n"
-              << "parsed values, and mismatches against auto-repaired length_of or checksum fields.\n\n"
+              << "parsed values, and mismatches against auto-repaired length_of, count_of, or checksum fields.\n\n"
               << "Options:\n"
+              << "  --repair <out.bin>        Auto-repair lengths/counts/checksums and write repaired frame\n"
               << "  --json                    Emit machine-readable JSON instead of a formatted table\n"
               << "  -h, --help                Show this help\n";
 }
@@ -119,12 +123,29 @@ int cmd_validate(const std::vector<std::string>& args) {
     }
     const std::string spec_path = args[0];
     std::vector<std::string> sample_paths;
+    std::vector<std::string> sample_dirs;
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == "--sample") {
             sample_paths.push_back(require_value(args, i, "--sample"));
+        } else if (args[i] == "--sample-dir") {
+            sample_dirs.push_back(require_value(args, i, "--sample-dir"));
         } else {
             throw CliUsageError("unknown option for validate: " + args[i]);
         }
+    }
+
+    for (const auto& d : sample_dirs) {
+        if (!fs::exists(d) || !fs::is_directory(d)) {
+            throw CliUsageError("--sample-dir is not a directory: " + d);
+        }
+        std::vector<std::string> found;
+        for (const auto& ent : fs::recursive_directory_iterator(d)) {
+            if (ent.is_regular_file()) {
+                found.push_back(ent.path().string());
+            }
+        }
+        std::sort(found.begin(), found.end());
+        sample_paths.insert(sample_paths.end(), found.begin(), found.end());
     }
 
     auto spec = FrameSpec::load_file(spec_path);
@@ -145,6 +166,14 @@ int cmd_validate(const std::vector<std::string>& args) {
     size_t samples_passed = 0;
     size_t samples_failed = 0;
     Json sample_arr = Json::array();
+    struct Cluster {
+        std::string error;
+        size_t count = 0;
+        std::string example_path;
+    };
+    std::unordered_map<std::string, size_t> cluster_idx;
+    std::vector<Cluster> clusters;
+
     for (const auto& sp : sample_paths) {
         auto raw = read_bytes_file(sp);
         std::string reason;
@@ -153,17 +182,34 @@ int cmd_validate(const std::vector<std::string>& args) {
             ++samples_passed;
         } else {
             ++samples_failed;
+            const std::string key = reason.empty() ? "unknown failure" : reason;
+            auto it = cluster_idx.find(key);
+            if (it == cluster_idx.end()) {
+                cluster_idx.emplace(key, clusters.size());
+                clusters.push_back({key, 1, sp});
+            } else {
+                ++clusters[it->second].count;
+            }
         }
-        Json sr = Json::object();
-        sr["path"] = sp;
-        sr["bytes"] = raw.size();
-        sr["strict_valid"] = pass;
-        sr["ok"] = pass;
-        if (!pass && !reason.empty()) {
-            sr["error"] = reason;
+        if (sample_arr.as_array().size() < 200) {
+            Json sr = Json::object();
+            sr["path"] = sp;
+            sr["bytes"] = raw.size();
+            sr["strict_valid"] = pass;
+            sr["ok"] = pass;
+            if (!pass && !reason.empty()) {
+                sr["error"] = reason;
+            }
+            sample_arr.as_array().push_back(std::move(sr));
         }
-        sample_arr.as_array().push_back(std::move(sr));
     }
+
+    std::sort(clusters.begin(), clusters.end(), [](const Cluster& a, const Cluster& b) {
+        if (a.count != b.count) {
+            return a.count > b.count;
+        }
+        return a.error < b.error;
+    });
 
     const bool all_ok = self_roundtrip_ok && samples_failed == 0;
     Json out = Json::object();
@@ -178,7 +224,19 @@ int cmd_validate(const std::vector<std::string>& args) {
     out["samples_passed"] = samples_passed;
     out["samples_failed"] = samples_failed;
     if (!sample_paths.empty()) {
+        out["pass_rate"] = static_cast<double>(samples_passed) / static_cast<double>(sample_paths.size());
         out["samples"] = std::move(sample_arr);
+    }
+    if (!clusters.empty()) {
+        Json carr = Json::array();
+        for (const auto& c : clusters) {
+            Json co = Json::object();
+            co["error"] = c.error;
+            co["count"] = c.count;
+            co["example_path"] = c.example_path;
+            carr.as_array().push_back(std::move(co));
+        }
+        out["failure_clusters"] = std::move(carr);
     }
     if (!self_err.empty()) {
         out["error"] = self_err;
@@ -194,9 +252,12 @@ int cmd_inspect(const std::vector<std::string>& args) {
     }
     std::vector<std::string> positional;
     bool json_output = false;
+    std::string repair_out;
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--json") {
             json_output = true;
+        } else if (args[i] == "--repair") {
+            repair_out = require_value(args, i, "--repair");
         } else if (!args[i].empty() && args[i][0] == '-') {
             throw CliUsageError("unknown option for inspect: " + args[i]);
         } else {
@@ -210,8 +271,25 @@ int cmd_inspect(const std::vector<std::string>& args) {
     auto raw = read_bytes_file(positional[1]);
     auto rep = inspect_frame(spec, raw);
 
+    bool repaired_ok = false;
+    if (!repair_out.empty() && rep.parsed) {
+        StructureMutator mut(spec);
+        std::vector<uint8_t> fixed;
+        if (mut.repair(raw, fixed)) {
+            write_bytes_file(repair_out, fixed);
+            repaired_ok = true;
+        }
+    }
+
     if (json_output) {
-        std::cout << rep.to_json().dump(2) << "\n";
+        Json j = rep.to_json();
+        if (!repair_out.empty()) {
+            j["repaired"] = repaired_ok;
+            if (repaired_ok) {
+                j["repaired_out"] = repair_out;
+            }
+        }
+        std::cout << j.dump(2) << "\n";
     } else {
         std::cout << "Spec: " << rep.spec_name << " | Input: " << rep.input_bytes
                   << " bytes | Parsed: " << (rep.parsed ? "yes" : "no")
@@ -222,6 +300,16 @@ int cmd_inspect(const std::vector<std::string>& args) {
         if (!rep.error.empty()) {
             std::cout << "Status: " << rep.error << "\n";
         }
+        if (!repair_out.empty()) {
+            if (repaired_ok) {
+                std::cout << "Repaired frame written to: " << repair_out << "\n";
+            } else {
+                std::cout << "Repair failed: input could not be parsed under spec\n";
+            }
+        }
+    }
+    if (!repair_out.empty()) {
+        return repaired_ok ? 0 : 1;
     }
     return rep.strict_valid ? 0 : 1;
 }

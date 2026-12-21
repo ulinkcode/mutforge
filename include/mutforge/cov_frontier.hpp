@@ -27,6 +27,8 @@ struct FrontierBranch {
     uint64_t false_count = 0;
     std::string stuck_side; // "true" or "false"
     std::string snippet;    // source context lines around line_start
+    std::string blocker_hint;
+    std::vector<std::string> extracted_literals;
 };
 
 struct FrontierOptions {

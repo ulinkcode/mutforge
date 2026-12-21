@@ -1,6 +1,8 @@
 #include "test_framework.hpp"
 #include <mutforge/cov_frontier.hpp>
 
+#include <cstdio>
+
 using namespace mutforge;
 
 MF_TEST(frontier_ranks_stuck_branches) {
@@ -40,6 +42,46 @@ MF_TEST(frontier_ranks_stuck_branches) {
     MF_EXPECT_EQ(rep.branches[1].line_start, uint64_t{44});
     MF_EXPECT_EQ(rep.branches[1].stuck_side, std::string("false"));
     MF_EXPECT(!rep.branches[0].snippet.empty());
+    MF_EXPECT(!rep.branches[0].blocker_hint.empty());
+}
+
+MF_TEST(frontier_classifies_blocker_hints_and_literals) {
+    const std::string tmp_src = "/tmp/mutforge_frontier_hint_test.c";
+    {
+        FILE* fp = std::fopen(tmp_src.c_str(), "w");
+        MF_EXPECT(fp != nullptr);
+        std::fputs("int parse(const unsigned char* p, int len) {\n"
+                   "  if (memcmp(p, \"MFP1\", 4) != 0) return -1;\n"
+                   "  if (crc != 0xdeadbeef) return -2;\n"
+                   "  if (len < 16) return -3;\n"
+                   "  return 0;\n"
+                   "}\n",
+                   fp);
+        std::fclose(fp);
+    }
+    Json cov = Json::parse(R"({
+      "data": [{
+        "files": [{
+          "filename": ")" + tmp_src +
+                           R"(",
+          "branches": [
+            [2, 7, 2, 30, 0, 1000, 0, 0, 4],
+            [3, 7, 3, 25, 0, 500, 0, 0, 4],
+            [4, 7, 4, 15, 0, 200, 0, 0, 4]
+          ]
+        }]
+      }]
+    })");
+    auto rep = analyze_llvm_cov_json(cov);
+    std::remove(tmp_src.c_str());
+    MF_EXPECT_EQ(rep.branches.size(), size_t{3});
+    MF_EXPECT_EQ(rep.branches[0].blocker_hint, std::string("magic_or_string_cmp"));
+    MF_EXPECT_EQ(rep.branches[0].extracted_literals.size(), size_t{1});
+    MF_EXPECT_EQ(rep.branches[0].extracted_literals[0], std::string("MFP1"));
+    MF_EXPECT_EQ(rep.branches[1].blocker_hint, std::string("checksum_check"));
+    MF_EXPECT_EQ(rep.branches[1].extracted_literals.size(), size_t{1});
+    MF_EXPECT_EQ(rep.branches[1].extracted_literals[0], std::string("0xdeadbeef"));
+    MF_EXPECT_EQ(rep.branches[2].blocker_hint, std::string("length_or_bounds_check"));
 }
 
 int main() { return mutforge::test::run_all(); }

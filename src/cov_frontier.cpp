@@ -2,11 +2,13 @@
 #include <mutforge/process.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace mutforge {
 
@@ -48,6 +50,91 @@ std::string build_snippet(const std::vector<std::string>& lines, uint64_t target
     return oss.str();
 }
 
+std::string to_lower_ascii(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (char c : sv) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+std::vector<std::string> extract_line_literals(std::string_view line) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    auto push = [&](std::string s) {
+        if (!s.empty() && out.size() < 12 && seen.insert(s).second) {
+            out.push_back(std::move(s));
+        }
+    };
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        const char next = (i + 1 < line.size()) ? line[i + 1] : '\0';
+        if (c == '/' && next == '/') {
+            break;
+        }
+        if (c == '"') {
+            std::string s;
+            ++i;
+            while (i < line.size() && line[i] != '"') {
+                if (line[i] == '\\' && i + 1 < line.size()) {
+                    ++i;
+                }
+                s.push_back(line[i++]);
+            }
+            if (s.size() >= 2 && s.size() <= 64) {
+                push(std::move(s));
+            }
+            continue;
+        }
+        if (c == '0' && (next == 'x' || next == 'X')) {
+            const bool prev_ident =
+                (i > 0 && (std::isalnum(static_cast<unsigned char>(line[i - 1])) || line[i - 1] == '_'));
+            if (!prev_ident) {
+                size_t j = i + 2;
+                while (j < line.size() && std::isxdigit(static_cast<unsigned char>(line[j]))) {
+                    ++j;
+                }
+                if (j > i + 2) {
+                    push(std::string(line.substr(i, j - i)));
+                    i = j - 1;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::string classify_blocker_hint(std::string_view line) {
+    const std::string low = to_lower_ascii(line);
+    if (low.find("crc") != std::string::npos || low.find("checksum") != std::string::npos ||
+        low.find("csum") != std::string::npos || low.find("adler") != std::string::npos ||
+        low.find("hash") != std::string::npos || low.find("digest") != std::string::npos) {
+        return "checksum_check";
+    }
+    if (low.find("memcmp") != std::string::npos || low.find("strcmp") != std::string::npos ||
+        low.find("strncmp") != std::string::npos || low.find("magic") != std::string::npos ||
+        low.find("sig") != std::string::npos || low.find("0x") != std::string::npos ||
+        low.find('"') != std::string::npos) {
+        return "magic_or_string_cmp";
+    }
+    if (low.find("len") != std::string::npos || low.find("size") != std::string::npos ||
+        low.find("count") != std::string::npos || low.find("bound") != std::string::npos ||
+        low.find("offset") != std::string::npos || low.find("cap") != std::string::npos) {
+        return "length_or_bounds_check";
+    }
+    if (low.find("switch") != std::string::npos || low.find("case ") != std::string::npos ||
+        low.find("type") != std::string::npos || low.find("cmd") != std::string::npos ||
+        low.find("opcode") != std::string::npos || low.find("tag") != std::string::npos) {
+        return "enum_or_switch";
+    }
+    if (low.find("state") != std::string::npos || low.find("flag") != std::string::npos ||
+        low.find("mode") != std::string::npos || low.find("status") != std::string::npos) {
+        return "state_or_flag";
+    }
+    return "general";
+}
+
 } // namespace
 
 Json FrontierReport::to_json() const {
@@ -81,6 +168,12 @@ Json FrontierReport::to_json() const {
         item["false_count"] = b.false_count;
         item["stuck_side"] = b.stuck_side;
         item["snippet"] = b.snippet;
+        item["blocker_hint"] = b.blocker_hint;
+        Json lits = Json::array();
+        for (const auto& l : b.extracted_literals) {
+            lits.as_array().push_back(l);
+        }
+        item["extracted_literals"] = std::move(lits);
         arr.as_array().push_back(std::move(item));
     }
     root["frontier_branches"] = std::move(arr);
@@ -173,6 +266,13 @@ FrontierReport analyze_llvm_cov_json(const Json& cov_json, const FrontierOptions
     for (auto& fb : report.branches) {
         const auto& lines = load_file_lines(fb.file, file_cache);
         fb.snippet = build_snippet(lines, fb.line_start, opts.context_lines);
+        if (!lines.empty() && fb.line_start > 0) {
+            const size_t idx = std::min<size_t>(static_cast<size_t>(fb.line_start - 1), lines.size() - 1);
+            fb.blocker_hint = classify_blocker_hint(lines[idx]);
+            fb.extracted_literals = extract_line_literals(lines[idx]);
+        } else {
+            fb.blocker_hint = "general";
+        }
     }
 
     return report;

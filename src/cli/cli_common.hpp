@@ -43,6 +43,8 @@ std::string extract_last_nonempty_line(std::string_view text);
 // Subcommand entrypoints
 int cmd_extract(const std::vector<std::string>& args);
 int cmd_draft(const std::vector<std::string>& args);
+int cmd_dict(const std::vector<std::string>& args);
+int cmd_init(const std::vector<std::string>& args);
 int cmd_validate(const std::vector<std::string>& args);
 int cmd_inspect(const std::vector<std::string>& args);
 int cmd_seed(const std::vector<std::string>& args);

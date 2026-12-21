@@ -5,7 +5,7 @@
 #include <vector>
 
 #ifndef MUTFORGE_VERSION
-#define MUTFORGE_VERSION "0.4.0"
+#define MUTFORGE_VERSION "0.5.0"
 #endif
 
 namespace {
@@ -16,13 +16,15 @@ void print_usage() {
               << "  mutforge --version\n"
               << "  mutforge <command> --help\n\n"
               << "Commands:\n"
+              << "  init          Scaffold a dual-mode LibFuzzer/AFL++ project with spec and CMakeLists\n"
               << "  extract       Extract Clang AST IR (functions, structs, enums) from C/C++ source\n"
               << "  draft         Scaffold an editable FrameSpec skeleton from a C/C++ struct\n"
-              << "  validate      Validate FrameSpec schema, self-roundtrip, and optional --sample files\n"
-              << "  inspect       Decode a binary sample field-by-field against a FrameSpec\n"
+              << "  dict          Extract magic bytes, strings, and constants into a .dict file\n"
+              << "  validate      Validate FrameSpec schema, self-roundtrip, and --sample/--sample-dir files\n"
+              << "  inspect       Decode a binary sample field-by-field (optional --repair)\n"
               << "  seed          Generate structured seed inputs into a corpus directory\n"
-              << "  fuzz          Run a fail-closed LibFuzzer campaign in an isolated run directory\n"
-              << "  frontier      Find stuck coverage frontier branches from llvm-cov profdata\n"
+              << "  fuzz          Run a fail-closed LibFuzzer or AFL++ campaign in an isolated run directory\n"
+              << "  frontier      Find stuck coverage frontier branches with blocker hints\n"
               << "  prove         Reproduce a crash (sanitizer or fatal signal), minimize PoC, emit C harness\n"
               << "  verify-patch  Verify a PoC crashes --before and exits cleanly on --after\n"
               << "  bench         Fair A/B benchmark (identical initial corpus & time budget) of Plain vs MutForge\n";
@@ -51,11 +53,17 @@ int main(int argc, char** argv) {
             std::cout << "mutforge " << MUTFORGE_VERSION << "\n";
             return 0;
         }
+        if (cmd == "init") {
+            return cmd_init(args);
+        }
         if (cmd == "extract") {
             return cmd_extract(args);
         }
         if (cmd == "draft") {
             return cmd_draft(args);
+        }
+        if (cmd == "dict") {
+            return cmd_dict(args);
         }
         if (cmd == "validate") {
             return cmd_validate(args);

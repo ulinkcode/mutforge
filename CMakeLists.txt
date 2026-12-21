@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(mutforge VERSION 0.4.0 LANGUAGES C CXX)
+project(mutforge VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,6 +55,8 @@ add_executable(mutforge
     src/main.cpp
     src/cli/cli_common.cpp
     src/cli/cmd_draft.cpp
+    src/cli/cmd_dict.cpp
+    src/cli/cmd_init.cpp
     src/cli/cmd_spec.cpp
     src/cli/campaign_manifest.cpp
     src/cli/campaign_runner.cpp
