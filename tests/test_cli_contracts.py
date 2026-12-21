@@ -365,12 +365,14 @@ def main() -> int:
         assert sdir_json["samples_failed"] == 2 and len(sdir_json["failure_clusters"]) == 1, sdir_json
         assert sdir_json["failure_clusters"][0]["count"] == 2, sdir_json
 
-        # v0.5.0: `mutforge dict` extracts magic/hex literals and honors --frontier.
+        # v0.5.0 + Round 1: `mutforge dict` extracts chained char-literal magic ("MFP1") and skips CRC32 poly.
         src_demo = Path(__file__).resolve().parent.parent / "targets" / "demo_proto" / "demo_proto.c"
         dict_out_file = tmp / "auto.dict"
         dict_gen = run_cli([mutforge, "dict", str(src_demo), "-o", str(dict_out_file)], caller)
         assert dict_gen.returncode == 0 and dict_out_file.is_file(), dict_gen.stderr
-        assert "tok_001=" in dict_out_file.read_text(encoding="utf-8")
+        dict_text = dict_out_file.read_text(encoding="utf-8")
+        assert '"MFP1"' in dict_text, dict_text
+        assert "\\xed\\xb8\\x83" not in dict_text, dict_text
 
         # v0.5.0: `mutforge init` scaffolds valid spec + dual-mode harness + CMakeLists.txt.
         proj_dir = tmp / "scaffold_proj"

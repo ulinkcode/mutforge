@@ -76,6 +76,22 @@ void push_unique_token(std::vector<std::vector<uint8_t>>& out, std::unordered_se
     }
 }
 
+bool is_known_crc_poly(uint64_t val) noexcept {
+    switch (val) {
+    case 0xEDB88320ULL: // CRC32 IEEE reflected
+    case 0x04C11DB7ULL: // CRC32 IEEE normal
+    case 0x82F63B78ULL: // CRC32C Castagnoli reflected
+    case 0x1EDC6F41ULL: // CRC32C Castagnoli normal
+    case 0xA001ULL:     // CRC16 Modbus/IBM reflected
+    case 0x8005ULL:     // CRC16 IBM normal
+    case 0x1021ULL:     // CRC16 CCITT normal
+    case 0x8408ULL:     // CRC16 CCITT reflected
+        return true;
+    default:
+        return false;
+    }
+}
+
 void add_hex_literal_tokens(std::string_view hex_digits, std::vector<std::vector<uint8_t>>& out,
                             std::unordered_set<std::string>& seen, size_t max_tokens) {
     // Only emit multi-byte hex constants (3..16 hex digits -> 2..8 bytes)
@@ -95,7 +111,8 @@ void add_hex_literal_tokens(std::string_view hex_digits, std::vector<std::vector
             return;
         }
     }
-    if (val == 0 || val == 0xFFFFULL || val == 0xFFFFFFFFULL || val == 0xFFFFFFFFFFFFFFFFULL) {
+    if (val == 0 || val == 0xFFFFULL || val == 0xFFFFFFFFULL || val == 0xFFFFFFFFFFFFFFFFULL ||
+        is_known_crc_poly(val)) {
         return;
     }
     size_t width = 2;
@@ -124,9 +141,36 @@ void scan_source_for_tokens(const std::string& src, std::vector<std::vector<uint
     bool at_line_start = true;
     bool in_include_line = false;
 
+    // Tracks chained single-char literal comparisons (e.g. buf[0] != 'M' || buf[1] != 'F' || ...).
+    std::vector<uint8_t> char_run;
+    size_t gap_since_char = 0;
+    auto flush_char_run = [&]() {
+        if (char_run.size() >= 2 && char_run.size() <= 16) {
+            size_t printable = 0;
+            for (uint8_t b : char_run) {
+                if (b >= 0x20U && b <= 0x7EU) {
+                    ++printable;
+                }
+            }
+            if (printable >= 2) {
+                push_unique_token(out, seen, char_run, max_tokens);
+            }
+        }
+        char_run.clear();
+        gap_since_char = 0;
+    };
+
     for (size_t i = 0; i < src.size() && out.size() < max_tokens; ++i) {
         const char c = src[i];
         const char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
+
+        if (!char_run.empty()) {
+            if (c == ';' || c == '{' || c == '}' || gap_since_char > 28) {
+                flush_char_run();
+            } else {
+                ++gap_since_char;
+            }
+        }
 
         if (c == '\n') {
             in_line_comment = false;
@@ -217,20 +261,42 @@ void scan_source_for_tokens(const std::string& src, std::vector<std::vector<uint
             continue;
         }
 
-        // Multi-character literal (e.g. 'IHDR')
+        // Single-char run (e.g. buf[0] != 'M' || buf[1] != 'F' ...) or multi-character literal (e.g. 'IHDR')
         if (c == '\'') {
             std::vector<uint8_t> tok;
             size_t j = i + 1;
             while (j < src.size() && src[j] != '\'' && src[j] != '\n' && tok.size() < 8) {
                 if (src[j] == '\\' && j + 1 < src.size()) {
+                    const char e = src[++j];
+                    if (e == 'n') {
+                        tok.push_back('\n');
+                    } else if (e == 'r') {
+                        tok.push_back('\r');
+                    } else if (e == 't') {
+                        tok.push_back('\t');
+                    } else if (e == '0') {
+                        tok.push_back('\0');
+                    } else {
+                        tok.push_back(static_cast<uint8_t>(e));
+                    }
                     ++j;
+                } else {
+                    tok.push_back(static_cast<uint8_t>(src[j++]));
                 }
-                tok.push_back(static_cast<uint8_t>(src[j++]));
             }
-            if (j < src.size() && src[j] == '\'' && tok.size() >= 2 && tok.size() <= 4) {
-                push_unique_token(out, seen, tok, max_tokens);
-                i = j;
-                continue;
+            if (j < src.size() && src[j] == '\'') {
+                if (tok.size() == 1 && char_run.size() < 16) {
+                    char_run.push_back(tok[0]);
+                    gap_since_char = 0;
+                    i = j;
+                    continue;
+                }
+                if (tok.size() >= 2 && tok.size() <= 4) {
+                    flush_char_run();
+                    push_unique_token(out, seen, tok, max_tokens);
+                    i = j;
+                    continue;
+                }
             }
         }
 
@@ -250,6 +316,7 @@ void scan_source_for_tokens(const std::string& src, std::vector<std::vector<uint
             }
         }
     }
+    flush_char_run();
 }
 
 } // namespace
