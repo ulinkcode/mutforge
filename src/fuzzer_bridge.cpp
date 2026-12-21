@@ -1,0 +1,43 @@
+#include <mutforge/mutator.hpp>
+
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+
+extern "C" size_t LLVMFuzzerMutate(uint8_t* Data, size_t Size, size_t MaxSize);
+
+namespace {
+
+const mutforge::StructureMutator* get_mutator() {
+    static std::unique_ptr<mutforge::StructureMutator> instance = []() -> std::unique_ptr<mutforge::StructureMutator> {
+        const char* spec_path = std::getenv("MUTFORGE_SPEC");
+        if (!spec_path || !*spec_path) {
+            return nullptr;
+        }
+        try {
+            auto spec = mutforge::FrameSpec::load_file(spec_path);
+            return std::make_unique<mutforge::StructureMutator>(std::move(spec));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[mutforge_rt] failed to load MUTFORGE_SPEC '%s': %s\n", spec_path, e.what());
+            return nullptr;
+        }
+    }();
+    return instance.get();
+}
+
+} // namespace
+
+extern "C" size_t LLVMFuzzerCustomMutator(uint8_t* Data, size_t Size, size_t MaxSize, unsigned int Seed) {
+    if (const auto* m = get_mutator()) {
+        return m->mutate(Data, Size, MaxSize, Seed, &LLVMFuzzerMutate);
+    }
+    return LLVMFuzzerMutate(Data, Size, MaxSize);
+}
+
+extern "C" size_t LLVMFuzzerCustomCrossOver(const uint8_t* Data1, size_t Size1, const uint8_t* Data2, size_t Size2,
+                                            uint8_t* Out, size_t MaxOutSize, unsigned int Seed) {
+    if (const auto* m = get_mutator()) {
+        return m->crossover({Data1, Size1}, {Data2, Size2}, Out, MaxOutSize, Seed);
+    }
+    return 0;
+}
