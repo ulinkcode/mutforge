@@ -8,7 +8,7 @@ C++20 结构感知变异器、覆盖率卡点分支分析器与 ASan 崩溃验�
 
 ## 简介
 
-MutForge 通过声明式 JSON 描述二进制协议帧结构（`const_bytes`、`uint`、`bitfield`、`bytes`、`length_of`、`checksum`、`tlv_list`、`chunk_list`），在 C++20 变异热路径中自动维护长度、位域与校验和（`crc32_ieee`、`sum16`、`inet_csum16`、`xor8`）。
+MutForge 通过声明式 JSON 描述二进制协议帧结构（`const_bytes`、`uint`、`bitfield`、`bytes`、`length_of`、`checksum`、`tlv_list`、`chunk_list`、`switch`），在 C++20 变异热路径中自动维护长度、位域与校验和（`crc32_ieee`、`crc16_modbus`、`adler32`、`sum16`、`inet_csum16`、`xor8`）。
 
 包含组件：
 - `mutforge_fuzzer_rt` — 静态库，提供 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`
@@ -117,6 +117,15 @@ CRASH=$(ls mutforge_bench/mutforge/artifacts/* | head -n 1)
 | Plain LibFuzzer | 29.8 | 8,412,851 | 227/3,164 (7.2%) | 385/4,392 (8.8%) |
 | MutForge | 31.0 | 1,863,821 | 832/3,164 (26.3%) | 1,288/4,392 (29.3%) |
 
+### `stephane/libmodbus` v3.1.11（`modbus.c`，RTU `check_integrity` + `modbus_reply`，20s）
+
+协议描述：[examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json)（`switch` 按功能码分发 + `crc16_modbus`），复现：`./benchmarks/libmodbus/run_bench.sh ./build 20`。
+
+| 引擎 | 耗时 (s) | 执行次数 | 分支覆盖率 | 行覆盖率 |
+| :--- | ---: | ---: | ---: | ---: |
+| Plain LibFuzzer | 21.0 | 10,605,758 | 88/674 (13.1%) | 264/1,537 (17.2%) |
+| MutForge | 21.0 | 1,155,801 | 188/674 (27.9%) | 530/1,537 (34.5%) |
+
 ### `targets/demo_proto`（魔数 + 长度 + CRC32 + 有状态 TLV，15s）
 
 | 引擎 | 耗时 (s) | 执行次数 | 分支覆盖率 | 行覆盖率 | 唯一崩溃 |
@@ -138,6 +147,11 @@ CRASH=$(ls mutforge_bench/mutforge/artifacts/* | head -n 1)
 ## 示例协议
 
 - [examples/png.spec.json](examples/png.spec.json) — PNG（`IHDR` + 逐块 CRC32 的 `chunk_list` + `IEND`）
+- [examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json) — Modbus RTU（功能码 `switch` + 小端 `crc16_modbus`）
+- [examples/uds.spec.json](examples/uds.spec.json) — ISO 14229 UDS（车联网诊断服务 `switch`）
+- [examples/icmp.spec.json](examples/icmp.spec.json) — ICMPv4（自覆盖 `inet_csum16` + 类型 `switch`）
+- [examples/dns.spec.json](examples/dns.spec.json) — RFC 1035 DNS（16-bit `bitfield` 标志位）
+- [examples/zlib.spec.json](examples/zlib.spec.json) — RFC 1950 zlib 流（`adler32`）
 - [examples/coap.spec.json](examples/coap.spec.json) — RFC 7252 CoAP UDP（`bitfield` 与 `tkl` 长度绑定）
 - [examples/someip.spec.json](examples/someip.spec.json) — AUTOSAR SOME/IP 报文头
 - [examples/doip.spec.json](examples/doip.spec.json) — ISO 13400 DoIP 帧

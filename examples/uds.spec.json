@@ -1,0 +1,71 @@
+{
+  "name": "iso14229_uds_request",
+  "max_frame_size": 512,
+  "fields": [
+    { "name": "sid", "type": "u8", "enum": [16, 17, 34, 39, 46, 49, 52, 62] },
+    {
+      "name": "pdu",
+      "type": "switch",
+      "discriminator": "sid",
+      "cases": [
+        {
+          "when": [16],
+          "fields": [
+            { "name": "session_type", "type": "u8", "enum": [1, 2, 3] }
+          ]
+        },
+        {
+          "when": [17],
+          "fields": [
+            { "name": "reset_type", "type": "u8", "enum": [1, 2, 3] }
+          ]
+        },
+        {
+          "when": [34],
+          "fields": [
+            { "name": "did", "type": "u16", "endian": "be", "enum": [61824, 61825, 61830, 61840] }
+          ]
+        },
+        {
+          "when": [39],
+          "fields": [
+            { "name": "sec_level", "type": "u8", "enum": [1, 2, 3, 4] },
+            { "name": "sec_key", "type": "bytes", "min_len": 0, "max_len": 16 }
+          ]
+        },
+        {
+          "when": [46],
+          "fields": [
+            { "name": "did", "type": "u16", "endian": "be" },
+            { "name": "record", "type": "bytes", "min_len": 1, "max_len": 64 }
+          ]
+        },
+        {
+          "when": [49],
+          "fields": [
+            { "name": "routine_ctrl", "type": "u8", "enum": [1, 2, 3] },
+            { "name": "routine_id", "type": "u16", "endian": "be" },
+            { "name": "option_record", "type": "bytes", "min_len": 0, "max_len": 32 }
+          ]
+        },
+        {
+          "when": [52],
+          "fields": [
+            { "name": "data_format", "type": "u8", "min": 0, "max": 255 },
+            { "name": "addr_len_fmt", "type": "u8", "enum": [17, 34, 68] },
+            { "name": "addr_and_size", "type": "bytes", "min_len": 2, "max_len": 16 }
+          ]
+        },
+        {
+          "when": [62],
+          "fields": [
+            { "name": "subfn", "type": "u8", "enum": [0, 128] }
+          ]
+        }
+      ],
+      "default": [
+        { "name": "raw", "type": "bytes", "min_len": 0, "max_len": 32 }
+      ]
+    }
+  ]
+}

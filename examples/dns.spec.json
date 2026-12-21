@@ -1,0 +1,28 @@
+{
+  "name": "rfc1035_dns_message",
+  "max_frame_size": 512,
+  "fields": [
+    { "name": "txid", "type": "u16", "endian": "be" },
+    {
+      "name": "flags",
+      "type": "bitfield",
+      "width": 2,
+      "endian": "be",
+      "parts": [
+        { "name": "qr", "bits": 1, "enum": [0, 1] },
+        { "name": "opcode", "bits": 4, "enum": [0, 1, 2, 4, 5] },
+        { "name": "aa", "bits": 1, "enum": [0, 1] },
+        { "name": "tc", "bits": 1, "enum": [0, 1] },
+        { "name": "rd", "bits": 1, "enum": [0, 1] },
+        { "name": "ra", "bits": 1, "enum": [0, 1] },
+        { "name": "z", "bits": 3, "const": 0 },
+        { "name": "rcode", "bits": 4, "enum": [0, 1, 2, 3, 4, 5] }
+      ]
+    },
+    { "name": "qdcount", "type": "u16", "endian": "be", "min": 0, "max": 4 },
+    { "name": "ancount", "type": "u16", "endian": "be", "min": 0, "max": 4 },
+    { "name": "nscount", "type": "u16", "endian": "be", "min": 0, "max": 2 },
+    { "name": "arcount", "type": "u16", "endian": "be", "min": 0, "max": 2 },
+    { "name": "sections", "type": "bytes", "min_len": 5, "max_len": 256 }
+  ]
+}

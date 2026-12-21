@@ -1,0 +1,9 @@
+{
+  "name": "rfc1950_zlib_stream",
+  "max_frame_size": 1024,
+  "fields": [
+    { "name": "cmf_flg", "type": "const_bytes", "hex": "789c" },
+    { "name": "deflate_blocks", "type": "bytes", "min_len": 2, "max_len": 256 },
+    { "name": "adler", "type": "checksum", "algo": "adler32", "endian": "be", "from": "deflate_blocks", "to": "deflate_blocks" }
+  ]
+}

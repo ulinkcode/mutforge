@@ -1,0 +1,74 @@
+{
+  "name": "modbus_rtu_frame",
+  "max_frame_size": 256,
+  "fields": [
+    { "name": "slave_id", "type": "u8", "enum": [1, 2, 17, 247] },
+    { "name": "func_code", "type": "u8", "enum": [1, 2, 3, 4, 5, 6, 15, 16, 17, 22, 23] },
+    {
+      "name": "pdu",
+      "type": "switch",
+      "discriminator": "func_code",
+      "cases": [
+        {
+          "when": [1, 2, 3, 4],
+          "fields": [
+            { "name": "start_addr", "type": "u16", "endian": "be", "min": 0, "max": 64 },
+            { "name": "quantity", "type": "u16", "endian": "be", "min": 1, "max": 32 }
+          ]
+        },
+        {
+          "when": [5, 6],
+          "fields": [
+            { "name": "reg_addr", "type": "u16", "endian": "be", "min": 0, "max": 64 },
+            { "name": "reg_val", "type": "u16", "endian": "be", "enum": [0, 1, 255, 65280, 65535] }
+          ]
+        },
+        {
+          "when": [15],
+          "fields": [
+            { "name": "start_addr", "type": "u16", "endian": "be", "min": 0, "max": 32 },
+            { "name": "quantity", "type": "u16", "endian": "be", "min": 1, "max": 64 },
+            { "name": "byte_count", "type": "length_of", "width": 1, "target": "coil_bytes" },
+            { "name": "coil_bytes", "type": "bytes", "length_field": "byte_count", "min_len": 1, "max_len": 16 }
+          ]
+        },
+        {
+          "when": [16],
+          "fields": [
+            { "name": "start_addr", "type": "u16", "endian": "be", "min": 0, "max": 32 },
+            { "name": "quantity", "type": "u16", "endian": "be", "min": 1, "max": 16 },
+            { "name": "byte_count", "type": "length_of", "width": 1, "target": "reg_bytes" },
+            { "name": "reg_bytes", "type": "bytes", "length_field": "byte_count", "min_len": 2, "max_len": 32 }
+          ]
+        },
+        {
+          "when": [17],
+          "fields": []
+        },
+        {
+          "when": [22],
+          "fields": [
+            { "name": "ref_addr", "type": "u16", "endian": "be", "min": 0, "max": 64 },
+            { "name": "and_mask", "type": "u16", "endian": "be" },
+            { "name": "or_mask", "type": "u16", "endian": "be" }
+          ]
+        },
+        {
+          "when": [23],
+          "fields": [
+            { "name": "read_addr", "type": "u16", "endian": "be", "min": 0, "max": 32 },
+            { "name": "read_qty", "type": "u16", "endian": "be", "min": 1, "max": 16 },
+            { "name": "write_addr", "type": "u16", "endian": "be", "min": 0, "max": 32 },
+            { "name": "write_qty", "type": "u16", "endian": "be", "min": 1, "max": 16 },
+            { "name": "byte_count", "type": "length_of", "width": 1, "target": "write_bytes" },
+            { "name": "write_bytes", "type": "bytes", "length_field": "byte_count", "min_len": 2, "max_len": 32 }
+          ]
+        }
+      ],
+      "default": [
+        { "name": "raw", "type": "bytes", "min_len": 0, "max_len": 32 }
+      ]
+    },
+    { "name": "crc", "type": "checksum", "algo": "crc16_modbus", "endian": "le", "from": "slave_id", "to": "pdu" }
+  ]
+}

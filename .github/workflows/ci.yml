@@ -34,7 +34,7 @@ jobs:
       - name: Validate FrameSpecs and Python syntax
         run: |
           python3 -m py_compile mcp/mutforge_mcp.py tests/test_mcp.py
-          for sp in targets/demo_proto/demo_proto.spec.json examples/someip.spec.json examples/doip.spec.json examples/png.spec.json examples/coap.spec.json; do
+          for sp in targets/demo_proto/demo_proto.spec.json examples/*.spec.json; do
             setarch x86_64 -R ./build/mutforge validate "$sp"
           done
 

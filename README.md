@@ -8,7 +8,7 @@ C++20 structure-aware mutator, coverage frontier analyzer, and ASan crash prover
 
 ## Overview
 
-MutForge loads a declarative JSON frame specification (`const_bytes`, `uint`, `bitfield`, `bytes`, `length_of`, `checksum`, `tlv_list`, `chunk_list`) and repairs lengths, bitfields, and checksums (`crc32_ieee`, `sum16`, `inet_csum16`, `xor8`) in native C++20 on every mutation.
+MutForge loads a declarative JSON frame specification (`const_bytes`, `uint`, `bitfield`, `bytes`, `length_of`, `checksum`, `tlv_list`, `chunk_list`, `switch`) and repairs lengths, bitfields, and checksums (`crc32_ieee`, `crc16_modbus`, `adler32`, `sum16`, `inet_csum16`, `xor8`) in native C++20 on every mutation.
 
 Components:
 - `mutforge_fuzzer_rt` — static library implementing `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver`
@@ -117,6 +117,15 @@ Spec: [examples/png.spec.json](examples/png.spec.json). Reproduce: `./benchmarks
 | Plain LibFuzzer | 29.8 | 8,412,851 | 227/3,164 (7.2%) | 385/4,392 (8.8%) |
 | MutForge | 31.0 | 1,863,821 | 832/3,164 (26.3%) | 1,288/4,392 (29.3%) |
 
+### `stephane/libmodbus` v3.1.11 (`modbus.c`, RTU `check_integrity` + `modbus_reply`, 20s)
+
+Spec: [examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json) (`switch` over function codes + `crc16_modbus`). Reproduce: `./benchmarks/libmodbus/run_bench.sh ./build 20`.
+
+| Engine | Elapsed (s) | Execs | Branch Coverage | Line Coverage |
+| :--- | ---: | ---: | ---: | ---: |
+| Plain LibFuzzer | 21.0 | 10,605,758 | 88/674 (13.1%) | 264/1,537 (17.2%) |
+| MutForge | 21.0 | 1,155,801 | 188/674 (27.9%) | 530/1,537 (34.5%) |
+
 ### `targets/demo_proto` (magic + length + CRC32 + stateful TLV, 15s)
 
 | Engine | Elapsed (s) | Execs | Branch Coverage | Line Coverage | Unique Crashes |
@@ -138,6 +147,11 @@ For thin unchecksummed headers like CoAP UDP (2-bit version check), byte-level L
 ## Example Specs
 
 - [examples/png.spec.json](examples/png.spec.json) — PNG (`IHDR` + `chunk_list` with per-chunk CRC32 + `IEND`)
+- [examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json) — Modbus RTU (`switch` over function codes + LE `crc16_modbus`)
+- [examples/uds.spec.json](examples/uds.spec.json) — ISO 14229 UDS (`switch` over automotive diagnostic service IDs)
+- [examples/icmp.spec.json](examples/icmp.spec.json) — ICMPv4 (self-covering `inet_csum16` + `switch` on type)
+- [examples/dns.spec.json](examples/dns.spec.json) — RFC 1035 DNS (16-bit `bitfield` flags)
+- [examples/zlib.spec.json](examples/zlib.spec.json) — RFC 1950 zlib stream (`adler32`)
 - [examples/coap.spec.json](examples/coap.spec.json) — RFC 7252 CoAP UDP (`bitfield` with `tkl` length binding)
 - [examples/someip.spec.json](examples/someip.spec.json) — AUTOSAR SOME/IP header
 - [examples/doip.spec.json](examples/doip.spec.json) — ISO 13400 DoIP frame
