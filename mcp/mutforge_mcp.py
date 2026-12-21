@@ -315,13 +315,68 @@ def resolve_mutforge_bin() -> str:
     raise FileNotFoundError("mutforge binary not found; set MUTFORGE_BIN or add mutforge to PATH")
 
 
+def _req_str(args: dict[str, Any], key: str) -> str:
+    val = args.get(key)
+    if not isinstance(val, str) or not val:
+        raise ValueError(f"argument '{key}' must be a non-empty string")
+    return val
+
+
+def _opt_str(args: dict[str, Any], key: str) -> str | None:
+    if key not in args or args[key] is None:
+        return None
+    val = args[key]
+    if not isinstance(val, str):
+        raise ValueError(f"argument '{key}' must be a string")
+    return val if val else None
+
+
+def _opt_int(
+    args: dict[str, Any],
+    key: str,
+    default: int | None = None,
+    minimum: int | None = None,
+) -> int | None:
+    if key not in args or args[key] is None:
+        return default
+    val = args[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"argument '{key}' must be an integer")
+    if minimum is not None and val < minimum:
+        raise ValueError(f"argument '{key}' must be >= {minimum}")
+    return val
+
+
+def _opt_bool(args: dict[str, Any], key: str, default: bool = False) -> bool:
+    if key not in args or args[key] is None:
+        return default
+    val = args[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"argument '{key}' must be a boolean")
+    return val
+
+
+def _opt_str_list(args: dict[str, Any], key: str) -> list[str]:
+    if key not in args or args[key] is None:
+        return []
+    val = args[key]
+    if not isinstance(val, list):
+        raise ValueError(f"argument '{key}' must be an array of strings")
+    out: list[str] = []
+    for idx, item in enumerate(val):
+        if not isinstance(item, str) or not item:
+            raise ValueError(f"argument '{key}[{idx}]' must be a non-empty string")
+        out.append(item)
+    return out
+
+
 def compute_fuzz_timeout(args: dict[str, Any]) -> int:
     """Scale MCP outer timeout with multi-job waves, matching MutForge CLI's wave model."""
-    time_sec = max(1, int(args.get("time_sec", 15)))
-    jobs = max(1, int(args.get("jobs", 1)))
-    workers = max(0, int(args.get("workers", 0)))
-    for raw_flag in args.get("fuzzer_args", []):
-        s = str(raw_flag)
+    time_sec = _opt_int(args, "time_sec", 15, minimum=1)
+    jobs = _opt_int(args, "jobs", 1, minimum=1)
+    workers = _opt_int(args, "workers", 0, minimum=0)
+    assert time_sec is not None and jobs is not None and workers is not None
+    for s in _opt_str_list(args, "fuzzer_args"):
         if s.startswith("-jobs="):
             try:
                 parsed = int(s[6:])
@@ -460,114 +515,156 @@ def dispatch_tool(
     timeout = 120
 
     if name == "mutforge_extract_ir":
-        cli_args = ["extract", args["source_file"]]
-        if args.get("symbol"):
-            cli_args += ["--symbol", str(args["symbol"])]
-        if args.get("compile_db"):
-            cli_args += ["--compile-db", str(args["compile_db"])]
-        for flag in args.get("clang_args", []):
-            cli_args += ["--arg", str(flag)]
+        cli_args = ["extract", _req_str(args, "source_file")]
+        symbol = _opt_str(args, "symbol")
+        if symbol:
+            cli_args += ["--symbol", symbol]
+        compile_db = _opt_str(args, "compile_db")
+        if compile_db:
+            cli_args += ["--compile-db", compile_db]
+        for flag in _opt_str_list(args, "clang_args"):
+            cli_args += ["--arg", flag]
     elif name == "mutforge_draft_spec":
-        cli_args = ["draft", args["source_file"]]
-        if args.get("struct_name"):
-            cli_args += ["--struct", str(args["struct_name"])]
-        if args.get("endian"):
-            cli_args += ["--endian", str(args["endian"])]
-        if args.get("compile_db"):
-            cli_args += ["--compile-db", str(args["compile_db"])]
-        for flag in args.get("clang_args", []):
-            cli_args += ["--arg", str(flag)]
+        cli_args = ["draft", _req_str(args, "source_file")]
+        struct_name = _opt_str(args, "struct_name")
+        if struct_name:
+            cli_args += ["--struct", struct_name]
+        endian = _opt_str(args, "endian")
+        if endian:
+            cli_args += ["--endian", endian]
+        compile_db = _opt_str(args, "compile_db")
+        if compile_db:
+            cli_args += ["--compile-db", compile_db]
+        for flag in _opt_str_list(args, "clang_args"):
+            cli_args += ["--arg", flag]
     elif name == "mutforge_extract_dict":
-        cli_args = ["dict", *[str(s) for s in args.get("sources", [])]]
-        if args.get("frontier_json"):
-            cli_args += ["--frontier", str(args["frontier_json"])]
-        if args.get("out_path"):
-            cli_args += ["-o", str(args["out_path"])]
-        if "max_tokens" in args:
-            cli_args += ["--max-tokens", str(int(args["max_tokens"]))]
+        sources = _opt_str_list(args, "sources")
+        frontier_json = _opt_str(args, "frontier_json")
+        if not sources and not frontier_json:
+            raise ValueError("mutforge_extract_dict requires at least one of 'sources' or 'frontier_json'")
+        cli_args = ["dict", *sources]
+        if frontier_json:
+            cli_args += ["--frontier", frontier_json]
+        out_path = _opt_str(args, "out_path")
+        if out_path:
+            cli_args += ["-o", out_path]
+        max_tokens = _opt_int(args, "max_tokens", minimum=1)
+        if max_tokens is not None:
+            cli_args += ["--max-tokens", str(max_tokens)]
     elif name == "mutforge_validate_spec":
-        cli_args = ["validate", args["spec_path"]]
-        for sample in args.get("samples", []):
-            cli_args += ["--sample", str(sample)]
-        if args.get("sample_dir"):
-            cli_args += ["--sample-dir", str(args["sample_dir"])]
+        cli_args = ["validate", _req_str(args, "spec_path")]
+        for sample in _opt_str_list(args, "samples"):
+            cli_args += ["--sample", sample]
+        sample_dir = _opt_str(args, "sample_dir")
+        if sample_dir:
+            cli_args += ["--sample-dir", sample_dir]
     elif name == "mutforge_inspect_sample":
-        cli_args = ["inspect", args["spec_path"], args["sample_path"], "--json"]
+        cli_args = ["inspect", _req_str(args, "spec_path"), _req_str(args, "sample_path"), "--json"]
     elif name == "mutforge_repair_sample":
-        cli_args = ["inspect", args["spec_path"], args["sample_path"], "--repair", args["out_path"], "--json"]
+        cli_args = [
+            "inspect",
+            _req_str(args, "spec_path"),
+            _req_str(args, "sample_path"),
+            "--repair",
+            _req_str(args, "out_path"),
+            "--json",
+        ]
     elif name == "mutforge_run_fuzz":
         cli_args = ["fuzz"]
-        if args.get("binary"):
-            cli_args.append(str(args["binary"]))
-        elif not args.get("resume"):
-            raise KeyError("binary")
-        if args.get("engine"):
-            cli_args += ["--engine", str(args["engine"])]
-        if args.get("spec_path"):
-            cli_args += ["--spec", str(args["spec_path"])]
-        time_sec = int(args.get("time_sec", 15))
+        binary = _opt_str(args, "binary")
+        resume = _opt_bool(args, "resume", False)
+        if binary:
+            cli_args.append(binary)
+        elif not resume:
+            raise ValueError("argument 'binary' must be a non-empty string")
+        engine = _opt_str(args, "engine")
+        if engine:
+            cli_args += ["--engine", engine]
+        spec_path = _opt_str(args, "spec_path")
+        if spec_path:
+            cli_args += ["--spec", spec_path]
+        time_sec = _opt_int(args, "time_sec", 15, minimum=1)
+        assert time_sec is not None
         cli_args += ["--time", str(time_sec)]
         timeout = compute_fuzz_timeout(args)
-        if args.get("corpus"):
-            cli_args += ["--corpus", str(args["corpus"])]
-        if "auto_seed" in args:
-            cli_args += ["--auto-seed", str(int(args["auto_seed"]))]
-        if args.get("dict_file"):
-            cli_args += ["--dict", str(args["dict_file"])]
-        if "jobs" in args:
-            cli_args += ["--jobs", str(int(args["jobs"]))]
-        if "workers" in args:
-            cli_args += ["--workers", str(int(args["workers"]))]
-        if "rss_limit_mb" in args:
-            cli_args += ["--rss-limit-mb", str(int(args["rss_limit_mb"]))]
-        if "timeout_per_input" in args:
-            cli_args += ["--timeout-per-input", str(int(args["timeout_per_input"]))]
-        if args.get("afl_only"):
+        corpus = _opt_str(args, "corpus")
+        if corpus:
+            cli_args += ["--corpus", corpus]
+        auto_seed = _opt_int(args, "auto_seed", minimum=0)
+        if auto_seed is not None:
+            cli_args += ["--auto-seed", str(auto_seed)]
+        dict_file = _opt_str(args, "dict_file")
+        if dict_file:
+            cli_args += ["--dict", dict_file]
+        jobs = _opt_int(args, "jobs", minimum=1)
+        if jobs is not None:
+            cli_args += ["--jobs", str(jobs)]
+        workers = _opt_int(args, "workers", minimum=0)
+        if workers is not None:
+            cli_args += ["--workers", str(workers)]
+        rss_limit_mb = _opt_int(args, "rss_limit_mb", minimum=0)
+        if rss_limit_mb is not None:
+            cli_args += ["--rss-limit-mb", str(rss_limit_mb)]
+        timeout_per_input = _opt_int(args, "timeout_per_input", minimum=0)
+        if timeout_per_input is not None:
+            cli_args += ["--timeout-per-input", str(timeout_per_input)]
+        if _opt_bool(args, "afl_only", False):
             cli_args += ["--afl-only"]
-        for targ in args.get("target_args", []):
-            cli_args += ["--target-arg", str(targ)]
-        if args.get("target_cwd"):
-            cli_args += ["--target-cwd", str(args["target_cwd"])]
-        for flag in args.get("fuzzer_args", []):
-            cli_args += ["--fuzzer-arg", str(flag)]
-        if args.get("out_dir"):
-            cli_args += ["--out", str(args["out_dir"])]
-        if args.get("resume"):
+        for targ in _opt_str_list(args, "target_args"):
+            cli_args += ["--target-arg", targ]
+        target_cwd = _opt_str(args, "target_cwd")
+        if target_cwd:
+            cli_args += ["--target-cwd", target_cwd]
+        for flag in _opt_str_list(args, "fuzzer_args"):
+            cli_args += ["--fuzzer-arg", flag]
+        out_dir = _opt_str(args, "out_dir")
+        if out_dir:
+            cli_args += ["--out", out_dir]
+        if resume:
             cli_args += ["--resume"]
-        if args.get("overwrite"):
+        if _opt_bool(args, "overwrite", False):
             cli_args += ["--overwrite"]
-        if args.get("filter"):
-            cli_args += ["--filter", str(args["filter"])]
+        filter_str = _opt_str(args, "filter")
+        if filter_str:
+            cli_args += ["--filter", filter_str]
     elif name == "mutforge_stuck_branches":
-        cli_args = ["frontier", "--binary", args["binary"], "--profdata", args["profdata"]]
-        if "min_hits" in args:
-            cli_args += ["--min-hits", str(int(args["min_hits"]))]
-        if "top_k" in args:
-            cli_args += ["--top", str(int(args["top_k"]))]
-        if args.get("filter"):
-            cli_args += ["--filter", str(args["filter"])]
+        cli_args = ["frontier", "--binary", _req_str(args, "binary"), "--profdata", _req_str(args, "profdata")]
+        min_hits = _opt_int(args, "min_hits", minimum=0)
+        if min_hits is not None:
+            cli_args += ["--min-hits", str(min_hits)]
+        top_k = _opt_int(args, "top_k", minimum=1)
+        if top_k is not None:
+            cli_args += ["--top", str(top_k)]
+        filter_str = _opt_str(args, "filter")
+        if filter_str:
+            cli_args += ["--filter", filter_str]
     elif name == "mutforge_prove_crash":
-        cli_args = ["prove", "--binary", args["binary"], "--crash", args["crash_input"]]
-        if args.get("minimize_out"):
-            cli_args += ["--minimize", str(args["minimize_out"])]
-        if args.get("emit_repro_c"):
-            cli_args += ["--emit-repro", str(args["emit_repro_c"])]
-        if args.get("target_fn"):
-            cli_args += ["--target-fn", str(args["target_fn"])]
-        if args.get("target_cwd"):
-            cli_args += ["--target-cwd", str(args["target_cwd"])]
+        cli_args = ["prove", "--binary", _req_str(args, "binary"), "--crash", _req_str(args, "crash_input")]
+        minimize_out = _opt_str(args, "minimize_out")
+        if minimize_out:
+            cli_args += ["--minimize", minimize_out]
+        emit_repro_c = _opt_str(args, "emit_repro_c")
+        if emit_repro_c:
+            cli_args += ["--emit-repro", emit_repro_c]
+        target_fn = _opt_str(args, "target_fn")
+        if target_fn:
+            cli_args += ["--target-fn", target_fn]
+        target_cwd = _opt_str(args, "target_cwd")
+        if target_cwd:
+            cli_args += ["--target-cwd", target_cwd]
     elif name == "mutforge_verify_patch":
         cli_args = [
             "verify-patch",
             "--before",
-            args["before_binary"],
+            _req_str(args, "before_binary"),
             "--after",
-            args["after_binary"],
+            _req_str(args, "after_binary"),
             "--poc",
-            args["poc"],
+            _req_str(args, "poc"),
         ]
-        if args.get("target_cwd"):
-            cli_args += ["--target-cwd", str(args["target_cwd"])]
+        target_cwd = _opt_str(args, "target_cwd")
+        if target_cwd:
+            cli_args += ["--target-cwd", target_cwd]
     else:
         return {"isError": True, "content": [{"type": "text", "text": f"Unknown tool: {name}"}]}
 

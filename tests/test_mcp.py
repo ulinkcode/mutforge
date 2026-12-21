@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end stdio JSON-RPC test covering all 6 tools of mutforge_mcp.py."""
+"""End-to-end stdio JSON-RPC test covering all 10 tools of mutforge_mcp.py."""
 
 from __future__ import annotations
 
@@ -390,6 +390,29 @@ def main() -> int:
 
     assert mutforge_mcp.compute_fuzz_timeout({"time_sec": 30, "jobs": 4, "workers": 1}) >= 165
     assert mutforge_mcp.compute_fuzz_timeout({"time_sec": 30, "fuzzer_args": ["-jobs=4", "-workers=2"]}) >= 105
+    checks += 1
+
+    # 12. Strict tool argument type validation (reject bool-as-int, string-as-bool, bare string lists, empty dict).
+    bad_tool_cases = [
+        ("mutforge_run_fuzz", {"binary": "/bin/true", "resume": "false"}),
+        ("mutforge_run_fuzz", {"binary": "/bin/true", "time_sec": True}),
+        ("mutforge_extract_dict", {"sources": "demo.c"}),
+        ("mutforge_run_fuzz", {"binary": "/bin/true", "fuzzer_args": "-runs=1"}),
+        ("mutforge_extract_dict", {}),
+        ("mutforge_validate_spec", {"spec_path": 123}),
+    ]
+    for idx, (tool_name, bad_args) in enumerate(bad_tool_cases, start=200):
+        resp = rpc({
+            "jsonrpc": "2.0",
+            "id": idx,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": bad_args},
+        })
+        assert resp["result"]["isError"] is True, (tool_name, bad_args, resp)
+        err_text = resp["result"]["content"][0]["text"]
+        assert err_text, (tool_name, bad_args, resp)
+    r_alive3 = rpc({"jsonrpc": "2.0", "id": 299, "method": "tools/list", "params": {}})
+    assert len(r_alive3["result"]["tools"]) == 10
     checks += 1
 
     proc.stdin.close()
