@@ -427,6 +427,8 @@ class Parser {
                     } else {
                         fail("unpaired high surrogate");
                     }
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    fail("unpaired low surrogate in \\u escape");
                 }
                 append_utf8(out, cp);
                 break;
@@ -502,6 +504,9 @@ class Parser {
         double d = std::strtod(tmp.c_str(), &endptr);
         if (endptr != tmp.c_str() + tmp.size()) {
             fail("invalid numeric literal: " + tmp);
+        }
+        if (!std::isfinite(d)) {
+            fail("numeric literal out of range: " + tmp);
         }
         return Json(d);
     }

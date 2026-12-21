@@ -128,4 +128,16 @@ MF_TEST(rejects_fractional_float_as_integer) {
     MF_EXPECT(threw_int);
 }
 
+MF_TEST(rejects_unpaired_low_surrogate_and_overflow_float) {
+    for (const char* bad : {"\"\\uDC00\"", "\"\\uDE00\\uD83D\"", "1e500", "-1e500"}) {
+        bool threw = false;
+        try {
+            (void)Json::parse(bad);
+        } catch (const JsonError&) {
+            threw = true;
+        }
+        MF_EXPECT(threw);
+    }
+}
+
 int main() { return mutforge::test::run_all(); }
