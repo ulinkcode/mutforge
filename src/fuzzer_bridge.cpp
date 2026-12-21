@@ -16,7 +16,7 @@ const mutforge::StructureMutator* get_mutator() {
         }
         try {
             auto spec = mutforge::FrameSpec::load_file(spec_path);
-            return std::make_unique<mutforge::StructureMutator>(std::move(spec));
+            return std::make_unique<mutforge::StructureMutator>(std::move(spec), mutforge::mutator_config_from_env());
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[mutforge_rt] failed to load MUTFORGE_SPEC '%s': %s\n", spec_path, e.what());
             return nullptr;

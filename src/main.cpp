@@ -23,7 +23,7 @@ using namespace mutforge;
 namespace {
 
 void print_usage() {
-    std::cout << "MutForge v0.1.0 - C++20 Structure-Aware Fuzzing & Crash-Proving Engine\n\n"
+    std::cout << "MutForge v0.2.0 - C++20 Structure-Aware Fuzzing & Crash-Proving Engine\n\n"
               << "Usage:\n"
               << "  mutforge --version\n"
               << "  mutforge extract <source.c> [--symbol <fn>] [--compile-db <compile_commands.json>] "
@@ -233,16 +233,29 @@ CampaignStats run_campaign(const std::string& bin_path, const std::string& spec_
         return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
     };
     const double t0 = monotonic_sec();
+    constexpr size_t kMaxFuzzerLogBytes = 2ULL * 1024ULL * 1024ULL;
+    std::string fuzzer_log;
     auto proc =
         run_process({bin_path, "-max_total_time=" + std::to_string(duration_sec),
                      "-artifact_prefix=" + artifact_dir.string() + "/", "-print_final_stats=1", corpus_dir.string()},
-                    env, duration_sec + 15, true, true);
+                    env, duration_sec + 15, true, true, [&](std::string_view chunk) {
+                        if (chunk.size() >= kMaxFuzzerLogBytes) {
+                            fuzzer_log.assign(chunk.substr(chunk.size() - kMaxFuzzerLogBytes));
+                            return;
+                        }
+                        if (fuzzer_log.size() + chunk.size() > kMaxFuzzerLogBytes) {
+                            const size_t drop = (fuzzer_log.size() + chunk.size()) - kMaxFuzzerLogBytes;
+                            fuzzer_log.erase(0, drop);
+                        }
+                        fuzzer_log.append(chunk);
+                    });
+    (void)proc;
     const double t1 = monotonic_sec();
 
     stats.elapsed_sec = t1 - t0;
-    stats.total_runs = parse_stat_value(proc.output, "stat::number_of_executed_units:");
-    stats.execs_per_sec = parse_stat_value(proc.output, "stat::average_exec_per_sec:");
-    write_text_file((work_dir / "fuzzer.log").string(), proc.output);
+    stats.total_runs = parse_stat_value(fuzzer_log, "stat::number_of_executed_units:");
+    stats.execs_per_sec = parse_stat_value(fuzzer_log, "stat::average_exec_per_sec:");
+    write_text_file((work_dir / "fuzzer.log").string(), fuzzer_log);
 
     std::unordered_set<std::string> seen_hashes;
     for (const auto& entry : fs::directory_iterator(artifact_dir)) {
@@ -541,7 +554,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (cmd == "-V" || cmd == "--version" || cmd == "version") {
-            std::cout << "mutforge 0.1.0\n";
+            std::cout << "mutforge 0.2.0\n";
             return 0;
         }
         if (cmd == "extract")

@@ -252,9 +252,7 @@ bool is_cpp_source(const std::string& path) {
     return ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".hpp" || ext == ".hh" || ext == ".hxx";
 }
 
-// Streaming pre-filter for `clang -Xclang -ast-dump=json`: collapses huge `CompoundStmt`
-// function-body subtrees down to `{"id": "...", "kind": "CompoundStmt"}` on the fly so real-world
-// multi-thousand-line C/C++ translation units stay small (~1-2 MiB instead of 100+ MiB).
+// Collapse `CompoundStmt` bodies while streaming `clang -ast-dump=json`.
 class CompoundStmtStripper {
   public:
     void feed(std::string_view chunk) {

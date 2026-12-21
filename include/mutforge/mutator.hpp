@@ -14,7 +14,11 @@ using RawMutateFn = size_t (*)(uint8_t* data, size_t size, size_t max_size);
 struct MutatorConfig {
     uint32_t bad_length_percent = 3;   // small chance to keep corrupted length to exercise error paths
     uint32_t bad_checksum_percent = 3; // small chance to flip checksum bit to exercise reject paths
+    uint32_t raw_fallback_percent = 5; // small chance to delegate directly to raw LibFuzzer havoc for reject/edge paths
 };
+
+// Reads optional MUTFORGE_BAD_LENGTH_PCT / MUTFORGE_BAD_CHECKSUM_PCT / MUTFORGE_RAW_FALLBACK_PCT overrides.
+[[nodiscard]] MutatorConfig mutator_config_from_env() noexcept;
 
 class StructureMutator {
   public:
@@ -34,6 +38,8 @@ class StructureMutator {
   private:
     FrameSpec spec_;
     MutatorConfig cfg_;
+    std::vector<size_t> mutable_fields_;
+    std::vector<std::vector<size_t>> mutable_bit_parts_;
 };
 
 } // namespace mutforge

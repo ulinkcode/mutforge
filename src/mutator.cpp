@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cstdlib>
 #include <cstring>
 
 namespace mutforge {
@@ -42,6 +44,23 @@ uint64_t width_mask(size_t w) noexcept {
     if (w >= 8)
         return UINT64_MAX;
     return (uint64_t{1} << (w * 8)) - 1;
+}
+
+uint64_t bit_mask_m(size_t bits) noexcept {
+    if (bits >= 64)
+        return UINT64_MAX;
+    return (uint64_t{1} << bits) - 1;
+}
+
+uint64_t random_bit_part(const BitPartSpec& bp, Rng& rng) noexcept {
+    if (bp.has_const) {
+        return bp.const_val;
+    }
+    if (!bp.enum_values.empty() && rng.uniform(10) < 8) {
+        return bp.enum_values[static_cast<size_t>(rng.uniform(bp.enum_values.size()))];
+    }
+    const uint64_t mask = bit_mask_m(bp.bits);
+    return rng.range(bp.min_val & mask, bp.max_val & mask);
 }
 
 uint64_t random_uint_for_field(const FieldSpec& f, Rng& rng) noexcept {
@@ -129,12 +148,12 @@ void mutate_tlv_list(const FieldSpec& f, std::vector<TlvItem>& items, Rng& rng, 
         const size_t pos = static_cast<size_t>(rng.uniform(items.size()));
         items.erase(items.begin() + static_cast<ptrdiff_t>(pos));
     } else if (action == 2 && !items.empty() && items.size() < f.max_items) {
-        // Duplicate an existing TLV (great for triggering stateful/re-entry bugs)
+        // Duplicate an existing item
         const size_t pos = static_cast<size_t>(rng.uniform(items.size()));
         TlvItem copy = items[pos];
         items.push_back(std::move(copy));
     } else if (action == 3 && items.size() >= 2) {
-        // Swap two TLVs (reorders state machine transitions)
+        // Swap two items
         const size_t a = static_cast<size_t>(rng.uniform(items.size()));
         const size_t b = static_cast<size_t>(rng.uniform(items.size()));
         std::swap(items[a], items[b]);
@@ -157,7 +176,46 @@ void mutate_tlv_list(const FieldSpec& f, std::vector<TlvItem>& items, Rng& rng, 
 
 } // namespace
 
-StructureMutator::StructureMutator(FrameSpec spec, MutatorConfig cfg) : spec_(std::move(spec)), cfg_(cfg) {}
+MutatorConfig mutator_config_from_env() noexcept {
+    MutatorConfig cfg;
+    auto read_pct = [](const char* name, uint32_t def) noexcept -> uint32_t {
+        const char* val = std::getenv(name);
+        if (!val || !*val) {
+            return def;
+        }
+        uint32_t parsed = 0;
+        const std::string_view sv(val);
+        auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+        if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+            return def;
+        }
+        return std::min<uint32_t>(parsed, 100U);
+    };
+    cfg.bad_length_percent = read_pct("MUTFORGE_BAD_LENGTH_PCT", cfg.bad_length_percent);
+    cfg.bad_checksum_percent = read_pct("MUTFORGE_BAD_CHECKSUM_PCT", cfg.bad_checksum_percent);
+    cfg.raw_fallback_percent = read_pct("MUTFORGE_RAW_FALLBACK_PCT", cfg.raw_fallback_percent);
+    return cfg;
+}
+
+StructureMutator::StructureMutator(FrameSpec spec, MutatorConfig cfg) : spec_(std::move(spec)), cfg_(cfg) {
+    mutable_bit_parts_.resize(spec_.fields.size());
+    for (size_t i = 0; i < spec_.fields.size(); ++i) {
+        const auto& f = spec_.fields[i];
+        if (f.kind == FieldKind::BitField) {
+            for (size_t p = 0; p < f.bit_parts.size(); ++p) {
+                if (!f.bit_parts[p].has_const && f.bit_parts[p].length_of_target.empty()) {
+                    mutable_bit_parts_[i].push_back(p);
+                }
+            }
+            if (!mutable_bit_parts_[i].empty()) {
+                mutable_fields_.push_back(i);
+            }
+        } else if (f.kind == FieldKind::UInt || f.kind == FieldKind::Bytes || f.kind == FieldKind::TlvList ||
+                   f.kind == FieldKind::ChunkList) {
+            mutable_fields_.push_back(i);
+        }
+    }
+}
 
 FrameInstance StructureMutator::generate(uint64_t seed) const {
     Rng rng(seed);
@@ -188,7 +246,15 @@ FrameInstance StructureMutator::generate(uint64_t seed) const {
             }
             break;
         }
-        case FieldKind::TlvList: {
+        case FieldKind::BitField: {
+            val.bit_parts.resize(f.bit_parts.size());
+            for (size_t p = 0; p < f.bit_parts.size(); ++p) {
+                val.bit_parts[p] = random_bit_part(f.bit_parts[p], rng);
+            }
+            break;
+        }
+        case FieldKind::TlvList:
+        case FieldKind::ChunkList: {
             const size_t cap = std::min<size_t>(f.max_items, std::max<size_t>(f.min_items, 3));
             const size_t cnt = static_cast<size_t>(rng.range(f.min_items, cap));
             val.tlv_val.reserve(cnt);
@@ -218,24 +284,19 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
     }
 
     Rng rng(static_cast<uint64_t>(seed) ^ (static_cast<uint64_t>(size) << 32U));
+    if (raw_mutator && size > 0 && cfg_.raw_fallback_percent > 0 && rng.uniform(100) < cfg_.raw_fallback_percent) {
+        return raw_mutator(data, size, max_size);
+    }
+
     FrameInstance inst;
     if (size == 0 || !parse_frame(spec_, std::span<const uint8_t>(data, size), inst)) {
         inst = generate(rng.next());
     }
 
-    // Collect mutable field indices (UInt, Bytes, TlvList).
-    std::vector<size_t> mutable_fields;
-    for (size_t i = 0; i < spec_.fields.size(); ++i) {
-        const auto k = spec_.fields[i].kind;
-        if (k == FieldKind::UInt || k == FieldKind::Bytes || k == FieldKind::TlvList) {
-            mutable_fields.push_back(i);
-        }
-    }
-
     // Apply 1..3 semantic mutations.
     const size_t num_ops = static_cast<size_t>(1 + rng.uniform(3));
-    for (size_t op = 0; op < num_ops && !mutable_fields.empty(); ++op) {
-        const size_t fidx = mutable_fields[static_cast<size_t>(rng.uniform(mutable_fields.size()))];
+    for (size_t op = 0; op < num_ops && !mutable_fields_.empty(); ++op) {
+        const size_t fidx = mutable_fields_[static_cast<size_t>(rng.uniform(mutable_fields_.size()))];
         const auto& f = spec_.fields[fidx];
         auto& val = inst.values[fidx];
 
@@ -253,10 +314,22 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
             }
             break;
         }
+        case FieldKind::BitField: {
+            if (val.bit_parts.size() != f.bit_parts.size()) {
+                val.bit_parts.resize(f.bit_parts.size(), 0);
+            }
+            const auto& mut_parts = mutable_bit_parts_[fidx];
+            if (!mut_parts.empty()) {
+                const size_t pidx = mut_parts[static_cast<size_t>(rng.uniform(mut_parts.size()))];
+                val.bit_parts[pidx] = random_bit_part(f.bit_parts[pidx], rng);
+            }
+            break;
+        }
         case FieldKind::Bytes:
             mutate_bytes_vec(val.bytes_val, f.min_len, f.max_len, rng, raw_mutator);
             break;
         case FieldKind::TlvList:
+        case FieldKind::ChunkList:
             mutate_tlv_list(f, val.tlv_val, rng, raw_mutator);
             break;
         default:
@@ -293,7 +366,7 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
     // If serialized frame exceeds max_size, trim variable fields and re-repair cleanly.
     if (res.bytes.size() > max_size) {
         for (size_t i = 0; i < spec_.fields.size(); ++i) {
-            if (spec_.fields[i].kind == FieldKind::TlvList) {
+            if (spec_.fields[i].kind == FieldKind::TlvList || spec_.fields[i].kind == FieldKind::ChunkList) {
                 auto& items = inst.values[i].tlv_val;
                 if (items.size() > spec_.fields[i].min_items) {
                     items.resize(spec_.fields[i].min_items);
@@ -340,8 +413,8 @@ size_t StructureMutator::crossover(std::span<const uint8_t> data1, std::span<con
     FrameInstance child = a;
     for (size_t i = 0; i < spec_.fields.size(); ++i) {
         const auto& f = spec_.fields[i];
-        if (f.kind == FieldKind::TlvList) {
-            // Splice prefixes/suffixes of TLV sequences from both parents
+        if (f.kind == FieldKind::TlvList || f.kind == FieldKind::ChunkList) {
+            // Splice prefixes/suffixes of TLV/Chunk sequences from both parents
             auto& dst = child.values[i].tlv_val;
             const auto& src = b.values[i].tlv_val;
             if (!src.empty()) {

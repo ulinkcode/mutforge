@@ -2,6 +2,8 @@
 #include <mutforge/checksum.hpp>
 #include <mutforge/mutator.hpp>
 
+#include <cstdlib>
+
 using namespace mutforge;
 
 MF_TEST(mutator_preserves_framing_and_crc) {
@@ -10,6 +12,7 @@ MF_TEST(mutator_preserves_framing_and_crc) {
     MutatorConfig cfg;
     cfg.bad_length_percent = 0;
     cfg.bad_checksum_percent = 0;
+    cfg.raw_fallback_percent = 0;
     StructureMutator mut(spec, cfg);
 
     std::vector<uint8_t> buf(1024, 0);
@@ -60,6 +63,7 @@ MF_TEST(u64_max_mutation_and_tight_max_size_no_ub) {
     MutatorConfig cfg;
     cfg.bad_length_percent = 0;
     cfg.bad_checksum_percent = 0;
+    cfg.raw_fallback_percent = 0;
     StructureMutator mut(spec, cfg);
 
     // Tight buffer (24 bytes): mutator must trim TLV value lengths cleanly and preserve valid CRC.
@@ -72,6 +76,19 @@ MF_TEST(u64_max_mutation_and_tight_max_size_no_ub) {
         const uint64_t wire = read_uint(buf, sz - 4, 4, Endian::Big);
         MF_EXPECT_EQ(wire, static_cast<uint64_t>(calc));
     }
+}
+
+MF_TEST(mutator_config_env_overrides_clamp_safely) {
+    setenv("MUTFORGE_BAD_LENGTH_PCT", "12", 1);
+    setenv("MUTFORGE_BAD_CHECKSUM_PCT", "250", 1);
+    setenv("MUTFORGE_RAW_FALLBACK_PCT", "not_a_number", 1);
+    auto cfg = mutator_config_from_env();
+    MF_EXPECT_EQ(cfg.bad_length_percent, uint32_t{12});
+    MF_EXPECT_EQ(cfg.bad_checksum_percent, uint32_t{100});
+    MF_EXPECT_EQ(cfg.raw_fallback_percent, uint32_t{5});
+    unsetenv("MUTFORGE_BAD_LENGTH_PCT");
+    unsetenv("MUTFORGE_BAD_CHECKSUM_PCT");
+    unsetenv("MUTFORGE_RAW_FALLBACK_PCT");
 }
 
 int main() { return mutforge::test::run_all(); }
