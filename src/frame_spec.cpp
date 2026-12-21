@@ -201,8 +201,12 @@ size_t trailing_fixed_size(const FrameSpec& spec, size_t after_idx) noexcept {
     return total;
 }
 
-bool read_scalar_source_values(const FrameSpec& spec, std::span<const FieldValue> values, size_t cur_field_idx,
-                               std::string_view source_name, uint64_t& out_val, int64_t& out_bias) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline bool
+read_scalar_source_values(const FrameSpec& spec, std::span<const FieldValue> values, size_t cur_field_idx,
+                          std::string_view source_name, uint64_t& out_val, int64_t& out_bias) noexcept {
     auto ref = spec.find_length_source(source_name);
     if (!ref.has_value() || ref->field_idx >= cur_field_idx) {
         return false;
@@ -222,11 +226,16 @@ bool read_scalar_source_values(const FrameSpec& spec, std::span<const FieldValue
     return true;
 }
 
-bool read_scalar_source_cached(const FrameSpec& spec, std::span<const FieldValue> values, size_t cur_field_idx,
-                               int source_field, int source_bit_part, uint64_t& out_val, int64_t& out_bias) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline bool
+read_scalar_source_cached(const FrameSpec& spec, std::span<const FieldValue> values, size_t cur_field_idx,
+                          int source_field, int source_bit_part, std::string_view source_name, uint64_t& out_val,
+                          int64_t& out_bias) noexcept {
     if (source_field < 0 || static_cast<size_t>(source_field) >= cur_field_idx ||
         static_cast<size_t>(source_field) >= values.size()) {
-        return false;
+        return read_scalar_source_values(spec, values, cur_field_idx, source_name, out_val, out_bias);
     }
     if (source_bit_part >= 0) {
         const auto& parts = values[static_cast<size_t>(source_field)].bit_parts;
@@ -248,12 +257,19 @@ bool read_scalar_source(const FrameSpec& spec, const FrameInstance& inst, size_t
     return read_scalar_source_values(spec, inst.values, cur_field_idx, source_name, out_val, out_bias);
 }
 
-bool resolve_length_bound_cached(const FrameSpec& spec, const FrameInstance& inst, size_t cur_field_idx,
-                                 const FieldSpec& field, size_t remaining_bytes, size_t& out_len) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline bool
+resolve_length_bound_cached(const FrameSpec& spec, const FrameInstance& inst, size_t cur_field_idx,
+                            const FieldSpec& field, size_t remaining_bytes, size_t& out_len) noexcept {
     uint64_t raw_u = 0;
     int64_t bias = 0;
-    if (!read_scalar_source_cached(spec, inst.values, cur_field_idx, field.length_source_field,
-                                   field.length_source_bit_part, raw_u, bias)) {
+    const bool read = field.length_source_field < 0
+                          ? read_scalar_source(spec, inst, cur_field_idx, field.length_field, raw_u, bias)
+                          : read_scalar_source_cached(spec, inst.values, cur_field_idx, field.length_source_field,
+                                                      field.length_source_bit_part, field.length_field, raw_u, bias);
+    if (!read) {
         return false;
     }
     uint64_t computed = 0;
@@ -1128,7 +1144,7 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
             uint64_t disc_val = 0;
             int64_t unused_bias = 0;
             if (!read_scalar_source_cached(spec, out.values, i, f.switch_source_field, f.switch_source_bit_part,
-                                           disc_val, unused_bias)) {
+                                           f.switch_discriminator, disc_val, unused_bias)) {
                 return false;
             }
             size_t end = 0;
@@ -1309,11 +1325,14 @@ void serialize_values_into(const FrameSpec& spec, std::span<const FieldValue> va
         case FieldKind::Switch: {
             uint64_t disc_val = 0;
             int64_t unused_bias = 0;
-            if (read_scalar_source_cached(spec, values, i, f.switch_source_field, f.switch_source_bit_part, disc_val,
-                                          unused_bias)) {
+            if (read_scalar_source_cached(spec, values, i, f.switch_source_field, f.switch_source_bit_part,
+                                          f.switch_discriminator, disc_val, unused_bias)) {
                 const auto [case_idx, branch_spec] = resolve_switch_branch(f, disc_val);
                 if (branch_spec && !branch_spec->fields.empty()) {
-                    SerializeResult& sub_res = g_nested_serialize_workspace[depth];
+                    SerializeResult local_sub_res;
+                    SerializeResult& sub_res = depth < g_nested_serialize_workspace.size()
+                                                   ? g_nested_serialize_workspace[depth]
+                                                   : local_sub_res;
                     if (val.switch_case_idx == case_idx && val.switch_values.size() == branch_spec->fields.size()) {
                         serialize_values_into(*branch_spec, val.switch_values, auto_repair, sub_res, depth + 1);
                     } else {

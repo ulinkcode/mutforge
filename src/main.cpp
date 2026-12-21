@@ -74,7 +74,7 @@ int64_t parse_int_strict(const std::string& s, std::string_view opt, int64_t min
 }
 
 void print_usage() {
-    std::cout << "MutForge v0.3.0 - C++20 Structure-Aware Fuzzing & Crash-Proving Engine\n\n"
+    std::cout << "MutForge v0.4.0 - C++20 Structure-Aware Fuzzing & Crash-Proving Engine\n\n"
               << "Usage:\n"
               << "  mutforge --version\n"
               << "  mutforge <command> --help\n\n"
@@ -2237,7 +2237,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (cmd == "-V" || cmd == "--version" || cmd == "version") {
-            std::cout << "mutforge 0.3.0\n";
+            std::cout << "mutforge 0.4.0\n";
             return 0;
         }
         if (cmd == "extract")

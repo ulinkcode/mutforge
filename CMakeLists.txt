@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(mutforge VERSION 0.3.0 LANGUAGES C CXX)
+project(mutforge VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,7 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(MUTFORGE_BUILD_TESTS "Build MutForge unit tests" ON)
 option(MUTFORGE_BUILD_DEMO_FUZZERS "Build LibFuzzer demo & self-fuzz targets (requires Clang)" ON)
-option(MUTFORGE_BUILD_BENCHMARKS "Build dependency-free microbenchmarks" ON)
+option(MUTFORGE_BUILD_BENCHMARKS "Build dependency-free microbenchmarks" OFF)
 option(MUTFORGE_ENABLE_SANITIZERS "Build core & tests with ASan+UBSan" OFF)
 
 include(GNUInstallDirs)
@@ -170,7 +170,7 @@ configure_package_config_file(
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/mutforgeConfigVersion.cmake
     VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
+    COMPATIBILITY SameMinorVersion
 )
 install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/mutforgeConfig.cmake

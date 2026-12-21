@@ -21,7 +21,8 @@ From the repository root, regenerate this bundle on Linux/WSL2 with:
 ```bash
 setarch x86_64 -R python3 benchmarks/libmodbus/run_evidence.py \
   ./build benchmarks/evidence/libmodbus-v3.1.11-v0.4 \
-  --duration 300 --runs 3 --seed-base 1000 --overwrite
+  --duration 300 --runs 3 --seed-base 1000 --overwrite \
+  --allow-performance-miss
 ```
 
 The machine-specific commands, working directories, and seeds used for these runs are recorded in

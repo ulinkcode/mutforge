@@ -308,6 +308,20 @@ def main() -> int:
     # Confirm server is still alive and responsive after malformed inputs.
     r_alive = rpc({"jsonrpc": "2.0", "id": 101, "method": "tools/list", "params": {}})
     assert len(r_alive["result"]["tools"]) == 7
+    # Invalid cancellation ids are ignored without crashing the resident server.
+    proc.stdin.write(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": []},
+            }
+        )
+        + "\n"
+    )
+    proc.stdin.flush()
+    r_alive2 = rpc({"jsonrpc": "2.0", "id": 102, "method": "tools/list", "params": {}})
+    assert len(r_alive2["result"]["tools"]) == 7
     checks += 1
 
     proc.stdin.close()

@@ -180,16 +180,23 @@ void mutate_tlv_list(const FieldSpec& f, std::vector<TlvItem>& items, Rng& rng, 
 bool get_discriminator_val(const FrameSpec& spec, const FrameInstance& inst, size_t switch_idx,
                            uint64_t& out_val) noexcept {
     const auto& sf = spec.fields[switch_idx];
-    if (sf.switch_source_field < 0 || static_cast<size_t>(sf.switch_source_field) >= switch_idx) {
-        return false;
-    }
-    const size_t source = static_cast<size_t>(sf.switch_source_field);
-    if (sf.switch_source_bit_part >= 0) {
-        const auto& parts = inst.values[source].bit_parts;
-        if (static_cast<size_t>(sf.switch_source_bit_part) >= parts.size()) {
+    int source_field = sf.switch_source_field;
+    int source_bit_part = sf.switch_source_bit_part;
+    if (source_field < 0) {
+        const auto ref = spec.find_length_source(sf.switch_discriminator);
+        if (!ref.has_value() || ref->field_idx >= switch_idx) {
             return false;
         }
-        out_val = parts[static_cast<size_t>(sf.switch_source_bit_part)];
+        source_field = static_cast<int>(ref->field_idx);
+        source_bit_part = ref->bit_part_idx ? static_cast<int>(*ref->bit_part_idx) : -1;
+    }
+    const size_t source = static_cast<size_t>(source_field);
+    if (source_bit_part >= 0) {
+        const auto& parts = inst.values[source].bit_parts;
+        if (static_cast<size_t>(source_bit_part) >= parts.size()) {
+            return false;
+        }
+        out_val = parts[static_cast<size_t>(source_bit_part)];
         return true;
     }
     out_val = inst.values[source].uint_val;
@@ -198,13 +205,20 @@ bool get_discriminator_val(const FrameSpec& spec, const FrameInstance& inst, siz
 
 bool set_discriminator_val(const FrameSpec& spec, FrameInstance& inst, size_t switch_idx, uint64_t new_val) noexcept {
     const auto& sf = spec.fields[switch_idx];
-    if (sf.switch_source_field < 0 || static_cast<size_t>(sf.switch_source_field) >= switch_idx) {
-        return false;
+    int source_field = sf.switch_source_field;
+    int source_bit_part = sf.switch_source_bit_part;
+    if (source_field < 0) {
+        const auto ref = spec.find_length_source(sf.switch_discriminator);
+        if (!ref.has_value() || ref->field_idx >= switch_idx) {
+            return false;
+        }
+        source_field = static_cast<int>(ref->field_idx);
+        source_bit_part = ref->bit_part_idx ? static_cast<int>(*ref->bit_part_idx) : -1;
     }
-    const size_t source = static_cast<size_t>(sf.switch_source_field);
+    const size_t source = static_cast<size_t>(source_field);
     const auto& df = spec.fields[source];
-    if (sf.switch_source_bit_part >= 0) {
-        const auto part = static_cast<size_t>(sf.switch_source_bit_part);
+    if (source_bit_part >= 0) {
+        const auto part = static_cast<size_t>(source_bit_part);
         const auto& bp = df.bit_parts[part];
         if (bp.has_const || !bp.length_of_target.empty()) {
             return false;
@@ -690,9 +704,13 @@ size_t StructureMutator::crossover(std::span<const uint8_t> data1, std::span<con
         return 0;
     }
     Rng rng(seed);
-    FrameInstance& a = g_workspace.inst;
-    FrameInstance& b = g_workspace.second;
-    FrameInstance& child = g_workspace.child;
+    const bool use_workspace = data1.size() <= spec_.max_frame_size && data2.size() <= spec_.max_frame_size;
+    FrameInstance local_a;
+    FrameInstance local_b;
+    FrameInstance local_child;
+    FrameInstance& a = use_workspace ? g_workspace.inst : local_a;
+    FrameInstance& b = use_workspace ? g_workspace.second : local_b;
+    FrameInstance& child = use_workspace ? g_workspace.child : local_child;
     const bool ok_a = parse_frame(spec_, data1, a);
     const bool ok_b = parse_frame(spec_, data2, b);
 

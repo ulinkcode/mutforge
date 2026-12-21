@@ -401,4 +401,64 @@ MF_TEST(frame_spec_serialize_repair_and_parse) {
     MF_EXPECT_EQ(parsed.values[6].tlv_val[1].value.size(), size_t{4});
 }
 
+MF_TEST(programmatically_constructed_specs_keep_name_reference_fallbacks) {
+    FrameSpec length_spec;
+    length_spec.name = "manual_length";
+    length_spec.max_frame_size = 64;
+    FieldSpec len;
+    len.name = "len";
+    len.kind = FieldKind::LengthOf;
+    len.width = 1;
+    len.targets = {"body"};
+    FieldSpec body;
+    body.name = "body";
+    body.kind = FieldKind::Bytes;
+    body.min_len = 0;
+    body.max_len = 8;
+    body.length_field = "len";
+    length_spec.fields = {len, body};
+    FrameInstance inst;
+    inst.values.resize(2);
+    inst.values[0].uint_val = 3;
+    inst.values[1].bytes_val = {1, 2, 3};
+    auto encoded = serialize_frame(length_spec, inst, true);
+    FrameInstance parsed;
+    MF_EXPECT(parse_frame(length_spec, encoded.bytes, parsed));
+    MF_EXPECT_EQ(parsed.values[0].uint_val, uint64_t{3});
+
+    FrameSpec switch_spec;
+    switch_spec.name = "manual_switch";
+    switch_spec.max_frame_size = 64;
+    FieldSpec kind;
+    kind.name = "kind";
+    kind.kind = FieldKind::UInt;
+    kind.width = 1;
+    FieldSpec sw;
+    sw.name = "payload";
+    sw.kind = FieldKind::Switch;
+    sw.switch_discriminator = "kind";
+    SwitchCaseSpec sc;
+    sc.when = {1};
+    auto branch = std::make_shared<FrameSpec>();
+    FieldSpec value;
+    value.name = "value";
+    value.kind = FieldKind::UInt;
+    value.width = 2;
+    branch->fields = {value};
+    sc.branch_spec = branch;
+    sw.switch_cases = {sc};
+    switch_spec.fields = {kind, sw};
+    FrameInstance sw_inst;
+    sw_inst.values.resize(2);
+    sw_inst.values[0].uint_val = 1;
+    sw_inst.values[1].switch_case_idx = 0;
+    sw_inst.values[1].switch_values.resize(1);
+    sw_inst.values[1].switch_values[0].uint_val = 0x1234;
+    auto sw_encoded = serialize_frame(switch_spec, sw_inst, true);
+    FrameInstance sw_parsed;
+    MF_EXPECT(parse_frame(switch_spec, sw_encoded.bytes, sw_parsed));
+    MF_EXPECT_EQ(sw_parsed.values[1].switch_case_idx, 0);
+    MF_EXPECT_EQ(sw_parsed.values[1].switch_values[0].uint_val, uint64_t{0x1234});
+}
+
 int main() { return mutforge::test::run_all(); }

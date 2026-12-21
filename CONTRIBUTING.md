@@ -15,7 +15,8 @@ Before opening a pull request, run:
 CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DMUTFORGE_ENABLE_SANITIZERS=ON \
-  -DMUTFORGE_BUILD_DEMO_FUZZERS=ON
+  -DMUTFORGE_BUILD_DEMO_FUZZERS=ON \
+  -DMUTFORGE_BUILD_BENCHMARKS=ON
 cmake --build build -j"$(nproc)"
 setarch x86_64 -R ctest --test-dir build --output-on-failure
 setarch x86_64 -R python3 tests/test_schema_parity.py build/mutforge

@@ -19,7 +19,7 @@ import time
 from collections import deque
 from typing import Any
 
-SERVER_INFO = {"name": "mutforge-mcp", "version": "0.3.0"}
+SERVER_INFO = {"name": "mutforge-mcp", "version": "0.4.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -182,7 +182,7 @@ class StdinQueue:
                 params = msg.get("params")
                 if isinstance(params, dict):
                     cid = params.get("requestId")
-                    if cid is not None:
+                    if isinstance(cid, (str, int)) and not isinstance(cid, bool):
                         self.cancelled_ids.add(cid)
             else:
                 self.messages.append(msg)

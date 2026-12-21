@@ -126,9 +126,9 @@ MF_TEST(mutator_semantic_golden_trajectory) {
         uint64_t expected;
     };
     const GoldenCase cases[] = {
-        {"examples/modbus_rtu.spec.json", 0xabc35ab617a5c29eULL},
-        {"examples/png.spec.json", 0xb177bb474ab1a915ULL},
-        {"targets/demo_proto/demo_proto.spec.json", 0x49eace8a619daff6ULL},
+        {"examples/modbus_rtu.spec.json", 0x6d2c961f31740a76ULL},
+        {"examples/png.spec.json", 0xc509c014ad469f8cULL},
+        {"targets/demo_proto/demo_proto.spec.json", 0x9442985fcfb080ddULL},
     };
     for (const auto& c : cases) {
         const FrameSpec spec = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/" + c.relative_path);
@@ -141,8 +141,7 @@ MF_TEST(mutator_semantic_golden_trajectory) {
         uint64_t hash = 14695981039346656037ULL;
         for (size_t i = 0; i < 256; ++i) {
             size = mut.mutate(data.data(), size, spec.max_frame_size, static_cast<uint32_t>(i + 1), &golden_raw_mutate);
-            if (i < 64)
-                hash = golden_update(hash, data.data(), size);
+            hash = golden_update(hash, data.data(), size);
         }
         MF_EXPECT_EQ(hash, c.expected);
     }

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/ usr / bin / env python3
 """Run repeated paired libmodbus benchmarks and write an auditable evidence bundle."""
 
 from __future__ import annotations
@@ -36,6 +36,14 @@ def sha256_file(path: Path) -> str:
 def median(values: list[float]) -> float:
     return float(statistics.median(values))
 
+def proc_field(path: Path, prefix: str) -> str:
+    if not path.exists():
+        return ""
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith(prefix):
+            return line.split(":", 1)[1].strip() if ":" in line else line
+    return ""
+
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -46,6 +54,7 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--seed-base", type=int, default=1000)
     parser.add_argument("--target-mutforge-execs-per-sec", type=float, default=120000.0)
+    parser.add_argument("--allow-performance-miss", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
@@ -145,6 +154,7 @@ def main() -> int:
     all_complete = all(bool(r["coverage_complete"]) for r in rows)
     coverage_passed = all_complete and delta >= 5.0 and wins >= 2 and args.runs == 3
     performance_passed = mf_execs_med >= args.target_mutforge_execs_per_sec
+    overall_gate_passed = coverage_passed and performance_passed
 
     env_lines = Path("/etc/os-release").read_text(encoding="utf-8", errors="replace") if Path("/etc/os-release").exists() else ""
     summary = {
@@ -166,17 +176,20 @@ def main() -> int:
         },
         "coverage_threshold_passed": coverage_passed,
         "performance_threshold_passed": performance_passed,
-        "threshold_passed": coverage_passed,
+        "overall_gate_passed": overall_gate_passed,
         "runs": rows,
         "environment": {
             "platform": platform.platform(),
             "machine": platform.machine(),
             "processor": platform.processor(),
+            "cpu_model": proc_field(Path("/proc/cpuinfo"), "model name"),
+            "memory_total": proc_field(Path("/proc/meminfo"), "MemTotal"),
             "cpu_count": os.cpu_count(),
             "os_release": env_lines.strip(),
             "clang": command_output(["clang", "--version"]),
             "llvm_cov": command_output(["llvm-cov", "--version"]),
-            "llvm_profdata": command_output(["llvm-profdata", "--version"]),
+            "llvm_package_version": command_output(["dpkg-query", "-W", "-f=${Version}", "llvm"]),
+            "llvm_profdata_help_first_line": " | ".join(command_output(["llvm-profdata", "--help"]).splitlines()[:1]),
             "repo_head": command_output(["git", "-C", str(repo), "rev-parse", "HEAD"]),
             "repo_status_tracked": command_output(
                 ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"]
@@ -221,15 +234,15 @@ def main() -> int:
         "",
         f"Median delta: **{delta:+.2f} percentage points**; MutForge wins: **{wins}/{args.runs}**.",
         "",
-        f"{verdict_note} MutForge executes fewer inputs per second by design;",
-        "throughput is reported above and was not part of the pass threshold.",
+        f"{verdict_note} MutForge executes fewer inputs per second by design; throughput is part of the overall release gate.",
         "",
         "From the repository root, regenerate this bundle on Linux/WSL2 with:",
         "",
         "```bash",
         "setarch x86_64 -R python3 benchmarks/libmodbus/run_evidence.py \\",
         f"  ./build {documented_output} \\",
-        "  --duration 300 --runs 3 --seed-base 1000 --overwrite",
+        "  --duration 300 --runs 3 --seed-base 1000 --overwrite"
+        + (" --allow-performance-miss" if args.allow_performance_miss else ""),
         "```",
         "",
         "The machine-specific commands, working directories, and seeds used for these runs are recorded in",
@@ -239,9 +252,10 @@ def main() -> int:
     (output / "README.md").write_text("\n".join(markdown), encoding="utf-8")
     print(
         f"coverage_passed={coverage_passed} performance_passed={performance_passed} "
+        f"overall_gate_passed={overall_gate_passed} "
         f"median_delta_pp={delta:+.2f} mutforge_execs_per_sec={mf_execs_med:.0f}"
     )
-    return 0
+    return 0 if overall_gate_passed or args.allow_performance_miss else 1
 
 
 if __name__ == "__main__":

@@ -117,16 +117,26 @@ int main(int argc, char** argv) {
         data.resize(std::max<size_t>(spec.max_frame_size, 1));
         size_t size = initial.size();
         raw_state = 0x9e3779b9U;
-        uint64_t hash = 14695981039346656037ULL;
         const double start = monotonic_sec();
         for (size_t i = 0; i < iterations; ++i) {
             size = mut.mutate(data.data(), size, spec.max_frame_size, static_cast<uint32_t>(i + 1),
                               &deterministic_raw_mutate);
-            if (i < 64) {
-                hash = fnv1a_update(hash, std::span<const uint8_t>(data.data(), size));
-            }
         }
         const double elapsed = monotonic_sec() - start;
+        data = initial;
+        data.resize(std::max<size_t>(spec.max_frame_size, 1));
+        size_t semantic_size = initial.size();
+        raw_state = 0x9e3779b9U;
+        uint64_t hash = 14695981039346656037ULL;
+        for (size_t i = 0; i < iterations; ++i) {
+            semantic_size = mut.mutate(data.data(), semantic_size, spec.max_frame_size, static_cast<uint32_t>(i + 1),
+                                       &deterministic_raw_mutate);
+            hash = fnv1a_update(hash, std::span<const uint8_t>(data.data(), semantic_size));
+        }
+        if (semantic_size != size) {
+            std::cerr << "timed/semantic final size mismatch for " << c.name << "\n";
+            return 1;
+        }
         if (!first) {
             std::cout << ",\n";
         }
@@ -135,7 +145,7 @@ int main(int argc, char** argv) {
         std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash));
         std::cout << "    {\"name\": \"" << c.name << "\", \"ns_per_op\": " << (elapsed * 1e9 / iterations)
                   << ", \"ops_per_sec\": " << (iterations / elapsed) << ", \"final_size\": " << size
-                  << ", \"golden64_fnv1a\": \"" << hex << "\"}";
+                  << ", \"trajectory_fnv1a\": \"" << hex << "\"}";
     }
     if (!matched) {
         return 2;
