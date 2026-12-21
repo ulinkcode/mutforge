@@ -1,3 +1,4 @@
+#include <mutforge/checksum.hpp>
 #include <mutforge/json.hpp>
 #include <mutforge/mutator.hpp>
 
@@ -7,33 +8,13 @@
 #include <cstdlib>
 #include <fstream>
 #include <memory>
-#include <sstream>
 #include <string>
 
 extern "C" size_t LLVMFuzzerMutate(uint8_t* Data, size_t Size, size_t MaxSize);
 
 namespace {
 
-std::string fnv1a_file_hex(const std::string& path) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) {
-        return "";
-    }
-    uint64_t h = 14695981039346656037ULL;
-    char buf[4096];
-    while (ifs.read(buf, sizeof(buf)) || ifs.gcount() > 0) {
-        const std::streamsize n = ifs.gcount();
-        for (std::streamsize i = 0; i < n; ++i) {
-            h ^= static_cast<unsigned char>(buf[i]);
-            h *= 1099511628211ULL;
-        }
-    }
-    char hex[17];
-    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
-    return std::string(hex);
-}
-
-void write_handshake_if_requested(const std::string& spec_name, const std::string& spec_hash) {
+void write_handshake_if_requested(const std::string& spec_name, const std::string& spec_sha256) {
     const char* hs_path = std::getenv("MUTFORGE_HANDSHAKE_FILE");
     if (!hs_path || !*hs_path) {
         return;
@@ -42,8 +23,9 @@ void write_handshake_if_requested(const std::string& spec_name, const std::strin
 
     mutforge::Json obj = mutforge::Json::object();
     obj["ready"] = true;
+    obj["hash_algorithm"] = "sha256";
     obj["nonce"] = nonce ? std::string(nonce) : std::string();
-    obj["spec_hash"] = spec_hash;
+    obj["spec_sha256"] = spec_sha256;
     obj["spec_name"] = spec_name;
     obj["pid"] = static_cast<int64_t>(getpid());
 
@@ -77,12 +59,12 @@ const mutforge::StructureMutator* get_mutator() {
             return nullptr;
         }
         try {
-            const std::string spec_hash = fnv1a_file_hex(spec_path);
+            const std::string spec_sha256 = mutforge::sha256_file_hex(spec_path);
             auto spec = mutforge::FrameSpec::load_file(spec_path);
             const std::string spec_name = spec.name;
             auto mut =
                 std::make_unique<mutforge::StructureMutator>(std::move(spec), mutforge::mutator_config_from_env());
-            write_handshake_if_requested(spec_name, spec_hash);
+            write_handshake_if_requested(spec_name, spec_sha256);
             return mut;
         } catch (const std::exception& e) {
             // Fail closed: never silently degrade to raw byte mutation when MUTFORGE_SPEC is explicitly configured.

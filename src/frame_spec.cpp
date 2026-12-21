@@ -268,8 +268,21 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
         throw std::runtime_error("FrameSpec root must be a JSON object");
     }
     check_allowed_keys(j, {"$schema", "name", "description", "max_frame_size", "fields"}, "FrameSpec root");
+    if (const auto* sc = j.find("$schema")) {
+        (void)sc->as_string();
+    }
+    if (const auto* desc = j.find("description")) {
+        (void)desc->as_string();
+    }
     FrameSpec spec;
-    spec.name = j.contains("name") ? j.at("name").as_string() : "unnamed_frame";
+    if (const auto* nm = j.find("name")) {
+        spec.name = nm->as_string();
+        if (spec.name.empty()) {
+            throw std::runtime_error("FrameSpec 'name' cannot be empty");
+        }
+    } else {
+        spec.name = "unnamed_frame";
+    }
     if (const auto* mf = j.find("max_frame_size")) {
         spec.max_frame_size = static_cast<size_t>(mf->as_uint());
         if (spec.max_frame_size == 0) {
@@ -285,6 +298,9 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
     for (const auto& fj : fields_arr) {
         if (!fj.is_object()) {
             throw std::runtime_error("each entry in 'fields' must be a JSON object");
+        }
+        if (const auto* fdesc = fj.find("description")) {
+            (void)fdesc->as_string();
         }
         FieldSpec f;
         f.name = fj.at("name").as_string();

@@ -146,6 +146,16 @@ def main() -> int:
             False,
             {"name": "bad_const", "fields": [{"name": "m", "type": "const_bytes", "hex": "41", "ascii": "A"}]},
         ),
+        (
+            "invalid_empty_root_name",
+            False,
+            {"name": "", "fields": [{"name": "a", "type": "u8"}]},
+        ),
+        (
+            "invalid_non_string_description",
+            False,
+            {"name": "bad_desc", "description": 123, "fields": [{"name": "a", "type": "u8"}]},
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="mf_schema_parity_") as tmp:

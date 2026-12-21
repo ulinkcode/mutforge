@@ -159,7 +159,7 @@ class StdinQueue:
         self.eof = False
         self._buf = b""
         self.messages: deque[dict[str, Any]] = deque()
-        self.parse_errors: deque[str] = deque()
+        self.protocol_errors: deque[tuple[int, str]] = deque()
         self.cancelled_ids: set[Any] = set()
         os.set_blocking(self.fd, False)
 
@@ -172,12 +172,18 @@ class StdinQueue:
             try:
                 msg = json.loads(text)
             except json.JSONDecodeError as exc:
-                self.parse_errors.append(str(exc))
+                self.protocol_errors.append((-32700, str(exc)))
                 continue
-            if msg.get("method") == "notifications/cancelled":
-                cid = (msg.get("params") or {}).get("requestId")
-                if cid is not None:
-                    self.cancelled_ids.add(cid)
+            if not isinstance(msg, dict):
+                self.protocol_errors.append((-32600, "Invalid Request: expected JSON object"))
+                continue
+            method = msg.get("method")
+            if method == "notifications/cancelled":
+                params = msg.get("params")
+                if isinstance(params, dict):
+                    cid = params.get("requestId")
+                    if cid is not None:
+                        self.cancelled_ids.add(cid)
             else:
                 self.messages.append(msg)
 
@@ -203,10 +209,10 @@ class StdinQueue:
             self._buf += chunk
             self._drain_lines()
 
-    def next_message(self) -> tuple[dict[str, Any] | None, str | None]:
+    def next_message(self) -> tuple[dict[str, Any] | None, tuple[int, str] | None]:
         while True:
-            if self.parse_errors:
-                return None, self.parse_errors.popleft()
+            if self.protocol_errors:
+                return None, self.protocol_errors.popleft()
             if self.messages:
                 return self.messages.popleft(), None
             if self.eof:
@@ -450,8 +456,20 @@ def dispatch_tool(
 
 
 def handle_message(msg: dict[str, Any], stdin_q: StdinQueue) -> dict[str, Any] | None:
-    method = msg.get("method")
     req_id = msg.get("id")
+    if req_id is not None and not isinstance(req_id, (str, int)):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: id must be string, integer, or null"},
+        }
+    method = msg.get("method")
+    if not isinstance(method, str) or not method:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": "Invalid Request: method must be a non-empty string"},
+        }
 
     if method in ("notifications/initialized", "notifications/cancelled"):
         return None
@@ -468,13 +486,34 @@ def handle_message(msg: dict[str, Any], stdin_q: StdinQueue) -> dict[str, Any] |
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
-        params = msg.get("params", {}) or {}
-        meta = params.get("_meta", {}) or {}
-        progress_token = meta.get("progressToken")
+        raw_params = msg.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: expected object"},
+            }
+        params = raw_params or {}
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: tool name must be a non-empty string"},
+            }
+        raw_args = params.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: arguments must be an object"},
+            }
+        raw_meta = params.get("_meta")
+        progress_token = raw_meta.get("progressToken") if isinstance(raw_meta, dict) else None
         try:
             result = dispatch_tool(
-                params.get("name", ""),
-                params.get("arguments", {}) or {},
+                tool_name,
+                raw_args or {},
                 stdin_q=stdin_q,
                 req_id=req_id,
                 progress_token=progress_token,
@@ -500,9 +539,10 @@ def handle_message(msg: dict[str, Any], stdin_q: StdinQueue) -> dict[str, Any] |
 def main() -> int:
     stdin_q = StdinQueue(sys.stdin.fileno())
     while True:
-        msg, parse_err = stdin_q.next_message()
-        if parse_err is not None:
-            send_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": parse_err}})
+        msg, proto_err = stdin_q.next_message()
+        if proto_err is not None:
+            code, err_msg = proto_err
+            send_json({"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": err_msg}})
             continue
         if msg is None:
             break

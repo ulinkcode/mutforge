@@ -23,6 +23,12 @@ MF_TEST(checksum_known_vectors) {
         0x00, 0x00, 0xC0, 0xA8, 0x00, 0x01, 0xC0, 0xA8, 0x00, 0xC7,
     };
     MF_EXPECT_EQ(inet_csum16(ip_hdr), uint16_t{0xB861});
+
+    // NIST FIPS 180-4 SHA-256 vectors
+    MF_EXPECT_EQ(sha256_hex({}), std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    const std::string abc = "abc";
+    MF_EXPECT_EQ(sha256_hex(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(abc.data()), abc.size())),
+                 std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
 }
 
 MF_TEST(self_covered_checksum_and_tlv_length_field) {
@@ -115,6 +121,10 @@ MF_TEST(rejects_invalid_specs) {
     // Minimum encoded size (8 bytes) exceeds max_frame_size (4 bytes)
     expect_throw(
         R"({"name":"bad15","max_frame_size":4,"fields":[{"name":"a","type":"const_bytes","ascii":"ABCD"},{"name":"b","type":"u32"}]})");
+    // Empty root name
+    expect_throw(R"({"name":"","fields":[{"name":"a","type":"u8"}]})");
+    // Non-string description
+    expect_throw(R"({"name":"bad16","description":123,"fields":[{"name":"a","type":"u8"}]})");
 }
 
 MF_TEST(strict_sample_validation_rejects_bad_crc_enum_and_tags) {

@@ -1,3 +1,4 @@
+#include <mutforge/checksum.hpp>
 #include <mutforge/cov_frontier.hpp>
 #include <mutforge/crash_prover.hpp>
 #include <mutforge/frame_spec.hpp>
@@ -180,22 +181,21 @@ void clear_managed_campaign_outputs(const fs::path& work_dir) {
     }
 }
 
-std::string fnv1a_file_hex(const std::string& path) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs)
-        throw std::runtime_error("cannot hash file: " + path);
-    uint64_t h = 14695981039346656037ULL;
-    char buf[8192];
-    while (ifs.read(buf, sizeof(buf)) || ifs.gcount() > 0) {
-        const std::streamsize n = ifs.gcount();
-        for (std::streamsize i = 0; i < n; ++i) {
-            h ^= static_cast<unsigned char>(buf[i]);
-            h *= 1099511628211ULL;
+std::string hash_directory_sha256(const fs::path& dir) {
+    if (!fs::exists(dir) || !fs::is_directory(dir))
+        return "";
+    std::vector<fs::path> files;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.is_regular_file()) {
+            files.push_back(entry.path());
         }
     }
-    char hex[17];
-    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
-    return std::string(hex);
+    std::sort(files.begin(), files.end());
+    std::string index;
+    for (const auto& f : files) {
+        index += f.filename().string() + ":" + sha256_file_hex(f.string()) + "\n";
+    }
+    return sha256_hex(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(index.data()), index.size()));
 }
 
 std::string generate_nonce_hex() {
@@ -840,7 +840,10 @@ int cmd_seed(const std::vector<std::string>& args) {
 struct CampaignOptions {
     std::string bin_path;
     std::string spec_path;
+    std::string dict_path;
     int duration_sec = 15;
+    int jobs = 1;
+    int workers = 1;
     fs::path work_dir;
     std::string path_filter;
     std::string seed_corpus;
@@ -857,14 +860,16 @@ struct CampaignStats {
                              // hard_timeout, no_fuzzer_stats, nonzero_exit, signal
     std::string error;
     std::string run_dir;
-    std::string manifest_path;
+    std::string manifest_path; // empty if manifest was not created (e.g. failed pre-flight)
     int time_budget_sec = 0;
+    int hard_timeout_sec = 0;
     size_t initial_seeds = 0;
     int exit_code = -1;
     int term_signal = 0;
     double elapsed_sec = 0.0;
     uint64_t total_runs = 0;
     uint64_t execs_per_sec = 0;
+    size_t new_crash_files = 0;
     size_t crash_files = 0;
     size_t unique_crashes = 0;
     size_t undeduplicated_crashes = 0;
@@ -910,7 +915,7 @@ std::string extract_last_nonempty_line(std::string_view text) {
 }
 
 bool verify_handshake_json(const fs::path& hs_path, const std::string& expected_nonce,
-                           const std::string& expected_spec_hash, const std::string& expected_spec_name) {
+                           const std::string& expected_spec_sha256, const std::string& expected_spec_name) {
     if (!fs::exists(hs_path))
         return false;
     std::ifstream ifs(hs_path);
@@ -924,11 +929,12 @@ bool verify_handshake_json(const fs::path& hs_path, const std::string& expected_
             return false;
         const auto* ready = j.find("ready");
         const auto* nonce = j.find("nonce");
-        const auto* sh = j.find("spec_hash");
+        const auto* sh = j.find("spec_sha256");
         const auto* sn = j.find("spec_name");
         return ready && ready->is_bool() && ready->as_bool() && nonce && nonce->is_string() &&
-               nonce->as_string() == expected_nonce && sh && sh->is_string() && sh->as_string() == expected_spec_hash &&
-               sn && sn->is_string() && sn->as_string() == expected_spec_name;
+               nonce->as_string() == expected_nonce && sh && sh->is_string() &&
+               sh->as_string() == expected_spec_sha256 && sn && sn->is_string() &&
+               sn->as_string() == expected_spec_name;
     } catch (...) {
         return false;
     }
@@ -937,7 +943,7 @@ bool verify_handshake_json(const fs::path& hs_path, const std::string& expected_
 // Fast startup probe (-runs=0, ~15ms) verifying mutforge_fuzzer_rt loaded the exact spec with a fresh nonce
 // BEFORE spending any fuzzing budget (or running the Plain side of `bench`).
 bool preflight_runtime_handshake(const std::string& bin_path, const std::string& spec_path,
-                                 const std::string& spec_hash, const std::string& spec_name,
+                                 const std::string& spec_sha256, const std::string& spec_name,
                                  const fs::path& probe_hs_path, std::string& out_reason, std::string& out_error) {
     std::error_code ec;
     fs::remove(probe_hs_path, ec);
@@ -948,7 +954,7 @@ bool preflight_runtime_handshake(const std::string& bin_path, const std::string&
                               {"MUTFORGE_HANDSHAKE_NONCE", nonce},
                               {"ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0"}},
                              10, true, true);
-    const bool ok = verify_handshake_json(probe_hs_path, nonce, spec_hash, spec_name);
+    const bool ok = verify_handshake_json(probe_hs_path, nonce, spec_sha256, spec_name);
     fs::remove(probe_hs_path, ec);
     if (ok) {
         return true;
@@ -976,26 +982,55 @@ Json current_mutator_env_json() {
     return m;
 }
 
-Json build_run_manifest(const CampaignOptions& opt, const std::string& bin_hash, const std::string& spec_hash) {
-    Json j = Json::object();
-    j["schema_version"] = 1;
-    j["created_utc"] = current_utc_iso8601();
-    j["binary_path"] = opt.bin_path;
-    j["binary_hash"] = bin_hash;
-    j["spec_path"] = opt.spec_path;
-    j["spec_hash"] = spec_hash;
-    j["mutator_env"] = current_mutator_env_json();
+Json extra_args_json(const std::vector<std::string>& extra_args) {
     Json fa = Json::array();
-    for (const auto& a : opt.extra_fuzzer_args) {
+    for (const auto& a : extra_args) {
         fa.as_array().push_back(a);
     }
-    j["extra_fuzzer_args"] = std::move(fa);
+    return fa;
+}
+
+int extract_effective_flag_int(const std::vector<std::string>& extra_args, std::string_view prefix, int fallback) {
+    int val = fallback;
+    for (const auto& a : extra_args) {
+        if (a.size() > prefix.size() && std::string_view(a).substr(0, prefix.size()) == prefix) {
+            try {
+                int parsed = std::stoi(a.substr(prefix.size()));
+                if (parsed >= 1)
+                    val = parsed;
+            } catch (...) {
+            }
+        }
+    }
+    return val;
+}
+
+Json build_run_manifest(const CampaignOptions& opt, const std::string& bin_sha256, const std::string& spec_sha256,
+                        const std::string& dict_sha256, const std::string& initial_corpus_sha256) {
+    Json j = Json::object();
+    j["schema_version"] = 2;
+    j["hash_algorithm"] = "sha256";
+    j["created_utc"] = current_utc_iso8601();
+    j["binary_path"] = opt.bin_path;
+    j["binary_sha256"] = bin_sha256;
+    j["spec_path"] = opt.spec_path;
+    j["spec_sha256"] = spec_sha256;
+    j["dict_path"] = opt.dict_path;
+    j["dict_sha256"] = dict_sha256;
+    j["initial_corpus_sha256"] = initial_corpus_sha256;
+    j["jobs"] = opt.jobs;
+    j["workers"] = opt.workers;
+    j["mutator_env"] = current_mutator_env_json();
+    j["extra_fuzzer_args"] = extra_args_json(opt.extra_fuzzer_args);
     j["llvm_profdata"] = read_env_or("MUTFORGE_LLVM_PROFDATA", "llvm-profdata");
     j["llvm_cov"] = read_env_or("MUTFORGE_LLVM_COV", "llvm-cov");
+    j["runs"] = Json::array();
     return j;
 }
 
-void verify_resume_manifest(const fs::path& manifest_path, const std::string& bin_hash, const std::string& spec_hash) {
+Json load_and_verify_resume_manifest(const fs::path& manifest_path, const CampaignOptions& opt,
+                                     const std::string& bin_sha256, const std::string& spec_sha256,
+                                     const std::string& dict_sha256) {
     if (!fs::exists(manifest_path)) {
         throw std::runtime_error("--resume requires an existing run.json manifest to verify experiment identity: " +
                                  manifest_path.string());
@@ -1015,14 +1050,32 @@ void verify_resume_manifest(const fs::path& manifest_path, const std::string& bi
                                      "', current '" + expected + "'); use a fresh --out or --overwrite");
         }
     };
-    check_str("binary_hash", bin_hash, "target binary");
-    check_str("spec_hash", spec_hash, "FrameSpec");
+    check_str("binary_sha256", bin_sha256, "target binary");
+    check_str("spec_sha256", spec_sha256, "FrameSpec");
+    check_str("dict_sha256", dict_sha256, "dictionary");
 
     const auto* prev_env = prev.find("mutator_env");
     const Json cur_env = current_mutator_env_json();
     if (!prev_env || !prev_env->is_object() || prev_env->dump() != cur_env.dump()) {
         throw std::runtime_error("--resume mismatch: mutator environment (MUTFORGE_*_PCT) changed since original run");
     }
+
+    const auto* prev_args = prev.find("extra_fuzzer_args");
+    const Json cur_args = extra_args_json(opt.extra_fuzzer_args);
+    if (!prev_args || !prev_args->is_array() || prev_args->dump() != cur_args.dump()) {
+        throw std::runtime_error("--resume mismatch: fuzzer arguments (extra_fuzzer_args) changed since original run");
+    }
+
+    const auto* prev_jobs = prev.find("jobs");
+    const auto* prev_workers = prev.find("workers");
+    const int rec_jobs = (prev_jobs && prev_jobs->is_number()) ? static_cast<int>(prev_jobs->as_int()) : 1;
+    const int rec_workers = (prev_workers && prev_workers->is_number()) ? static_cast<int>(prev_workers->as_int()) : 1;
+    if (rec_jobs != opt.jobs || rec_workers != opt.workers) {
+        throw std::runtime_error("--resume mismatch: jobs/workers changed (recorded " + std::to_string(rec_jobs) + "/" +
+                                 std::to_string(rec_workers) + ", current " + std::to_string(opt.jobs) + "/" +
+                                 std::to_string(opt.workers) + ")");
+    }
+    return prev;
 }
 
 CampaignStats run_campaign(const CampaignOptions& opt) {
@@ -1031,12 +1084,17 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     stats.time_budget_sec = opt.duration_sec;
 
     ensure_executable_file(opt.bin_path, "fuzzer binary");
-    const std::string bin_hash = fnv1a_file_hex(opt.bin_path);
+    const std::string bin_sha256 = sha256_file_hex(opt.bin_path);
     std::optional<FrameSpec> loaded_spec;
-    std::string spec_hash;
+    std::string spec_sha256;
     if (!opt.spec_path.empty()) {
         loaded_spec = FrameSpec::load_file(opt.spec_path);
-        spec_hash = fnv1a_file_hex(opt.spec_path);
+        spec_sha256 = sha256_file_hex(opt.spec_path);
+    }
+    std::string dict_sha256;
+    if (!opt.dict_path.empty()) {
+        ensure_regular_file(opt.dict_path, "dictionary file");
+        dict_sha256 = sha256_file_hex(opt.dict_path);
     }
     if (!opt.seed_corpus.empty()) {
         if (!fs::exists(opt.seed_corpus) || !fs::is_directory(opt.seed_corpus)) {
@@ -1048,7 +1106,7 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     const fs::path artifact_dir = opt.work_dir / "artifacts";
     const fs::path handshake_file = opt.work_dir / ".mutforge_rt_handshake";
     const fs::path manifest_path = opt.work_dir / "run.json";
-    stats.manifest_path = manifest_path.string();
+    Json manifest = Json::object();
 
     if (opt.resume) {
         const bool has_prior_run = fs::exists(opt.work_dir) && fs::is_directory(opt.work_dir) &&
@@ -1058,7 +1116,7 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
                 "--resume requires an existing MutForge run directory with corpus/ or fuzzer.log: " +
                 opt.work_dir.string());
         }
-        verify_resume_manifest(manifest_path, bin_hash, spec_hash);
+        manifest = load_and_verify_resume_manifest(manifest_path, opt, bin_sha256, spec_sha256, dict_sha256);
     } else if (dir_has_entries(corpus_dir) || dir_has_entries(artifact_dir)) {
         if (opt.overwrite) {
             clear_managed_campaign_outputs(opt.work_dir);
@@ -1072,11 +1130,11 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     fs::create_directories(corpus_dir);
     fs::create_directories(artifact_dir);
 
-    // Fast pre-flight handshake probe (~15ms) before spending any fuzzing budget!
+    // Fast pre-flight handshake probe (~15ms) BEFORE creating run.json or spending fuzzing budget!
     if (!opt.spec_path.empty() && loaded_spec) {
         std::string pre_reason;
         std::string pre_err;
-        if (!preflight_runtime_handshake(opt.bin_path, opt.spec_path, spec_hash, loaded_spec->name, handshake_file,
+        if (!preflight_runtime_handshake(opt.bin_path, opt.spec_path, spec_sha256, loaded_spec->name, handshake_file,
                                          pre_reason, pre_err)) {
             stats.ok = false;
             stats.runtime_verified = false;
@@ -1084,10 +1142,6 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
             stats.error = pre_err;
             return stats;
         }
-    }
-
-    if (!opt.resume) {
-        write_text_file(manifest_path.string(), build_run_manifest(opt, bin_hash, spec_hash).dump(2) + "\n");
     }
 
     {
@@ -1126,6 +1180,21 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
             ++stats.initial_seeds;
     }
 
+    // Snapshot existing artifacts before run so new_crash_files is strictly scoped to THIS run.
+    std::unordered_set<std::string> prior_artifacts;
+    for (const auto& entry : fs::directory_iterator(artifact_dir)) {
+        if (entry.is_regular_file()) {
+            prior_artifacts.insert(entry.path().filename().string());
+        }
+    }
+
+    if (!opt.resume) {
+        const std::string init_corpus_sha256 = hash_directory_sha256(corpus_dir);
+        manifest = build_run_manifest(opt, bin_sha256, spec_sha256, dict_sha256, init_corpus_sha256);
+        write_text_file(manifest_path.string(), manifest.dump(2) + "\n");
+    }
+    stats.manifest_path = manifest_path.string();
+
     const fs::path profraw = opt.work_dir / "campaign.profraw";
     const fs::path profdata = opt.work_dir / "campaign.profdata";
     const std::string campaign_nonce = generate_nonce_hex();
@@ -1152,8 +1221,18 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     }
     argv.push_back(corpus_dir.string());
 
+    // Scale outer hard timeout with multi-job wave count: ceil(jobs / workers) * duration + startup margin.
+    const int effective_jobs = std::max(1, extract_effective_flag_int(opt.extra_fuzzer_args, "-jobs=", opt.jobs));
+    const int effective_workers =
+        std::max(1, extract_effective_flag_int(opt.extra_fuzzer_args, "-workers=", opt.workers));
+    const int waves = (effective_jobs + effective_workers - 1) / effective_workers;
+    const int hard_timeout_sec = waves * opt.duration_sec + std::max(20, waves * 5 + 15);
+    stats.hard_timeout_sec = hard_timeout_sec;
+
+    const std::string run_started_utc = current_utc_iso8601();
     std::cerr << "[mutforge] running " << opt.bin_path << " (budget=" << opt.duration_sec
-              << "s, initial_seeds=" << stats.initial_seeds << ", out=" << opt.work_dir.string() << ")...\n";
+              << "s, jobs=" << effective_jobs << ", workers=" << effective_workers
+              << ", initial_seeds=" << stats.initial_seeds << ", out=" << opt.work_dir.string() << ")...\n";
 
     const double t0 = monotonic_sec();
     double last_progress_t = t0;
@@ -1161,7 +1240,7 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     std::string fuzzer_log;
     std::string pending_line;
 
-    auto proc = run_process(argv, env, opt.duration_sec + 15, true, true, [&](std::string_view chunk) {
+    auto proc = run_process(argv, env, hard_timeout_sec, true, true, [&](std::string_view chunk) {
         if (chunk.size() >= kMaxFuzzerLogBytes) {
             fuzzer_log.assign(chunk.substr(chunk.size() - kMaxFuzzerLogBytes));
         } else {
@@ -1200,6 +1279,26 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     const auto parsed_eps = parse_stat_value(fuzzer_log, "stat::average_exec_per_sec:");
     stats.total_runs = parsed_runs.value_or(0);
     stats.execs_per_sec = parsed_eps.value_or(0);
+    // In multi-job mode (-jobs > 1), LibFuzzer prints "Job N exited with exit code 0" on parent stderr
+    // and writes per-job stat:: lines into fuzz-N.log files in CWD.
+    const bool multi_job_ok = (effective_jobs > 1) && (fuzzer_log.find("exited with exit code 0") != std::string::npos);
+    if (multi_job_ok && !parsed_runs.has_value()) {
+        for (int j = 0; j < effective_jobs; ++j) {
+            const fs::path jlog = fs::path("fuzz-" + std::to_string(j) + ".log");
+            if (fs::exists(jlog)) {
+                std::ifstream jfs(jlog);
+                std::ostringstream jss;
+                jss << jfs.rdbuf();
+                const std::string txt = jss.str();
+                if (auto jr = parse_stat_value(txt, "stat::number_of_executed_units:")) {
+                    stats.total_runs += *jr;
+                }
+            }
+        }
+        if (stats.elapsed_sec > 0.0) {
+            stats.execs_per_sec = static_cast<uint64_t>(static_cast<double>(stats.total_runs) / stats.elapsed_sec);
+        }
+    }
     write_text_file((opt.work_dir / "fuzzer.log").string(), fuzzer_log);
 
     // Deduplicate and verify ONLY real crashes in artifacts/.
@@ -1209,6 +1308,9 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
         if (!entry.is_regular_file())
             continue;
         ++stats.crash_files;
+        if (prior_artifacts.find(entry.path().filename().string()) == prior_artifacts.end()) {
+            ++stats.new_crash_files;
+        }
         artifact_paths.push_back(entry.path());
         auto cr = prove_crash(opt.bin_path, entry.path().string(), 10);
         if (cr.crashed) {
@@ -1225,13 +1327,14 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     stats.unique_crashes = seen_hashes.size();
     stats.dedup_complete = (stats.undeduplicated_crashes == 0);
 
-    // Verify campaign handshake JSON (matching nonce + spec_hash + spec_name).
+    // Verify campaign handshake JSON (matching nonce + spec_sha256 + spec_name).
     if (!opt.spec_path.empty() && loaded_spec) {
-        stats.runtime_verified = verify_handshake_json(handshake_file, campaign_nonce, spec_hash, loaded_spec->name);
+        stats.runtime_verified = verify_handshake_json(handshake_file, campaign_nonce, spec_sha256, loaded_spec->name);
     }
 
     // Fail-closed outcome classification.
     const bool has_rt_fatal = fuzzer_log.find("[mutforge_rt] fatal:") != std::string::npos;
+    const bool has_fuzzer_evidence = parsed_runs.has_value() || multi_job_ok;
     if (proc.launch_failed) {
         stats.ok = false;
         stats.stop_reason = "launch_error";
@@ -1244,18 +1347,18 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
         stats.ok = false;
         stats.stop_reason = "runtime_not_loaded";
         stats.error = "MUTFORGE_SPEC was provided, but '" + opt.bin_path +
-                      "' did not produce a valid campaign runtime handshake (nonce/spec_hash mismatch)";
+                      "' did not produce a valid campaign runtime handshake (nonce/spec_sha256 mismatch)";
     } else if (proc.timed_out) {
         stats.ok = false;
         stats.stop_reason = "hard_timeout";
-        stats.error = "fuzzer process exceeded hard timeout (" + std::to_string(opt.duration_sec + 15) + "s)";
+        stats.error = "fuzzer process exceeded hard timeout (" + std::to_string(hard_timeout_sec) + "s)";
     } else if (stats.unique_crashes > 0 || stats.undeduplicated_crashes > 0) {
         stats.ok = true;
         stats.stop_reason = "crash_found";
-    } else if (parsed_runs.has_value() && proc.exit_code == 0 && proc.term_signal == 0) {
+    } else if (has_fuzzer_evidence && proc.exit_code == 0 && proc.term_signal == 0) {
         stats.ok = true;
         stats.stop_reason = "time_budget";
-    } else if (!parsed_runs.has_value()) {
+    } else if (!has_fuzzer_evidence) {
         stats.ok = false;
         stats.stop_reason = "no_fuzzer_stats";
         stats.error = "target did not emit LibFuzzer execution stats (is it a LibFuzzer binary? exit=" +
@@ -1358,6 +1461,27 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
         }
     }
 
+    // Append this invocation's execution record to run.json["runs"].
+    if (!stats.manifest_path.empty() && manifest.is_object()) {
+        if (!manifest.contains("runs") || !manifest.at("runs").is_array()) {
+            manifest["runs"] = Json::array();
+        }
+        Json rec = Json::object();
+        rec["started_utc"] = run_started_utc;
+        rec["resumed"] = opt.resume;
+        rec["time_budget_sec"] = opt.duration_sec;
+        rec["hard_timeout_sec"] = hard_timeout_sec;
+        rec["elapsed_sec"] = stats.elapsed_sec;
+        rec["total_runs"] = stats.total_runs;
+        rec["stop_reason"] = stats.stop_reason;
+        rec["ok"] = stats.ok;
+        rec["new_crash_files"] = stats.new_crash_files;
+        rec["coverage_scope"] = stats.coverage_scope;
+        rec["coverage_complete"] = stats.coverage_complete;
+        manifest["runs"].as_array().push_back(std::move(rec));
+        write_text_file(manifest_path.string(), manifest.dump(2) + "\n");
+    }
+
     std::cerr << "[mutforge] finished in " << std::fixed << std::setprecision(2) << stats.elapsed_sec
               << "s (execs=" << stats.total_runs << ", stop_reason=" << stats.stop_reason
               << ", coverage_scope=" << stats.coverage_scope << ", unique_crashes=" << stats.unique_crashes << ")\n";
@@ -1419,12 +1543,15 @@ int cmd_fuzz(const std::vector<std::string>& args) {
         else if (args[i] == "--dict") {
             const std::string dict_path = require_value(args, i, "--dict");
             ensure_regular_file(dict_path, "dictionary file");
+            opt.dict_path = dict_path;
             opt.extra_fuzzer_args.push_back("-dict=" + dict_path);
         } else if (args[i] == "--jobs") {
             const auto j = parse_int_strict(require_value(args, i, "--jobs"), "--jobs", 1, 1024);
+            opt.jobs = static_cast<int>(j);
             opt.extra_fuzzer_args.push_back("-jobs=" + std::to_string(j));
         } else if (args[i] == "--workers") {
             const auto w = parse_int_strict(require_value(args, i, "--workers"), "--workers", 1, 1024);
+            opt.workers = static_cast<int>(w);
             opt.extra_fuzzer_args.push_back("-workers=" + std::to_string(w));
         } else if (args[i] == "--rss-limit-mb") {
             const auto mb = parse_int_strict(require_value(args, i, "--rss-limit-mb"), "--rss-limit-mb", 0, 1048576);
@@ -1458,17 +1585,34 @@ int cmd_fuzz(const std::vector<std::string>& args) {
     if (!st.error.empty())
         report["error"] = st.error;
     report["run_dir"] = st.run_dir;
-    report["manifest_path"] = st.manifest_path;
+    if (!st.manifest_path.empty())
+        report["manifest_path"] = st.manifest_path;
     report["time_budget_sec"] = st.time_budget_sec;
+    report["hard_timeout_sec"] = st.hard_timeout_sec;
     report["initial_seeds"] = st.initial_seeds;
     report["elapsed_sec"] = st.elapsed_sec;
     report["total_runs"] = st.total_runs;
     report["execs_per_sec"] = st.execs_per_sec;
     report["crash_files"] = st.crash_files;
+    report["new_crash_files"] = st.new_crash_files;
     report["unique_crashes"] = st.unique_crashes;
     report["undeduplicated_crashes"] = st.undeduplicated_crashes;
     report["dedup_complete"] = st.dedup_complete;
     report["first_crash"] = st.first_crash;
+    Json run_stats = Json::object();
+    run_stats["elapsed_sec"] = st.elapsed_sec;
+    run_stats["total_runs"] = st.total_runs;
+    run_stats["execs_per_sec"] = st.execs_per_sec;
+    run_stats["new_crash_files"] = st.new_crash_files;
+    run_stats["corpus_seeds_at_start"] = st.initial_seeds;
+    report["run_stats"] = std::move(run_stats);
+    Json art_store = Json::object();
+    art_store["total_crash_files"] = st.crash_files;
+    art_store["unique_crashes"] = st.unique_crashes;
+    art_store["undeduplicated_crashes"] = st.undeduplicated_crashes;
+    art_store["dedup_complete"] = st.dedup_complete;
+    art_store["first_crash"] = st.first_crash;
+    report["artifact_store"] = std::move(art_store);
     report["coverage_ok"] = st.coverage_ok;
     report["coverage_complete"] = st.coverage_complete;
     report["coverage_scope"] = st.coverage_scope;
@@ -1687,10 +1831,11 @@ void print_bench_help() {
               << "  --spec <spec.json>        FrameSpec JSON for MutForge (required)\n"
               << "  --time <sec>              Time budget per engine in seconds (1..86400, default: 15)\n"
               << "  --corpus <dir>            Shared initial corpus copied identically to both engines\n"
-              << "  --filter <substr>         Filename substring filter for coverage summary\n"
-              << "  -o, --out <dir>           Output dir (default: ./mutforge_runs/bench_<timestamp>_<pid>)\n"
-              << "  --overwrite               Clear managed plain/ and mutforge/ subdirs inside --out\n"
-              << "  -h, --help                Show this help\n";
+              << "  --filter <substr>               Filename substring filter for coverage summary\n"
+              << "  --require-complete-coverage     Fail non-zero if either side lacks complete campaign coverage\n"
+              << "  -o, --out <dir>                 Output dir (default: ./mutforge_runs/bench_<timestamp>_<pid>)\n"
+              << "  --overwrite                     Clear managed plain/ and mutforge/ subdirs inside --out\n"
+              << "  -h, --help                      Show this help\n";
 }
 
 int cmd_bench(const std::vector<std::string>& args) {
@@ -1705,6 +1850,7 @@ int cmd_bench(const std::vector<std::string>& args) {
     std::string seed_corpus;
     std::string out_dir;
     bool overwrite = false;
+    bool require_complete_cov = false;
     int duration = 15;
 
     for (size_t i = 0; i < args.size(); ++i) {
@@ -1720,6 +1866,8 @@ int cmd_bench(const std::vector<std::string>& args) {
             seed_corpus = require_value(args, i, "--corpus");
         else if (args[i] == "--filter")
             path_filter = require_value(args, i, "--filter");
+        else if (args[i] == "--require-complete-coverage")
+            require_complete_cov = true;
         else if (args[i] == "--out" || args[i] == "-o")
             out_dir = require_value(args, i, args[i]);
         else if (args[i] == "--overwrite")
@@ -1756,12 +1904,12 @@ int cmd_bench(const std::vector<std::string>& args) {
     ensure_executable_file(plain_bin, "plain fuzzer binary");
     ensure_executable_file(mf_bin, "mutforge fuzzer binary");
     auto mf_spec = FrameSpec::load_file(spec_path);
-    const std::string mf_spec_hash = fnv1a_file_hex(spec_path);
+    const std::string mf_spec_sha256 = sha256_file_hex(spec_path);
     fs::create_directories(base_dir);
     {
         std::string pre_reason;
         std::string pre_err;
-        if (!preflight_runtime_handshake(mf_bin, spec_path, mf_spec_hash, mf_spec.name,
+        if (!preflight_runtime_handshake(mf_bin, spec_path, mf_spec_sha256, mf_spec.name,
                                          base_dir / ".mutforge_bench_preflight", pre_reason, pre_err)) {
             std::cerr << "bench preflight failed on mutforge engine (" << pre_reason << "): " << pre_err << "\n";
             return 1;
@@ -1789,6 +1937,12 @@ int cmd_bench(const std::vector<std::string>& args) {
                      "are in PATH and targets were built with -fprofile-instr-generate -fcoverage-mapping)\n";
         return 1;
     }
+    if (require_complete_cov && (!plain_st.coverage_complete || !mf_st.coverage_complete)) {
+        std::cerr << "bench aborted (--require-complete-coverage): coverage is incomplete on one or both engines "
+                     "(plain="
+                  << plain_st.coverage_scope << ", mutforge=" << mf_st.coverage_scope << ")\n";
+        return 1;
+    }
 
     auto fmt_crashes = [](const CampaignStats& s) -> std::string {
         if (s.undeduplicated_crashes == 0)
@@ -1800,30 +1954,46 @@ int cmd_bench(const std::vector<std::string>& args) {
         return tot == 0 ? 0.0 : (100.0 * static_cast<double>(cov) / static_cast<double>(tot));
     };
 
+    auto fmt_cov_cell = [&](const CampaignStats& s, uint64_t cov, uint64_t tot) -> std::string {
+        if (!s.coverage_complete) {
+            return "N/A (" + s.coverage_scope + ")";
+        }
+        std::ostringstream oss;
+        oss << cov << "/" << tot << " (" << std::fixed << std::setprecision(1) << pct(cov, tot) << "%)";
+        return oss.str();
+    };
+
     std::cout << "Run directory: " << base_dir.string() << " | Budget: " << duration
               << "s | Initial seeds: " << plain_st.initial_seeds << " (identical for both engines)\n";
-    if (!plain_st.coverage_note.empty())
-        std::cout << "Note (Plain): " << plain_st.coverage_note << "\n";
-    if (!mf_st.coverage_note.empty())
-        std::cout << "Note (MutForge): " << mf_st.coverage_note << "\n";
+    if (!plain_st.coverage_complete) {
+        std::cout << "Note (Plain): " << plain_st.coverage_note
+                  << " (partial corpus_only: " << plain_st.frontier.summary.branches_covered << "/"
+                  << plain_st.frontier.summary.branches_total << " branches, "
+                  << plain_st.frontier.summary.lines_covered << "/" << plain_st.frontier.summary.lines_total
+                  << " lines)\n";
+    }
+    if (!mf_st.coverage_complete) {
+        std::cout << "Note (MutForge): " << mf_st.coverage_note
+                  << " (partial corpus_only: " << mf_st.frontier.summary.branches_covered << "/"
+                  << mf_st.frontier.summary.branches_total << " branches, " << mf_st.frontier.summary.lines_covered
+                  << "/" << mf_st.frontier.summary.lines_total << " lines)\n";
+    }
     std::cout << std::fixed << std::setprecision(1);
     std::cout << "\n| Engine | Elapsed (s) | Stop Reason | Coverage Scope | Execs | Branch Coverage | Line Coverage | "
                  "Unique Crashes |\n";
     std::cout << "| :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |\n";
     std::cout << "| Plain LibFuzzer | " << plain_st.elapsed_sec << " | " << plain_st.stop_reason << " | "
               << plain_st.coverage_scope << " | " << plain_st.total_runs << " | "
-              << plain_st.frontier.summary.branches_covered << "/" << plain_st.frontier.summary.branches_total << " ("
-              << pct(plain_st.frontier.summary.branches_covered, plain_st.frontier.summary.branches_total) << "%) | "
-              << plain_st.frontier.summary.lines_covered << "/" << plain_st.frontier.summary.lines_total << " ("
-              << pct(plain_st.frontier.summary.lines_covered, plain_st.frontier.summary.lines_total) << "%) | "
-              << fmt_crashes(plain_st) << " |\n";
+              << fmt_cov_cell(plain_st, plain_st.frontier.summary.branches_covered,
+                              plain_st.frontier.summary.branches_total)
+              << " | "
+              << fmt_cov_cell(plain_st, plain_st.frontier.summary.lines_covered, plain_st.frontier.summary.lines_total)
+              << " | " << fmt_crashes(plain_st) << " |\n";
     std::cout << "| **MutForge** | " << mf_st.elapsed_sec << " | " << mf_st.stop_reason << " | " << mf_st.coverage_scope
-              << " | " << mf_st.total_runs << " | " << mf_st.frontier.summary.branches_covered << "/"
-              << mf_st.frontier.summary.branches_total << " ("
-              << pct(mf_st.frontier.summary.branches_covered, mf_st.frontier.summary.branches_total) << "%) | "
-              << mf_st.frontier.summary.lines_covered << "/" << mf_st.frontier.summary.lines_total << " ("
-              << pct(mf_st.frontier.summary.lines_covered, mf_st.frontier.summary.lines_total) << "%) | "
-              << fmt_crashes(mf_st) << " |\n\n";
+              << " | " << mf_st.total_runs << " | "
+              << fmt_cov_cell(mf_st, mf_st.frontier.summary.branches_covered, mf_st.frontier.summary.branches_total)
+              << " | " << fmt_cov_cell(mf_st, mf_st.frontier.summary.lines_covered, mf_st.frontier.summary.lines_total)
+              << " | " << fmt_crashes(mf_st) << " |\n\n";
     return 0;
 }
 

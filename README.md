@@ -153,14 +153,14 @@ Spec: [examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json) (`switch` o
 | Plain LibFuzzer | 21.0 | `time_budget` | 8,589,711 | 91/674 (13.5%) | 271/1,545 (17.5%) |
 | MutForge | 18.9 | `time_budget` | 1,094,180 | 188/674 (27.9%) | 526/1,545 (34.0%) |
 
-### `targets/demo_proto` (magic + length + CRC32 + stateful TLV, 15s budget)
+### `targets/demo_proto` — Crash Discovery (magic + length + CRC32 + stateful TLV, 15s budget)
 
-Note: LibFuzzer terminates upon its first crash, so MutForge stopped early at `0.9s` (`crash_found`, `coverage_scope: corpus_only` — ASan exits before LLVM profile flush, so the crashing artifact itself is excluded from coverage replay), while Plain LibFuzzer ran the full 15s budget (`coverage_scope: campaign`) without finding the bug.
+Note: LibFuzzer stops upon its first crash and ASan exits before flushing `.profraw`, so MutForge stopped early at `0.9s` (`crash_found`, `coverage_scope: corpus_only`). Coverage is marked `N/A (corpus_only)` in the A/B table rather than comparing an incomplete corpus replay against Plain's full 15s campaign (partial `corpus_only` replay on MutForge covered 69/74 branches and 95/103 lines before the crashing artifact).
 
-| Engine | Elapsed (s) | Stop Reason | Execs | Branch Coverage | Line Coverage | Unique Crashes |
-| :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| Plain LibFuzzer | 16.0 | `time_budget` | 11,959,481 | 27/74 (36.5%) | 40/103 (38.8%) | 0 |
-| MutForge | 0.9 | `crash_found` | 77,266 | 69/74 (93.2%) | 95/103 (92.2%) | 1 |
+| Engine | Elapsed (s) | Stop Reason | Coverage Scope | Execs | Branch Coverage | Line Coverage | Unique Crashes |
+| :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |
+| Plain LibFuzzer | 16.0 | `time_budget` | `campaign` | 11,959,481 | 27/74 (36.5%) | 40/103 (38.8%) | 0 |
+| MutForge | 0.9 | `crash_found` | `corpus_only` | 77,266 | N/A (`corpus_only`) | N/A (`corpus_only`) | 1 |
 
 ### `obgm/libcoap` v4.3.5 (`coap_pdu.c`, UDP, no checksum, 20s)
 

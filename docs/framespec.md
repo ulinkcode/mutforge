@@ -53,13 +53,15 @@ Conditional tagged-union dispatched on an earlier scalar or `bitfield` part (`di
 
 ## Validating Against Real Samples
 
+`docs/framespec.schema.json` provides structural and type pre-checks for editors and CI; full semantic validation (bitfield bit sums, cross-field references, `min_encoded_size <= max_frame_size`, and strict sample verification) is enforced by `mutforge validate`.
+
 Self-roundtrip checks only verify internal consistency. Always validate a new spec against real captured frames when available — `--sample` runs strict validation (checking every `min`/`max`/`enum`/`tags`/length constraint and requiring exact byte-for-byte equality with auto-repaired `length_of` and checksums):
 
 ```bash
 ./build/mutforge validate my_proto.spec.json --sample capture1.bin --sample capture2.bin
 ```
 
-To bootstrap a skeleton from C/C++ source structs (note: `draft` inspects Clang `packed` attributes and bitfield widths and warns about C host alignment padding, bitfield ABI order, pointers, and nested structs):
+To bootstrap a skeleton from C/C++ source structs (`draft` is a heuristic wire-skeleton generator, not an exact Clang ABI record-layout translator — it detects `packed` attributes and basic bitfield storage units and warns about alignment padding, bitfield order, pointers, unions, and nested structs):
 
 ```bash
 ./build/mutforge draft path/to/parser.c --struct MyHeader -o my_proto.spec.json

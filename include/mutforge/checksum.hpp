@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace mutforge {
@@ -26,5 +27,9 @@ enum class ChecksumKind {
 [[nodiscard]] size_t checksum_width(ChecksumKind kind) noexcept;
 [[nodiscard]] bool parse_checksum_kind(std::string_view name, ChecksumKind& out) noexcept;
 [[nodiscard]] std::string_view checksum_kind_name(ChecksumKind kind) noexcept;
+
+// Standard FIPS 180-4 SHA-256 (64-char lowercase hex) for provenance manifests and runtime handshakes.
+[[nodiscard]] std::string sha256_hex(std::span<const uint8_t> data);
+[[nodiscard]] std::string sha256_file_hex(const std::string& path);
 
 } // namespace mutforge

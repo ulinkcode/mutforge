@@ -290,6 +290,19 @@ def main() -> int:
             assert elapsed_cancel < 3.0, f"pipelined cancel took too long: {elapsed_cancel:.2f}s"
             checks += 1
 
+    # 10. Non-object JSON and malformed request types must return -32600 without crashing the server.
+    for raw_bad in ("[]", "null", "123", '{"jsonrpc":"2.0","id":77,"method":123}'):
+        proc.stdin.write(raw_bad + "\n")
+        proc.stdin.flush()
+        err_line = proc.stdout.readline()
+        assert err_line, f"server crashed on malformed input: {raw_bad}"
+        err_msg = json.loads(err_line)
+        assert err_msg["error"]["code"] == -32600, err_msg
+    # Confirm server is still alive and responsive after malformed inputs.
+    r_alive = rpc({"jsonrpc": "2.0", "id": 101, "method": "tools/list", "params": {}})
+    assert len(r_alive["result"]["tools"]) == 7
+    checks += 1
+
     proc.stdin.close()
     proc.wait(timeout=5)
     print(f"MCP_E2E_PASS ({checks}/{checks} RPC checks)")

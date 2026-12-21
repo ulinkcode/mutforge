@@ -153,14 +153,14 @@ CRASH=$(find ./bench_demo/mutforge/artifacts -type f | head -n 1)
 | Plain LibFuzzer | 21.0 | `time_budget` | 8,589,711 | 91/674 (13.5%) | 271/1,545 (17.5%) |
 | MutForge | 18.9 | `time_budget` | 1,094,180 | 188/674 (27.9%) | 526/1,545 (34.0%) |
 
-### `targets/demo_proto`（魔数 + 长度 + CRC32 + 有状态 TLV，15s 预算）
+### `targets/demo_proto` — 崩溃发现（魔数 + 长度 + CRC32 + 有状态 TLV，15s 预算）
 
-注：LibFuzzer 触发首个崩溃后会提前终止，因此 MutForge 在 `0.9s` 即因 `crash_found` 停止（`coverage_scope: corpus_only`，因 ASan 崩溃退出前未刷新 profraw，重放覆盖率仅含已保存语料、不含崩溃样本本身），而 Plain LibFuzzer 跑满 15s（`coverage_scope: campaign`）仍未触发崩溃。
+注：LibFuzzer 触发首个崩溃后会提前终止，且 ASan 退出前未刷新 `.profraw`，因此 MutForge 在 `0.9s` 停止时 `coverage_scope` 为 `corpus_only`（不含崩溃样本本身）。为避免不等价对比，表格中不完整侧标记为 `N/A (corpus_only)`（其仅语料重放覆盖 69/74 分支、95/103 行），Plain 侧跑满 15s 未触发崩溃。
 
-| 引擎 | 耗时 (s) | 停止原因 | 执行次数 | 分支覆盖率 | 行覆盖率 | 唯一崩溃 |
-| :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| Plain LibFuzzer | 16.0 | `time_budget` | 11,959,481 | 27/74 (36.5%) | 40/103 (38.8%) | 0 |
-| MutForge | 0.9 | `crash_found` | 77,266 | 69/74 (93.2%) | 95/103 (92.2%) | 1 |
+| 引擎 | 耗时 (s) | 停止原因 | 覆盖范围 | 执行次数 | 分支覆盖率 | 行覆盖率 | 唯一崩溃 |
+| :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |
+| Plain LibFuzzer | 16.0 | `time_budget` | `campaign` | 11,959,481 | 27/74 (36.5%) | 40/103 (38.8%) | 0 |
+| MutForge | 0.9 | `crash_found` | `corpus_only` | 77,266 | N/A (`corpus_only`) | N/A (`corpus_only`) | 1 |
 
 ### `obgm/libcoap` v4.3.5（`coap_pdu.c`，UDP，无校验和，20s）
 

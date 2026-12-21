@@ -8,15 +8,21 @@
 - Formal JSON Schema (`docs/framespec.schema.json`), field reference (`docs/framespec.md`), and schema-vs-runtime parity test (`tests/test_schema_parity.py`).
 - `mutforge draft` CLI & `mutforge_draft_spec` MCP tool to scaffold editable FrameSpecs from C/C++ structs with Clang `packed`/padding/bitfield layout warnings.
 - `mutforge validate --sample <file>` strict sample validation checking all constraints, lengths, checksums, and exact round-trip equality.
-- Fast startup JSON runtime handshake (nonce + spec hash) verifying `mutforge_fuzzer_rt` activation before spending fuzzing budgets.
-- `run.json` provenance manifest verified by `--resume`, LibFuzzer passthrough flags (`--dict`, `--jobs`, `--workers`, `--rss-limit-mb`, `--timeout-per-input`, `--fuzzer-arg`), and configurable toolchain paths (`MUTFORGE_CLANG`, `MUTFORGE_LLVM_PROFDATA`, `MUTFORGE_LLVM_COV`).
+- Fast startup JSON runtime handshake (nonce + SHA-256 spec hash) verifying `mutforge_fuzzer_rt` activation before spending fuzzing budgets.
+- `run.json` SHA-256 provenance manifest (recording binary, spec, dictionary, initial corpus, `extra_fuzzer_args`, `jobs`/`workers`, and per-run history in `runs[]`) verified strictly by `--resume`; LibFuzzer passthrough flags (`--dict`, `--jobs`, `--workers`, `--rss-limit-mb`, `--timeout-per-input`, `--fuzzer-arg`) with multi-job wave-aware outer timeout; configurable toolchain paths (`MUTFORGE_CLANG`, `MUTFORGE_LLVM_PROFDATA`, `MUTFORGE_LLVM_COV`).
 - Installable `mutforge::core` CMake target and installed MCP/Schema/example assets under `share/mutforge/`.
 
 ### Changed
-- `fuzz` and `bench` now fail closed on missing binaries, missing LibFuzzer stats, runtime load failure, or missing `bench` coverage; `bench` uses strictly identical 0-seed initial corpora and reports explicit `coverage_scope`.
+- `fuzz` and `bench` now fail closed on missing binaries, missing LibFuzzer stats, runtime load failure, or missing `bench` coverage; `bench` uses strictly identical 0-seed initial corpora, reports explicit `coverage_scope`, and displays `N/A (corpus_only)` instead of an incomplete percentage when a crashing run exits before LLVM profile flush (plus `--require-complete-coverage` for strict gating).
 - `prove` and `verify-patch` only classify ASan/UBSan reports or fatal POSIX signals as crashes, include normalized `file:line` in `stack_hash`, refuse to merge stackless signal crashes, and verify `stack_hash` stability during `--minimize`.
-- `FrameSpec::from_json` rejects unknown keys (with Levenshtein suggestions), out-of-range integer values, and `min_encoded_size > max_frame_size`.
-- `mcp/mutforge_mcp.py` uses a single unbuffered raw-fd stdin queue for streaming `notifications/progress` and race-free MCP cancellation.
+- `FrameSpec::from_json` rejects unknown keys (with Levenshtein suggestions), out-of-range integer values, empty root `name`, non-string metadata, and `min_encoded_size > max_frame_size`.
+- `mcp/mutforge_mcp.py` uses a single unbuffered raw-fd stdin queue for streaming `notifications/progress`, race-free MCP cancellation, and strict JSON-RPC type validation (`-32600` / `-32602` on malformed non-object inputs).
+
+### Known Limitations
+- `mutforge draft` is a heuristic wire-skeleton generator, not a full Clang ABI record-layout translator (zero-width anonymous bitfields, cross-unit bitfields, and compiler-specific packing must be verified against wire captures).
+- `libmutforge_afl.so` is verified via `dlopen` C ABI unit tests; end-to-end `afl-fuzz` campaigns are not run in CI yet.
+- Linux x86_64 and Windows WSL2 are supported; native Windows is unsupported.
+- FrameSpec models single-frame binary formats (multi-message stateful sessions are planned for a future release).
 
 ## 0.2.0
 
