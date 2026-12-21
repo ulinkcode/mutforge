@@ -8,12 +8,16 @@ namespace mutforge {
 
 enum class ChecksumKind {
     Crc32Ieee,
+    Crc16Modbus,
+    Adler32,
     Sum16,
     InetCsum16,
     Xor8,
 };
 
 [[nodiscard]] uint32_t crc32_ieee(std::span<const uint8_t> data) noexcept;
+[[nodiscard]] uint16_t crc16_modbus(std::span<const uint8_t> data) noexcept;
+[[nodiscard]] uint32_t adler32(std::span<const uint8_t> data) noexcept;
 [[nodiscard]] uint16_t sum16(std::span<const uint8_t> data) noexcept;
 [[nodiscard]] uint16_t inet_csum16(std::span<const uint8_t> data) noexcept;
 [[nodiscard]] uint8_t xor8(std::span<const uint8_t> data) noexcept;

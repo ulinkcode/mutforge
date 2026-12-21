@@ -5,12 +5,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace mutforge {
+
+struct FrameSpec;
 
 enum class Endian { Little, Big };
 
@@ -23,6 +26,7 @@ enum class FieldKind {
     TlvList,
     BitField,
     ChunkList,
+    Switch,
 };
 
 enum class ChunkLayout {
@@ -50,6 +54,11 @@ struct BitPartSpec {
     int64_t length_bias = 0;
 };
 
+struct SwitchCaseSpec {
+    std::vector<uint64_t> when; // matching discriminator values
+    std::shared_ptr<FrameSpec> branch_spec;
+};
+
 struct FieldSpec {
     std::string name;
     FieldKind kind = FieldKind::Bytes;
@@ -66,7 +75,7 @@ struct FieldSpec {
     uint64_t min_val = 0;
     uint64_t max_val = UINT64_MAX;
 
-    // Bytes / TlvList / ChunkList constraints
+    // Bytes / TlvList / ChunkList / Switch constraints
     size_t min_len = 0;
     size_t max_len = 256;
     std::string length_field; // optional: earlier UInt/LengthOf field or BitField sub-part name
@@ -98,6 +107,11 @@ struct FieldSpec {
 
     // BitField sub-parts (MSB to LSB)
     std::vector<BitPartSpec> bit_parts;
+
+    // Switch (conditional tagged-union)
+    std::string switch_discriminator; // earlier UInt/LengthOf field or BitField sub-part name
+    std::vector<SwitchCaseSpec> switch_cases;
+    std::shared_ptr<FrameSpec> switch_default;
 };
 
 struct LengthSourceRef {
@@ -126,6 +140,8 @@ struct FieldValue {
     std::vector<uint8_t> bytes_val;
     std::vector<TlvItem> tlv_val;    // used by both TlvList and ChunkList
     std::vector<uint64_t> bit_parts; // used by BitField (one value per BitPartSpec)
+    int switch_case_idx = -2;        // >=0: switch_cases[idx], -1: switch_default, -2: empty/none
+    std::vector<FieldValue> switch_values;
     bool preserve_raw_override = false;
 };
 
@@ -137,6 +153,10 @@ struct SerializeResult {
     std::vector<uint8_t> bytes;
     std::vector<std::pair<size_t, size_t>> field_spans; // [offset, size) per field
 };
+
+// Resolve active switch branch for discriminator value `disc_val`.
+// Returns {case_idx, branch_spec_ptr} where case_idx is >=0 (case), -1 (default), or -2 (none).
+[[nodiscard]] std::pair<int, const FrameSpec*> resolve_switch_branch(const FieldSpec& f, uint64_t disc_val) noexcept;
 
 [[nodiscard]] bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameInstance& out);
 [[nodiscard]] SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst,

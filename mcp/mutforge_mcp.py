@@ -10,7 +10,7 @@ import subprocess
 import sys
 from typing import Any
 
-SERVER_INFO = {"name": "mutforge-mcp", "version": "0.2.0"}
+SERVER_INFO = {"name": "mutforge-mcp", "version": "0.3.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
