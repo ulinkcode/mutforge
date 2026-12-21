@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "command": "mutforge_mutator_microbench --case all --iterations 1000000",
+  "iterations_per_case": 1000000,
+  "rounds": 5,
+  "baseline_commit": "50f2195",
+  "build_type": "Release",
+  "cases": {
+    "modbus_rtu": {
+      "baseline_ns_per_op": 349.079,
+      "optimized_ns_per_op": 174.288,
+      "speedup": 2.0029,
+      "ns_reduction_percent": 50.07,
+      "golden_hash_equal": true
+    },
+    "png": {
+      "baseline_ns_per_op": 600.943,
+      "optimized_ns_per_op": 282.277,
+      "speedup": 2.1289,
+      "ns_reduction_percent": 53.03,
+      "golden_hash_equal": true
+    },
+    "demo_proto": {
+      "baseline_ns_per_op": 499.333,
+      "optimized_ns_per_op": 227.382,
+      "speedup": 2.1960,
+      "ns_reduction_percent": 54.46,
+      "golden_hash_equal": true
+    }
+  },
+  "peak_rss_kib": {
+    "baseline_median": 4424,
+    "optimized_median": 4416
+  }
+}

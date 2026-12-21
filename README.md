@@ -21,6 +21,8 @@ docker run --rm mutforge-libmodbus quickstart
 
 The formal evidence bundle uses three 5-minute paired runs with identical seeds: all six runs had complete coverage, MutForge's median branch coverage rose from 22.55% (Plain) to 28.19% (+5.64 percentage points), and MutForge won 3/3 pairs. Raw results and reproduction commands are in [`benchmarks/evidence/libmodbus-v3.1.11/`](benchmarks/evidence/libmodbus-v3.1.11/README.md).
 
+The development line also includes the v0.4 hot-path optimization. Across five release microbenchmark rounds of 1,000,000 operations each, median ns/op fell by 50.1% / 53.0% / 54.5% (2.00x–2.20x) for `modbus_rtu` / `png` / `demo_proto`; all golden mutation hashes were unchanged and peak RSS did not increase. See [`benchmarks/evidence/mutator-v0.4.json`](benchmarks/evidence/mutator-v0.4.json).
+
 Components:
 - `mutforge_fuzzer_rt` — static library exporting `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver` (fails closed at startup if `MUTFORGE_SPEC` cannot be loaded, and writes a runtime handshake marker verified by `fuzz --spec` and `bench`)
 - `libmutforge_afl.so` — AFL++ custom mutator C ABI prototype (`afl_custom_init`, `afl_custom_fuzz`, `afl_custom_post_process`, `afl_custom_deinit`; verified via `dlopen` ABI tests in `tests/test_afl_bridge.cpp`, end-to-end `afl-fuzz` is not run in CI)

@@ -21,6 +21,8 @@ docker run --rm mutforge-libmodbus quickstart
 
 正式证据使用 3 组相同随机种子、每组 5 分钟的配对实验：双方三轮覆盖均完整，MutForge 中位分支覆盖从 Plain 的 22.55% 提升到 28.19%（+5.64 个百分点），并以 3/3 胜出；完整原始结果和复算命令见 [`benchmarks/evidence/libmodbus-v3.1.11/`](benchmarks/evidence/libmodbus-v3.1.11/README.md)。
 
+开发版还包含 v0.4 热路径优化：在 release 微基准、每档 100 万次、5 轮中位数下，`modbus_rtu` / `png` / `demo_proto` 的 ns/op 下降 50.1% / 53.0% / 54.5%（2.00×–2.20×），三类 golden mutation 输出完全一致，峰值 RSS 未增加；原始汇总见 [`benchmarks/evidence/mutator-v0.4.json`](benchmarks/evidence/mutator-v0.4.json)。
+
 包含组件：
 - `mutforge_fuzzer_rt` — 静态库，导出 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`（`MUTFORGE_SPEC` 加载失败时进程启动即 fail-closed 退出，并写入供 `fuzz --spec` / `bench` 校验的运行时握手标记）
 - `libmutforge_afl.so` — AFL++ 自定义变异 C ABI 原型（`afl_custom_init` / `afl_custom_fuzz` / `afl_custom_post_process` / `afl_custom_deinit`；当前通过 `tests/test_afl_bridge.cpp` 做 `dlopen` ABI 单测，CI 未运行端到端 `afl-fuzz`）

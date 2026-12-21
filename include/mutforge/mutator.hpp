@@ -40,6 +40,7 @@ class StructureMutator {
     MutatorConfig cfg_;
     std::vector<size_t> mutable_fields_;
     std::vector<std::vector<size_t>> mutable_bit_parts_;
+    std::vector<uint8_t> discriminator_fields_;
 };
 
 } // namespace mutforge

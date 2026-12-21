@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0 (Unreleased)
+
+- Reused parser/serializer/mutation workspaces, removed switch child copies, cached length/discriminator references, added compact switch dispatch, and accelerated CRC32-IEEE/CRC16-Modbus while preserving golden mutation trajectories.
+- Added release `mutforge_mutator_microbench` coverage for `modbus_rtu`, `png`, and `demo_proto`; five-round medians improved 2.00x–2.20x with unchanged golden hashes and lower/equal RSS.
+
 ## 0.3.0 (Unreleased)
 
 ### Added

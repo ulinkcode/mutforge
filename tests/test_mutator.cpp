@@ -6,6 +6,35 @@
 
 using namespace mutforge;
 
+namespace {
+
+uint32_t golden_raw_state = 0x9e3779b9U;
+
+size_t golden_raw_mutate(uint8_t* data, size_t size, size_t max_size) {
+    golden_raw_state ^= golden_raw_state << 13U;
+    golden_raw_state ^= golden_raw_state >> 17U;
+    golden_raw_state ^= golden_raw_state << 5U;
+    if (max_size == 0)
+        return 0;
+    if (size == 0 || (golden_raw_state & 3U) == 0U) {
+        if (size < max_size)
+            data[size++] = static_cast<uint8_t>(golden_raw_state >> 24U);
+        return size;
+    }
+    data[golden_raw_state % size] ^= static_cast<uint8_t>(1U << ((golden_raw_state >> 8U) & 7U));
+    return size;
+}
+
+uint64_t golden_update(uint64_t hash, const uint8_t* data, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= data[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+} // namespace
+
 MF_TEST(mutator_preserves_framing_and_crc) {
     const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/targets/demo_proto/demo_proto.spec.json";
     auto spec = FrameSpec::load_file(spec_path);
@@ -89,6 +118,34 @@ MF_TEST(mutator_config_env_overrides_clamp_safely) {
     unsetenv("MUTFORGE_BAD_LENGTH_PCT");
     unsetenv("MUTFORGE_BAD_CHECKSUM_PCT");
     unsetenv("MUTFORGE_RAW_FALLBACK_PCT");
+}
+
+MF_TEST(mutator_semantic_golden_trajectory) {
+    struct GoldenCase {
+        const char* relative_path;
+        uint64_t expected;
+    };
+    const GoldenCase cases[] = {
+        {"examples/modbus_rtu.spec.json", 0xabc35ab617a5c29eULL},
+        {"examples/png.spec.json", 0xb177bb474ab1a915ULL},
+        {"targets/demo_proto/demo_proto.spec.json", 0x49eace8a619daff6ULL},
+    };
+    for (const auto& c : cases) {
+        const FrameSpec spec = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/" + c.relative_path);
+        const StructureMutator mut(spec);
+        const std::vector<uint8_t> initial = mut.generate_bytes(0x12345678ULL, spec.max_frame_size);
+        std::vector<uint8_t> data = initial;
+        data.resize(std::max<size_t>(spec.max_frame_size, 1));
+        size_t size = initial.size();
+        golden_raw_state = 0x9e3779b9U;
+        uint64_t hash = 14695981039346656037ULL;
+        for (size_t i = 0; i < 256; ++i) {
+            size = mut.mutate(data.data(), size, spec.max_frame_size, static_cast<uint32_t>(i + 1), &golden_raw_mutate);
+            if (i < 64)
+                hash = golden_update(hash, data.data(), size);
+        }
+        MF_EXPECT_EQ(hash, c.expected);
+    }
 }
 
 MF_TEST(switch_mutator_explores_cases_and_preserves_crc16) {

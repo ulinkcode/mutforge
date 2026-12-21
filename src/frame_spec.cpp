@@ -1,6 +1,8 @@
 #include <mutforge/frame_spec.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <fstream>
 #include <initializer_list>
 #include <limits>
@@ -199,34 +201,61 @@ size_t trailing_fixed_size(const FrameSpec& spec, size_t after_idx) noexcept {
     return total;
 }
 
-bool read_scalar_source(const FrameSpec& spec, const FrameInstance& inst, size_t cur_field_idx,
-                        std::string_view source_name, uint64_t& out_val, int64_t& out_bias) noexcept {
+bool read_scalar_source_values(const FrameSpec& spec, std::span<const FieldValue> values, size_t cur_field_idx,
+                               std::string_view source_name, uint64_t& out_val, int64_t& out_bias) noexcept {
     auto ref = spec.find_length_source(source_name);
     if (!ref.has_value() || ref->field_idx >= cur_field_idx) {
         return false;
     }
-    if (ref->bit_part_idx.has_value()) {
-        const auto& parts = inst.values[ref->field_idx].bit_parts;
-        if (*ref->bit_part_idx >= parts.size()) {
+    const int bit_part = ref->bit_part_idx ? static_cast<int>(*ref->bit_part_idx) : -1;
+    if (bit_part >= 0) {
+        const auto& parts = values[ref->field_idx].bit_parts;
+        if (static_cast<size_t>(bit_part) >= parts.size()) {
             return false;
         }
-        out_val = parts[*ref->bit_part_idx];
-        out_bias = spec.fields[ref->field_idx].bit_parts[*ref->bit_part_idx].length_bias;
+        out_val = parts[static_cast<size_t>(bit_part)];
+        out_bias = spec.fields[ref->field_idx].bit_parts[static_cast<size_t>(bit_part)].length_bias;
         return true;
     }
-    out_val = inst.values[ref->field_idx].uint_val;
+    out_val = values[ref->field_idx].uint_val;
     out_bias = spec.fields[ref->field_idx].length_bias;
     return true;
 }
 
-bool resolve_length_bound(const FrameSpec& spec, const FrameInstance& inst, size_t cur_field_idx,
-                          std::string_view length_field_name, size_t remaining_bytes, size_t& out_len) noexcept {
-    uint64_t raw_u = 0;
-    int64_t bias = 0;
-    if (!read_scalar_source(spec, inst, cur_field_idx, length_field_name, raw_u, bias)) {
+bool read_scalar_source_cached(const FrameSpec& spec, std::span<const FieldValue> values, size_t cur_field_idx,
+                               int source_field, int source_bit_part, uint64_t& out_val, int64_t& out_bias) noexcept {
+    if (source_field < 0 || static_cast<size_t>(source_field) >= cur_field_idx ||
+        static_cast<size_t>(source_field) >= values.size()) {
         return false;
     }
+    if (source_bit_part >= 0) {
+        const auto& parts = values[static_cast<size_t>(source_field)].bit_parts;
+        if (static_cast<size_t>(source_bit_part) >= parts.size()) {
+            return false;
+        }
+        out_val = parts[static_cast<size_t>(source_bit_part)];
+        out_bias =
+            spec.fields[static_cast<size_t>(source_field)].bit_parts[static_cast<size_t>(source_bit_part)].length_bias;
+        return true;
+    }
+    out_val = values[static_cast<size_t>(source_field)].uint_val;
+    out_bias = spec.fields[static_cast<size_t>(source_field)].length_bias;
+    return true;
+}
 
+bool read_scalar_source(const FrameSpec& spec, const FrameInstance& inst, size_t cur_field_idx,
+                        std::string_view source_name, uint64_t& out_val, int64_t& out_bias) noexcept {
+    return read_scalar_source_values(spec, inst.values, cur_field_idx, source_name, out_val, out_bias);
+}
+
+bool resolve_length_bound_cached(const FrameSpec& spec, const FrameInstance& inst, size_t cur_field_idx,
+                                 const FieldSpec& field, size_t remaining_bytes, size_t& out_len) noexcept {
+    uint64_t raw_u = 0;
+    int64_t bias = 0;
+    if (!read_scalar_source_cached(spec, inst.values, cur_field_idx, field.length_source_field,
+                                   field.length_source_bit_part, raw_u, bias)) {
+        return false;
+    }
     uint64_t computed = 0;
     if (bias >= 0) {
         const uint64_t ub = static_cast<uint64_t>(bias);
@@ -614,12 +643,14 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
 
     // Cross-field validation
     for (size_t i = 0; i < spec.fields.size(); ++i) {
-        const auto& f = spec.fields[i];
+        auto& f = spec.fields[i];
         if (!f.length_field.empty()) {
             auto ref = spec.find_length_source(f.length_field);
             if (!ref.has_value() || ref->field_idx >= i) {
                 throw std::runtime_error("length_field '" + f.length_field + "' must refer to an earlier field");
             }
+            f.length_source_field = static_cast<int>(ref->field_idx);
+            f.length_source_bit_part = ref->bit_part_idx ? static_cast<int>(*ref->bit_part_idx) : -1;
             if (!ref->bit_part_idx.has_value()) {
                 const auto lk = spec.fields[ref->field_idx].kind;
                 if (lk != FieldKind::UInt && lk != FieldKind::LengthOf) {
@@ -634,6 +665,8 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 throw std::runtime_error("switch discriminator '" + f.switch_discriminator +
                                          "' must refer to an earlier field");
             }
+            f.switch_source_field = static_cast<int>(ref->field_idx);
+            f.switch_source_bit_part = ref->bit_part_idx ? static_cast<int>(*ref->bit_part_idx) : -1;
             uint64_t disc_cap = UINT64_MAX;
             if (!ref->bit_part_idx.has_value()) {
                 const auto& df = spec.fields[ref->field_idx];
@@ -648,6 +681,21 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             for (const auto& sc : f.switch_cases) {
                 for (uint64_t wv : sc.when) {
                     check_uint_capacity(wv, disc_cap, "switch 'when' value", f.name);
+                }
+            }
+            if (disc_cap <= 255U && f.switch_cases.size() <= 32767U) {
+                f.switch_lookup.assign(static_cast<size_t>(disc_cap + 1U), static_cast<int16_t>(-2));
+                for (size_t c = 0; c < f.switch_cases.size(); ++c) {
+                    for (uint64_t wv : f.switch_cases[c].when) {
+                        f.switch_lookup[static_cast<size_t>(wv)] = static_cast<int16_t>(c);
+                    }
+                }
+                if (f.switch_default) {
+                    for (auto& entry : f.switch_lookup) {
+                        if (entry == -2) {
+                            entry = -1;
+                        }
+                    }
                 }
             }
         }
@@ -842,6 +890,16 @@ FrameSpec FrameSpec::load_file(const std::string& path) {
 }
 
 std::pair<int, const FrameSpec*> resolve_switch_branch(const FieldSpec& f, uint64_t disc_val) noexcept {
+    if (!f.switch_lookup.empty() && disc_val < f.switch_lookup.size()) {
+        const int case_idx = f.switch_lookup[static_cast<size_t>(disc_val)];
+        if (case_idx >= 0) {
+            return {case_idx, f.switch_cases[static_cast<size_t>(case_idx)].branch_spec.get()};
+        }
+        if (case_idx == -1) {
+            return {-1, f.switch_default.get()};
+        }
+        return {-2, nullptr};
+    }
     for (size_t c = 0; c < f.switch_cases.size(); ++c) {
         const auto& when = f.switch_cases[c].when;
         if (std::find(when.begin(), when.end(), disc_val) != when.end()) {
@@ -854,14 +912,28 @@ std::pair<int, const FrameSpec*> resolve_switch_branch(const FieldSpec& f, uint6
     return {-2, nullptr};
 }
 
+void reuse_assign_bytes(std::vector<uint8_t>& dst, const uint8_t* src, size_t len) {
+    if (dst.size() != len) {
+        dst.resize(len);
+    }
+    if (len != 0) {
+        std::memcpy(dst.data(), src, len);
+    }
+}
+
 bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameInstance& out) {
-    out.values.clear();
-    out.values.resize(spec.fields.size());
+    if (out.values.size() != spec.fields.size()) {
+        out.values.clear();
+        out.values.resize(spec.fields.size());
+    }
 
     size_t pos = 0;
     for (size_t i = 0; i < spec.fields.size(); ++i) {
         const auto& f = spec.fields[i];
         auto& val = out.values[i];
+        val.uint_val = 0;
+        val.preserve_raw_override = false;
+        val.switch_case_idx = -2;
 
         switch (f.kind) {
         case FieldKind::ConstBytes: {
@@ -871,7 +943,10 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
             if (!std::equal(f.const_bytes.begin(), f.const_bytes.end(), input.begin() + static_cast<ptrdiff_t>(pos))) {
                 return false;
             }
-            val.bytes_val = f.const_bytes;
+            val.tlv_val.clear();
+            val.bit_parts.clear();
+            val.switch_values.clear();
+            reuse_assign_bytes(val.bytes_val, f.const_bytes.data(), f.const_bytes.size());
             pos += f.const_bytes.size();
             break;
         }
@@ -881,6 +956,10 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
             if (f.width > input.size() - pos) {
                 return false;
             }
+            val.bytes_val.clear();
+            val.tlv_val.clear();
+            val.bit_parts.clear();
+            val.switch_values.clear();
             val.uint_val = read_uint(input, pos, f.width, f.endian);
             pos += f.width;
             break;
@@ -891,6 +970,9 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
             }
             const uint64_t raw = read_uint(input, pos, f.width, f.endian);
             val.uint_val = raw;
+            val.bytes_val.clear();
+            val.tlv_val.clear();
+            val.switch_values.clear();
             val.bit_parts.resize(f.bit_parts.size());
             size_t shift = f.width * 8;
             for (size_t p = 0; p < f.bit_parts.size(); ++p) {
@@ -908,7 +990,7 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
         case FieldKind::Bytes: {
             size_t len = 0;
             if (!f.length_field.empty()) {
-                if (!resolve_length_bound(spec, out, i, f.length_field, input.size() - pos, len)) {
+                if (!resolve_length_bound_cached(spec, out, i, f, input.size() - pos, len)) {
                     return false;
                 }
             } else if (f.min_len == f.max_len) {
@@ -926,16 +1008,21 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
             if (len < f.min_len || len > f.max_len) {
                 return false;
             }
-            val.bytes_val.assign(input.begin() + static_cast<ptrdiff_t>(pos),
-                                 input.begin() + static_cast<ptrdiff_t>(pos + len));
+            val.tlv_val.clear();
+            val.bit_parts.clear();
+            val.switch_values.clear();
+            reuse_assign_bytes(val.bytes_val, input.data() + pos, len);
             pos += len;
             break;
         }
         case FieldKind::TlvList: {
+            val.bytes_val.clear();
+            val.bit_parts.clear();
+            val.switch_values.clear();
             size_t end = 0;
             if (!f.length_field.empty()) {
                 size_t len = 0;
-                if (!resolve_length_bound(spec, out, i, f.length_field, input.size() - pos, len)) {
+                if (!resolve_length_bound_cached(spec, out, i, f, input.size() - pos, len)) {
                     return false;
                 }
                 end = pos + len;
@@ -946,11 +1033,15 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
                 }
                 end = input.size() - tail;
             }
+            size_t parsed_items = 0;
             while (pos < end) {
                 if (end - pos < f.tag_width + f.len_width) {
                     return false;
                 }
-                TlvItem item;
+                if (parsed_items == val.tlv_val.size()) {
+                    val.tlv_val.emplace_back();
+                }
+                TlvItem& item = val.tlv_val[parsed_items];
                 item.tag = read_uint(input, pos, f.tag_width, f.tlv_endian);
                 pos += f.tag_width;
                 const uint64_t vlen_u = read_uint(input, pos, f.len_width, f.tlv_endian);
@@ -959,24 +1050,27 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
                     return false;
                 }
                 const size_t vlen = static_cast<size_t>(vlen_u);
-                item.value.assign(input.begin() + static_cast<ptrdiff_t>(pos),
-                                  input.begin() + static_cast<ptrdiff_t>(pos + vlen));
+                reuse_assign_bytes(item.value, input.data() + pos, vlen);
                 pos += vlen;
-                val.tlv_val.push_back(std::move(item));
-                if (val.tlv_val.size() > f.max_items) {
+                ++parsed_items;
+                if (parsed_items > f.max_items) {
                     return false;
                 }
             }
-            if (val.tlv_val.size() < f.min_items) {
+            val.tlv_val.resize(parsed_items);
+            if (parsed_items < f.min_items) {
                 return false;
             }
             break;
         }
         case FieldKind::ChunkList: {
+            val.bytes_val.clear();
+            val.bit_parts.clear();
+            val.switch_values.clear();
             size_t end = 0;
             if (!f.length_field.empty()) {
                 size_t len = 0;
-                if (!resolve_length_bound(spec, out, i, f.length_field, input.size() - pos, len)) {
+                if (!resolve_length_bound_cached(spec, out, i, f, input.size() - pos, len)) {
                     return false;
                 }
                 end = pos + len;
@@ -989,11 +1083,15 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
             }
             const size_t csum_w = f.chunk_has_checksum ? checksum_width(f.chunk_checksum_kind) : 0;
             const bool len_first = (f.chunk_layout == ChunkLayout::Ltv || f.chunk_layout == ChunkLayout::Ltvc);
+            size_t parsed_items = 0;
             while (pos < end) {
                 if (end - pos < f.tag_width + f.len_width + csum_w) {
                     return false;
                 }
-                TlvItem item;
+                if (parsed_items == val.tlv_val.size()) {
+                    val.tlv_val.emplace_back();
+                }
+                TlvItem& item = val.tlv_val[parsed_items];
                 uint64_t vlen_u = 0;
                 if (len_first) {
                     vlen_u = read_uint(input, pos, f.len_width, f.tlv_endian);
@@ -1010,29 +1108,33 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
                     return false;
                 }
                 const size_t vlen = static_cast<size_t>(vlen_u);
-                item.value.assign(input.begin() + static_cast<ptrdiff_t>(pos),
-                                  input.begin() + static_cast<ptrdiff_t>(pos + vlen));
+                reuse_assign_bytes(item.value, input.data() + pos, vlen);
                 pos += vlen + csum_w;
-                val.tlv_val.push_back(std::move(item));
-                if (val.tlv_val.size() > f.max_items) {
+                ++parsed_items;
+                if (parsed_items > f.max_items) {
                     return false;
                 }
             }
-            if (val.tlv_val.size() < f.min_items) {
+            val.tlv_val.resize(parsed_items);
+            if (parsed_items < f.min_items) {
                 return false;
             }
             break;
         }
         case FieldKind::Switch: {
+            val.bytes_val.clear();
+            val.bit_parts.clear();
+            val.tlv_val.clear();
             uint64_t disc_val = 0;
             int64_t unused_bias = 0;
-            if (!read_scalar_source(spec, out, i, f.switch_discriminator, disc_val, unused_bias)) {
+            if (!read_scalar_source_cached(spec, out.values, i, f.switch_source_field, f.switch_source_bit_part,
+                                           disc_val, unused_bias)) {
                 return false;
             }
             size_t end = 0;
             if (!f.length_field.empty()) {
                 size_t len = 0;
-                if (!resolve_length_bound(spec, out, i, f.length_field, input.size() - pos, len)) {
+                if (!resolve_length_bound_cached(spec, out, i, f, input.size() - pos, len)) {
                     return false;
                 }
                 end = pos + len;
@@ -1052,7 +1154,9 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
                 val.switch_values.clear();
             } else {
                 FrameInstance sub_inst;
+                sub_inst.values = std::move(val.switch_values);
                 if (!parse_frame(*branch_spec, input.subspan(pos, end - pos), sub_inst)) {
+                    val.switch_values = std::move(sub_inst.values);
                     return false;
                 }
                 val.switch_values = std::move(sub_inst.values);
@@ -1066,59 +1170,90 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
     return pos == input.size();
 }
 
-SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst, bool auto_repair) {
-    if (inst.values.size() != spec.fields.size()) {
+namespace detail {
+
+namespace {
+
+thread_local std::array<SerializeResult, 8> g_nested_serialize_workspace;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline void
+append_uint(std::vector<uint8_t>& bytes, uint64_t value, size_t width, Endian endian) {
+    if (endian == Endian::Big) {
+        for (size_t i = width; i > 0; --i) {
+            bytes.push_back(static_cast<uint8_t>((value >> (8U * (i - 1))) & 0xFFU));
+        }
+    } else {
+        for (size_t i = 0; i < width; ++i) {
+            bytes.push_back(static_cast<uint8_t>((value >> (8U * i)) & 0xFFU));
+        }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline void
+append_bytes(std::vector<uint8_t>& bytes, const uint8_t* data, size_t len) {
+    if (len == 0) {
+        return;
+    }
+    const size_t old = bytes.size();
+    bytes.resize(old + len);
+    std::memcpy(bytes.data() + old, data, len);
+}
+
+void serialize_values_into(const FrameSpec& spec, std::span<const FieldValue> values, bool auto_repair,
+                           SerializeResult& res, size_t depth = 0) {
+    if (values.size() != spec.fields.size()) {
         throw std::runtime_error("FrameInstance field count mismatch");
     }
-
-    SerializeResult res;
+    res.bytes.clear();
     res.field_spans.resize(spec.fields.size());
 
     // Pass 1: emit bytes and record [offset, size) for each field.
     for (size_t i = 0; i < spec.fields.size(); ++i) {
         const auto& f = spec.fields[i];
-        const auto& val = inst.values[i];
+        const auto& val = values[i];
         const size_t off = res.bytes.size();
 
         switch (f.kind) {
         case FieldKind::ConstBytes: {
             const auto& b = (auto_repair || val.bytes_val.empty()) ? f.const_bytes : val.bytes_val;
-            res.bytes.insert(res.bytes.end(), b.begin(), b.end());
+            append_bytes(res.bytes, b.data(), b.size());
             break;
         }
         case FieldKind::UInt:
         case FieldKind::LengthOf:
         case FieldKind::Checksum: {
-            write_uint(res.bytes, off, val.uint_val, f.width, f.endian);
+            append_uint(res.bytes, val.uint_val, f.width, f.endian);
             break;
         }
         case FieldKind::BitField: {
-            std::vector<uint64_t> parts = val.bit_parts;
-            if (parts.size() != f.bit_parts.size()) {
-                parts.assign(f.bit_parts.size(), 0);
+            uint64_t packed = 0;
+            size_t shift = f.width * 8;
+            for (size_t p = 0; p < f.bit_parts.size(); ++p) {
+                const auto& part = f.bit_parts[p];
+                shift -= part.bits;
+                const uint64_t value = (auto_repair && part.has_const)
+                                           ? part.const_val
+                                           : (p < val.bit_parts.size() ? val.bit_parts[p] : 0);
+                packed |= (value & bit_mask(part.bits)) << shift;
             }
-            if (auto_repair) {
-                for (size_t p = 0; p < f.bit_parts.size(); ++p) {
-                    if (f.bit_parts[p].has_const) {
-                        parts[p] = f.bit_parts[p].const_val;
-                    }
-                }
-            }
-            const uint64_t packed = pack_bit_parts(f, parts);
-            write_uint(res.bytes, off, packed, f.width, f.endian);
+            append_uint(res.bytes, packed, f.width, f.endian);
             break;
         }
         case FieldKind::Bytes: {
-            res.bytes.insert(res.bytes.end(), val.bytes_val.begin(), val.bytes_val.end());
+            append_bytes(res.bytes, val.bytes_val.data(), val.bytes_val.size());
             break;
         }
         case FieldKind::TlvList: {
             for (const auto& item : val.tlv_val) {
-                const size_t t_off = res.bytes.size();
-                write_uint(res.bytes, t_off, item.tag, f.tag_width, f.tlv_endian);
-                const size_t l_off = res.bytes.size();
-                write_uint(res.bytes, l_off, item.value.size(), f.len_width, f.tlv_endian);
-                res.bytes.insert(res.bytes.end(), item.value.begin(), item.value.end());
+                append_uint(res.bytes, item.tag, f.tag_width, f.tlv_endian);
+                append_uint(res.bytes, item.value.size(), f.len_width, f.tlv_endian);
+                append_bytes(res.bytes, item.value.data(), item.value.size());
             }
             break;
         }
@@ -1129,16 +1264,16 @@ SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst
                 const size_t chunk_start = res.bytes.size();
                 size_t tag_off = 0;
                 if (len_first) {
-                    write_uint(res.bytes, res.bytes.size(), item.value.size(), f.len_width, f.tlv_endian);
+                    append_uint(res.bytes, item.value.size(), f.len_width, f.tlv_endian);
                     tag_off = res.bytes.size();
-                    write_uint(res.bytes, tag_off, item.tag, f.tag_width, f.tlv_endian);
+                    append_uint(res.bytes, item.tag, f.tag_width, f.tlv_endian);
                 } else {
                     tag_off = res.bytes.size();
-                    write_uint(res.bytes, tag_off, item.tag, f.tag_width, f.tlv_endian);
-                    write_uint(res.bytes, res.bytes.size(), item.value.size(), f.len_width, f.tlv_endian);
+                    append_uint(res.bytes, item.tag, f.tag_width, f.tlv_endian);
+                    append_uint(res.bytes, item.value.size(), f.len_width, f.tlv_endian);
                 }
                 const size_t val_off = res.bytes.size();
-                res.bytes.insert(res.bytes.end(), item.value.begin(), item.value.end());
+                append_bytes(res.bytes, item.value.data(), item.value.size());
                 const size_t val_end = res.bytes.size();
                 if (f.chunk_has_checksum) {
                     uint64_t csum = 0;
@@ -1166,7 +1301,7 @@ SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst
                             }
                         }
                     }
-                    write_uint(res.bytes, res.bytes.size(), csum, csum_w, f.tlv_endian);
+                    append_uint(res.bytes, csum, csum_w, f.tlv_endian);
                 }
             }
             break;
@@ -1174,17 +1309,18 @@ SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst
         case FieldKind::Switch: {
             uint64_t disc_val = 0;
             int64_t unused_bias = 0;
-            if (read_scalar_source(spec, inst, i, f.switch_discriminator, disc_val, unused_bias)) {
+            if (read_scalar_source_cached(spec, values, i, f.switch_source_field, f.switch_source_bit_part, disc_val,
+                                          unused_bias)) {
                 const auto [case_idx, branch_spec] = resolve_switch_branch(f, disc_val);
                 if (branch_spec && !branch_spec->fields.empty()) {
-                    FrameInstance sub_inst;
+                    SerializeResult& sub_res = g_nested_serialize_workspace[depth];
                     if (val.switch_case_idx == case_idx && val.switch_values.size() == branch_spec->fields.size()) {
-                        sub_inst.values = val.switch_values;
+                        serialize_values_into(*branch_spec, val.switch_values, auto_repair, sub_res, depth + 1);
                     } else {
-                        sub_inst.values.resize(branch_spec->fields.size());
+                        const std::vector<FieldValue> defaults(branch_spec->fields.size());
+                        serialize_values_into(*branch_spec, defaults, auto_repair, sub_res, depth + 1);
                     }
-                    auto sub_res = serialize_frame(*branch_spec, sub_inst, auto_repair);
-                    res.bytes.insert(res.bytes.end(), sub_res.bytes.begin(), sub_res.bytes.end());
+                    append_bytes(res.bytes, sub_res.bytes.data(), sub_res.bytes.size());
                 }
             }
             break;
@@ -1195,13 +1331,13 @@ SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst
     }
 
     if (!auto_repair) {
-        return res;
+        return;
     }
 
     // Pass 2: fix up LengthOf fields AND BitField length_of sub-parts (before checksums).
     for (size_t i = 0; i < spec.fields.size(); ++i) {
         const auto& f = spec.fields[i];
-        const auto& val = inst.values[i];
+        const auto& val = values[i];
         if (val.preserve_raw_override) {
             continue;
         }
@@ -1252,7 +1388,7 @@ SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst
     // Pass 3: fix up Checksum fields.
     for (size_t i = 0; i < spec.fields.size(); ++i) {
         const auto& f = spec.fields[i];
-        const auto& val = inst.values[i];
+        const auto& val = values[i];
         if (f.kind != FieldKind::Checksum || val.preserve_raw_override) {
             continue;
         }
@@ -1281,7 +1417,31 @@ SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst
             }
         }
     }
+}
 
+} // namespace
+
+void serialize_frame_into(const FrameSpec& spec, const FrameInstance& inst, bool auto_repair, SerializeResult& res) {
+    serialize_values_into(spec, inst.values, auto_repair, res);
+    const size_t limit = std::max<size_t>(spec.max_frame_size * 2, 1);
+    const size_t span_limit = std::max<size_t>(spec.fields.size() * 2, 1);
+    if (g_nested_serialize_workspace[0].bytes.capacity() > limit) {
+        for (auto& nested : g_nested_serialize_workspace) {
+            if (nested.bytes.capacity() > limit) {
+                std::vector<uint8_t>().swap(nested.bytes);
+            }
+            if (nested.field_spans.capacity() > span_limit) {
+                std::vector<std::pair<size_t, size_t>>().swap(nested.field_spans);
+            }
+        }
+    }
+}
+
+} // namespace detail
+
+SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst, bool auto_repair) {
+    SerializeResult res;
+    detail::serialize_frame_into(spec, inst, auto_repair, res);
     return res;
 }
 

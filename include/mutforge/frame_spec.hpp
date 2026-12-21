@@ -112,6 +112,11 @@ struct FieldSpec {
     std::string switch_discriminator; // earlier UInt/LengthOf field or BitField sub-part name
     std::vector<SwitchCaseSpec> switch_cases;
     std::shared_ptr<FrameSpec> switch_default;
+    std::vector<int16_t> switch_lookup; // optional O(1) dispatch for small scalar discriminators
+    int length_source_field = -1;
+    int length_source_bit_part = -1;
+    int switch_source_field = -1;
+    int switch_source_bit_part = -1;
 };
 
 struct LengthSourceRef {
@@ -170,6 +175,11 @@ struct SerializeResult {
 
 [[nodiscard]] SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst,
                                               bool auto_repair = true);
+
+namespace detail {
+// Reuses destination vector capacities. The result is overwritten on success; exceptions may leave partial output.
+void serialize_frame_into(const FrameSpec& spec, const FrameInstance& inst, bool auto_repair, SerializeResult& out);
+} // namespace detail
 
 [[nodiscard]] uint64_t read_uint(std::span<const uint8_t> buf, size_t offset, size_t width, Endian endian) noexcept;
 void write_uint(std::vector<uint8_t>& buf, size_t offset, uint64_t val, size_t width, Endian endian);

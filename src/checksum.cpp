@@ -10,47 +10,79 @@ namespace mutforge {
 
 namespace {
 
-constexpr std::array<uint32_t, 256> make_crc32_table() noexcept {
-    std::array<uint32_t, 256> table{};
+constexpr std::array<std::array<uint32_t, 256>, 8> make_crc32_tables() noexcept {
+    std::array<std::array<uint32_t, 256>, 8> tables{};
     for (uint32_t i = 0; i < 256; ++i) {
         uint32_t c = i;
         for (int b = 0; b < 8; ++b) {
             c = (c & 1U) ? (0xEDB88320U ^ (c >> 1U)) : (c >> 1U);
         }
-        table[i] = c;
+        tables[0][i] = c;
     }
-    return table;
+    for (size_t table = 1; table < tables.size(); ++table) {
+        for (size_t i = 0; i < 256; ++i) {
+            const uint32_t prev = tables[table - 1][i];
+            tables[table][i] = tables[0][prev & 0xFFU] ^ (prev >> 8U);
+        }
+    }
+    return tables;
 }
 
-constexpr std::array<uint16_t, 256> make_crc16_modbus_table() noexcept {
-    std::array<uint16_t, 256> table{};
+constexpr std::array<std::array<uint16_t, 256>, 4> make_crc16_modbus_tables() noexcept {
+    std::array<std::array<uint16_t, 256>, 4> tables{};
     for (uint16_t i = 0; i < 256; ++i) {
         uint16_t c = i;
         for (int b = 0; b < 8; ++b) {
             c = static_cast<uint16_t>((c & 1U) ? (0xA001U ^ (c >> 1U)) : (c >> 1U));
         }
-        table[i] = c;
+        tables[0][i] = c;
     }
-    return table;
+    for (size_t table = 1; table < tables.size(); ++table) {
+        for (size_t i = 0; i < 256; ++i) {
+            const uint16_t prev = tables[table - 1][i];
+            tables[table][i] = static_cast<uint16_t>(tables[0][prev & 0xFFU] ^ (prev >> 8U));
+        }
+    }
+    return tables;
 }
 
-constexpr auto kCrc32Table = make_crc32_table();
-constexpr auto kCrc16ModbusTable = make_crc16_modbus_table();
+constexpr auto kCrc32Tables = make_crc32_tables();
+constexpr auto kCrc16ModbusTables = make_crc16_modbus_tables();
 
 } // namespace
 
 uint32_t crc32_ieee(std::span<const uint8_t> data) noexcept {
     uint32_t crc = 0xFFFFFFFFU;
-    for (uint8_t byte : data) {
-        crc = kCrc32Table[(crc ^ byte) & 0xFFU] ^ (crc >> 8U);
+    size_t i = 0;
+    while (i + 8 <= data.size()) {
+        const uint32_t lo = static_cast<uint32_t>(data[i]) | (static_cast<uint32_t>(data[i + 1]) << 8U) |
+                            (static_cast<uint32_t>(data[i + 2]) << 16U) | (static_cast<uint32_t>(data[i + 3]) << 24U);
+        const uint32_t hi = static_cast<uint32_t>(data[i + 4]) | (static_cast<uint32_t>(data[i + 5]) << 8U) |
+                            (static_cast<uint32_t>(data[i + 6]) << 16U) | (static_cast<uint32_t>(data[i + 7]) << 24U);
+        crc ^= lo;
+        crc = kCrc32Tables[7][crc & 0xFFU] ^ kCrc32Tables[6][(crc >> 8U) & 0xFFU] ^
+              kCrc32Tables[5][(crc >> 16U) & 0xFFU] ^ kCrc32Tables[4][crc >> 24U] ^ kCrc32Tables[3][hi & 0xFFU] ^
+              kCrc32Tables[2][(hi >> 8U) & 0xFFU] ^ kCrc32Tables[1][(hi >> 16U) & 0xFFU] ^ kCrc32Tables[0][hi >> 24U];
+        i += 8;
+    }
+    for (; i < data.size(); ++i) {
+        crc = kCrc32Tables[0][(crc ^ data[i]) & 0xFFU] ^ (crc >> 8U);
     }
     return crc ^ 0xFFFFFFFFU;
 }
 
 uint16_t crc16_modbus(std::span<const uint8_t> data) noexcept {
     uint16_t crc = 0xFFFFU;
-    for (uint8_t byte : data) {
-        crc = static_cast<uint16_t>(kCrc16ModbusTable[(crc ^ byte) & 0xFFU] ^ (crc >> 8U));
+    size_t i = 0;
+    while (i + 4 <= data.size()) {
+        const uint16_t lo = static_cast<uint16_t>(data[i] | (static_cast<uint16_t>(data[i + 1]) << 8U));
+        crc ^= lo;
+        crc = static_cast<uint16_t>(kCrc16ModbusTables[3][crc & 0xFFU] ^ kCrc16ModbusTables[2][crc >> 8U] ^
+                                    kCrc16ModbusTables[1][data[i + 2]] ^ kCrc16ModbusTables[0][data[i + 3]]);
+        i += 4;
+    }
+    for (; i < data.size(); ++i) {
+        crc = static_cast<uint16_t>(kCrc16ModbusTables[0][(crc ^ data[i]) & 0xFFU] ^ (crc >> 8U));
     }
     return crc;
 }

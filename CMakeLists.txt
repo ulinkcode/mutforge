@@ -8,6 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(MUTFORGE_BUILD_TESTS "Build MutForge unit tests" ON)
 option(MUTFORGE_BUILD_DEMO_FUZZERS "Build LibFuzzer demo & self-fuzz targets (requires Clang)" ON)
+option(MUTFORGE_BUILD_BENCHMARKS "Build dependency-free microbenchmarks" ON)
 option(MUTFORGE_ENABLE_SANITIZERS "Build core & tests with ASan+UBSan" OFF)
 
 include(GNUInstallDirs)
@@ -40,6 +41,13 @@ endif()
 add_executable(mutforge src/main.cpp)
 target_link_libraries(mutforge PRIVATE mutforge_core)
 target_compile_options(mutforge PRIVATE -Wall -Wextra -Wpedantic)
+
+if(MUTFORGE_BUILD_BENCHMARKS)
+    add_executable(mutforge_mutator_microbench benchmarks/mutator_microbench.cpp)
+    target_link_libraries(mutforge_mutator_microbench PRIVATE mutforge_core)
+    target_compile_options(mutforge_mutator_microbench PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_definitions(mutforge_mutator_microbench PRIVATE MUTFORGE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+endif()
 
 # Static runtime linked into LibFuzzer targets to activate declarative structure-aware mutation.
 add_library(mutforge_fuzzer_rt STATIC
