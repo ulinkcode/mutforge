@@ -63,11 +63,12 @@ struct PatchVerifyResult {
 
 // Run `binary <input_file>` under ASan/UBSan and analyze crash output.
 [[nodiscard]] CrashReport prove_crash(const std::string& binary_path, const std::string& input_path,
-                                      int timeout_sec = 15);
+                                      int timeout_sec = 15, const std::string& working_directory = "");
 
 // Minimize a crashing input using LibFuzzer `-minimize_crash=1` into `out_path`.
 [[nodiscard]] bool minimize_crash_input(const std::string& binary_path, const std::string& input_path,
-                                        const std::string& out_path, int timeout_sec = 30);
+                                        const std::string& out_path, int timeout_sec = 30,
+                                        const std::string& working_directory = "");
 
 // Emit a single-file C reproducer harness embedding the PoC bytes.
 void emit_c_reproducer(const std::string& poc_path, const std::string& out_c_path,
@@ -75,6 +76,7 @@ void emit_c_reproducer(const std::string& poc_path, const std::string& out_c_pat
 
 // Verify that a PoC triggers a real crash on `before_bin` and exits cleanly on `after_bin`.
 [[nodiscard]] PatchVerifyResult verify_patch(const std::string& before_bin, const std::string& after_bin,
-                                             const std::string& poc_path, int timeout_sec = 15);
+                                             const std::string& poc_path, int timeout_sec = 15,
+                                             const std::string& working_directory = "");
 
 } // namespace mutforge

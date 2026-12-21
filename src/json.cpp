@@ -29,8 +29,8 @@ int64_t Json::as_int() const {
     }
     if (is_double()) {
         const double d = std::get<double>(data_);
-        if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
-            throw JsonError("JSON floating number out of int64_t range");
+        if (!std::isfinite(d) || std::trunc(d) != d || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+            throw JsonError("JSON floating number is not an exact int64_t");
         }
         return static_cast<int64_t>(d);
     }
@@ -50,8 +50,8 @@ uint64_t Json::as_uint() const {
     }
     if (is_double()) {
         const double d = std::get<double>(data_);
-        if (!std::isfinite(d) || d < 0.0 || d >= 18446744073709551616.0) {
-            throw JsonError("JSON floating number out of uint64_t range");
+        if (!std::isfinite(d) || std::trunc(d) != d || d < 0.0 || d >= 18446744073709551616.0) {
+            throw JsonError("JSON floating number is not an exact uint64_t");
         }
         return static_cast<uint64_t>(d);
     }

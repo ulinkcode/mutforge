@@ -1,0 +1,391 @@
+#include "frame_internal.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <sstream>
+
+namespace mutforge {
+
+namespace {
+
+using internal::CompiledSpec;
+
+std::string bytes_to_hex(std::span<const uint8_t> data, size_t max_bytes = 32) {
+    std::string out;
+    const size_t shown = std::min(data.size(), max_bytes);
+    out.reserve(shown * 2 + 16);
+    for (size_t i = 0; i < shown; ++i) {
+        char buf[3];
+        std::snprintf(buf, sizeof(buf), "%02x", data[i]);
+        out += buf;
+    }
+    if (data.size() > max_bytes) {
+        out += "...(+" + std::to_string(data.size() - max_bytes) + "B)";
+    }
+    return out;
+}
+
+std::string_view field_kind_name(FieldKind k) noexcept {
+    switch (k) {
+    case FieldKind::ConstBytes:
+        return "const_bytes";
+    case FieldKind::UInt:
+        return "uint";
+    case FieldKind::Bytes:
+        return "bytes";
+    case FieldKind::LengthOf:
+        return "length_of";
+    case FieldKind::Checksum:
+        return "checksum";
+    case FieldKind::TlvList:
+        return "tlv_list";
+    case FieldKind::BitField:
+        return "bitfield";
+    case FieldKind::ChunkList:
+        return "chunk_list";
+    case FieldKind::Switch:
+        return "switch";
+    }
+    return "unknown";
+}
+
+bool check_values_constraints(const CompiledSpec& plan, std::span<const FieldValue> values, std::string& reason) {
+    const auto& spec = plan.spec;
+    if (values.size() != spec.fields.size()) {
+        reason = "internal field value count mismatch";
+        return false;
+    }
+    for (size_t i = 0; i < spec.fields.size(); ++i) {
+        const auto& f = spec.fields[i];
+        const auto& cf = plan.fields[i];
+        const auto& val = values[i];
+        switch (f.kind) {
+        case FieldKind::ConstBytes:
+            if (val.bytes_val != f.const_bytes) {
+                reason = "field '" + f.name + "' does not match const_bytes";
+                return false;
+            }
+            break;
+        case FieldKind::UInt:
+            if (val.uint_val < f.min_val || val.uint_val > f.max_val) {
+                reason = "field '" + f.name + "' value " + std::to_string(val.uint_val) + " outside [" +
+                         std::to_string(f.min_val) + ", " + std::to_string(f.max_val) + "]";
+                return false;
+            }
+            if (!f.enum_values.empty() &&
+                std::find(f.enum_values.begin(), f.enum_values.end(), val.uint_val) == f.enum_values.end()) {
+                reason = "field '" + f.name + "' value " + std::to_string(val.uint_val) + " not in allowed enum";
+                return false;
+            }
+            break;
+        case FieldKind::BitField:
+            if (val.bit_parts.size() != f.bit_parts.size()) {
+                reason = "bitfield '" + f.name + "' part count mismatch";
+                return false;
+            }
+            for (size_t p = 0; p < f.bit_parts.size(); ++p) {
+                const auto& bp = f.bit_parts[p];
+                const uint64_t pv = val.bit_parts[p];
+                if (bp.has_const && pv != bp.const_val) {
+                    reason = "bitfield part '" + bp.name + "' value " + std::to_string(pv) + " != const " +
+                             std::to_string(bp.const_val);
+                    return false;
+                }
+                if (pv < bp.min_val || pv > bp.max_val) {
+                    reason = "bitfield part '" + bp.name + "' value " + std::to_string(pv) + " outside [" +
+                             std::to_string(bp.min_val) + ", " + std::to_string(bp.max_val) + "]";
+                    return false;
+                }
+                if (!bp.enum_values.empty() &&
+                    std::find(bp.enum_values.begin(), bp.enum_values.end(), pv) == bp.enum_values.end()) {
+                    reason = "bitfield part '" + bp.name + "' value " + std::to_string(pv) + " not in allowed enum";
+                    return false;
+                }
+            }
+            break;
+        case FieldKind::Bytes:
+            if (val.bytes_val.size() < f.min_len || val.bytes_val.size() > f.max_len) {
+                reason = "bytes field '" + f.name + "' length " + std::to_string(val.bytes_val.size()) + " outside [" +
+                         std::to_string(f.min_len) + ", " + std::to_string(f.max_len) + "]";
+                return false;
+            }
+            break;
+        case FieldKind::LengthOf:
+        case FieldKind::Checksum:
+            break;
+        case FieldKind::TlvList:
+        case FieldKind::ChunkList:
+            if (val.tlv_val.size() < f.min_items || val.tlv_val.size() > f.max_items) {
+                reason = "list field '" + f.name + "' item count " + std::to_string(val.tlv_val.size()) + " outside [" +
+                         std::to_string(f.min_items) + ", " + std::to_string(f.max_items) + "]";
+                return false;
+            }
+            for (size_t idx = 0; idx < val.tlv_val.size(); ++idx) {
+                const auto& item = val.tlv_val[idx];
+                if (!f.allowed_tags.empty() &&
+                    std::find(f.allowed_tags.begin(), f.allowed_tags.end(), item.tag) == f.allowed_tags.end()) {
+                    reason = "list field '" + f.name + "' item #" + std::to_string(idx) + " tag " +
+                             std::to_string(item.tag) + " not in allowed tags";
+                    return false;
+                }
+                if (item.value.size() < f.min_val_len || item.value.size() > f.max_val_len) {
+                    reason = "list field '" + f.name + "' item #" + std::to_string(idx) + " value length " +
+                             std::to_string(item.value.size()) + " outside [" + std::to_string(f.min_val_len) + ", " +
+                             std::to_string(f.max_val_len) + "]";
+                    return false;
+                }
+            }
+            break;
+        case FieldKind::Switch: {
+            uint64_t disc_val = 0;
+            int64_t unused_bias = 0;
+            if (!internal::read_scalar_compiled(plan, values, i, cf.switch_source_field, cf.switch_source_bit_part,
+                                                disc_val, unused_bias)) {
+                reason = "switch '" + f.name + "' cannot read discriminator '" + f.switch_discriminator + "'";
+                return false;
+            }
+            const auto [case_idx, branch_plan] = internal::resolve_compiled_switch(f, cf, disc_val);
+            if (branch_plan) {
+                if (val.switch_case_idx != case_idx || val.switch_values.size() != branch_plan->spec.fields.size()) {
+                    reason = "switch '" + f.name + "' branch state mismatch";
+                    return false;
+                }
+                if (!check_values_constraints(*branch_plan, val.switch_values, reason)) {
+                    return false;
+                }
+            }
+            break;
+        }
+        }
+    }
+    return true;
+}
+
+std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std::span<const FieldValue> values,
+                                                   std::span<const uint8_t> raw_slice,
+                                                   const SerializeResult& repaired_ser, size_t base_offset,
+                                                   internal::SerializeWorkspace& ws) {
+    std::vector<InspectedField> out;
+    const auto& spec = plan.spec;
+    out.reserve(spec.fields.size());
+
+    for (size_t i = 0; i < spec.fields.size(); ++i) {
+        const auto& f = spec.fields[i];
+        const auto& cf = plan.fields[i];
+        const auto& val = values[i];
+        const auto [rel_off, sz] = repaired_ser.field_spans[i];
+
+        InspectedField info;
+        info.name = f.name;
+        info.kind = std::string(field_kind_name(f.kind));
+        info.offset = base_offset + rel_off;
+        info.size = sz;
+
+        const bool in_raw = (rel_off <= raw_slice.size() && sz <= raw_slice.size() - rel_off);
+        const bool in_rep = (rel_off <= repaired_ser.bytes.size() && sz <= repaired_ser.bytes.size() - rel_off);
+        std::span<const uint8_t> raw_span = in_raw ? raw_slice.subspan(rel_off, sz) : std::span<const uint8_t>{};
+        std::span<const uint8_t> rep_span =
+            in_rep ? std::span<const uint8_t>(repaired_ser.bytes.data() + rel_off, sz) : std::span<const uint8_t>{};
+
+        info.raw_hex = bytes_to_hex(raw_span);
+        info.matches_repaired =
+            (raw_span.size() == rep_span.size() && std::equal(raw_span.begin(), raw_span.end(), rep_span.begin()));
+        if (!info.matches_repaired) {
+            info.repaired_hex = bytes_to_hex(rep_span);
+        }
+
+        switch (f.kind) {
+        case FieldKind::ConstBytes:
+            info.summary = "const (" + std::to_string(sz) + "B)";
+            break;
+        case FieldKind::UInt: {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%llu (0x%llx)", static_cast<unsigned long long>(val.uint_val),
+                          static_cast<unsigned long long>(val.uint_val));
+            info.summary = buf;
+            break;
+        }
+        case FieldKind::LengthOf: {
+            const uint64_t rep_v = (in_rep && sz == f.width) ? read_uint(rep_span, 0, f.width, f.endian) : 0;
+            info.summary = "wire=" + std::to_string(val.uint_val) + ", expected=" + std::to_string(rep_v);
+            break;
+        }
+        case FieldKind::Checksum: {
+            const uint64_t rep_v = (in_rep && sz == f.width) ? read_uint(rep_span, 0, f.width, f.endian) : 0;
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "%.*s wire=0x%llx expected=0x%llx",
+                          static_cast<int>(checksum_kind_name(f.checksum_kind).size()),
+                          checksum_kind_name(f.checksum_kind).data(), static_cast<unsigned long long>(val.uint_val),
+                          static_cast<unsigned long long>(rep_v));
+            info.summary = buf;
+            break;
+        }
+        case FieldKind::BitField: {
+            std::ostringstream oss;
+            for (size_t p = 0; p < f.bit_parts.size() && p < val.bit_parts.size(); ++p) {
+                if (p > 0) {
+                    oss << ", ";
+                }
+                oss << f.bit_parts[p].name << "=" << val.bit_parts[p];
+            }
+            info.summary = oss.str();
+            break;
+        }
+        case FieldKind::Bytes:
+            info.summary = std::to_string(val.bytes_val.size()) + " bytes";
+            break;
+        case FieldKind::TlvList:
+        case FieldKind::ChunkList:
+            info.summary = std::to_string(val.tlv_val.size()) + " item(s)";
+            break;
+        case FieldKind::Switch: {
+            uint64_t disc_val = 0;
+            int64_t unused_bias = 0;
+            if (internal::read_scalar_compiled(plan, values, i, cf.switch_source_field, cf.switch_source_bit_part,
+                                               disc_val, unused_bias)) {
+                const auto [case_idx, branch_plan] = internal::resolve_compiled_switch(f, cf, disc_val);
+                if (case_idx >= 0) {
+                    info.summary =
+                        "discriminator=" + std::to_string(disc_val) + " -> case #" + std::to_string(case_idx);
+                } else if (case_idx == -1) {
+                    info.summary = "discriminator=" + std::to_string(disc_val) + " -> default";
+                } else {
+                    info.summary = "discriminator=" + std::to_string(disc_val) + " -> (unmatched)";
+                }
+                if (branch_plan && val.switch_values.size() == branch_plan->spec.fields.size()) {
+                    SerializeResult sub_ser;
+                    internal::serialize_values_compiled(*branch_plan, val.switch_values, true, sub_ser, ws);
+                    info.children =
+                        build_inspected_fields(*branch_plan, val.switch_values, raw_span, sub_ser, info.offset, ws);
+                }
+            }
+            break;
+        }
+        }
+
+        out.push_back(std::move(info));
+    }
+
+    return out;
+}
+
+Json inspected_field_to_json(const InspectedField& f) {
+    Json o = Json::object();
+    o["name"] = f.name;
+    o["kind"] = f.kind;
+    o["offset"] = static_cast<uint64_t>(f.offset);
+    o["size"] = static_cast<uint64_t>(f.size);
+    o["raw_hex"] = f.raw_hex;
+    o["summary"] = f.summary;
+    o["matches_repaired"] = f.matches_repaired;
+    if (!f.matches_repaired) {
+        o["repaired_hex"] = f.repaired_hex;
+    }
+    if (!f.children.empty()) {
+        Json carr = Json::array();
+        for (const auto& ch : f.children) {
+            carr.as_array().push_back(inspected_field_to_json(ch));
+        }
+        o["children"] = std::move(carr);
+    }
+    return o;
+}
+
+} // namespace
+
+Json FrameInspectReport::to_json() const {
+    Json root = Json::object();
+    root["spec_name"] = spec_name;
+    root["input_bytes"] = static_cast<uint64_t>(input_bytes);
+    root["parsed"] = parsed;
+    root["strict_valid"] = strict_valid;
+    if (!error.empty()) {
+        root["error"] = error;
+    }
+    Json arr = Json::array();
+    for (const auto& f : fields) {
+        arr.as_array().push_back(inspected_field_to_json(f));
+    }
+    root["fields"] = std::move(arr);
+    return root;
+}
+
+bool validate_sample_strict(const FrameSpec& spec, std::span<const uint8_t> input, std::string* reason_out) {
+    auto fail = [&](std::string msg) {
+        if (reason_out) {
+            *reason_out = std::move(msg);
+        }
+        return false;
+    };
+
+    if (input.size() > spec.max_frame_size) {
+        return fail("sample size (" + std::to_string(input.size()) + " bytes) exceeds max_frame_size (" +
+                    std::to_string(spec.max_frame_size) + " bytes)");
+    }
+
+    auto plan = CompiledSpec::compile(spec);
+    std::vector<FieldValue> parsed;
+    if (!internal::parse_values_compiled(*plan, input, parsed)) {
+        return fail("wire parse failed (truncated, bad const_bytes/bitfield const, or invalid length/TLV framing)");
+    }
+
+    std::string constraint_err;
+    if (!check_values_constraints(*plan, parsed, constraint_err)) {
+        return fail(std::move(constraint_err));
+    }
+
+    SerializeResult repaired;
+    internal::SerializeWorkspace ws;
+    internal::serialize_values_compiled(*plan, parsed, true, repaired, ws);
+    if (repaired.bytes.size() != input.size()) {
+        return fail("auto-repaired re-serialization length (" + std::to_string(repaired.bytes.size()) +
+                    ") != input length (" + std::to_string(input.size()) + ")");
+    }
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (repaired.bytes[i] != input[i]) {
+            for (size_t fidx = 0; fidx < repaired.field_spans.size() && fidx < spec.fields.size(); ++fidx) {
+                const auto [off, len] = repaired.field_spans[fidx];
+                if (i >= off && i < off + len) {
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf),
+                                  "field '%s' mismatch at byte offset %zu (expected repaired 0x%02x, got 0x%02x; "
+                                  "invalid length_of, checksum, or chunk CRC)",
+                                  spec.fields[fidx].name.c_str(), i, repaired.bytes[i], input[i]);
+                    return fail(buf);
+                }
+            }
+            return fail("auto-repaired bytes differ from input at offset " + std::to_string(i));
+        }
+    }
+    return true;
+}
+
+FrameInspectReport inspect_frame(const FrameSpec& spec, std::span<const uint8_t> input) {
+    FrameInspectReport rep;
+    rep.spec_name = spec.name;
+    rep.input_bytes = input.size();
+
+    auto plan = CompiledSpec::compile(spec);
+    std::vector<FieldValue> parsed;
+    if (!internal::parse_values_compiled(*plan, input, parsed)) {
+        rep.parsed = false;
+        rep.strict_valid = false;
+        rep.error = "wire parse failed (truncated, bad const_bytes/bitfield const, or invalid length/TLV framing)";
+        return rep;
+    }
+    rep.parsed = true;
+
+    SerializeResult repaired;
+    internal::SerializeWorkspace ws;
+    internal::serialize_values_compiled(*plan, parsed, true, repaired, ws);
+    rep.fields = build_inspected_fields(*plan, parsed, input, repaired, 0, ws);
+
+    std::string reason;
+    rep.strict_valid = validate_sample_strict(spec, input, &reason);
+    if (!rep.strict_valid) {
+        rep.error = std::move(reason);
+    }
+    return rep;
+}
+
+} // namespace mutforge

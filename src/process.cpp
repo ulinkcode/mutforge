@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fcntl.h>
 #include <poll.h>
@@ -37,7 +38,8 @@ void forward_cancel_signal(int sig) noexcept {
 struct ScopedChildSignalForwarder {
     struct sigaction prev_int {};
     struct sigaction prev_term {};
-    bool installed = false;
+    bool installed_int = false;
+    bool installed_term = false;
 
     explicit ScopedChildSignalForwarder(pid_t pgid) {
         g_interrupted_sig = 0;
@@ -46,18 +48,31 @@ struct ScopedChildSignalForwarder {
         sa.sa_handler = &forward_cancel_signal;
         sigemptyset(&sa.sa_mask);
         sa.sa_flags = 0;
-        if (sigaction(SIGINT, &sa, &prev_int) == 0 && sigaction(SIGTERM, &sa, &prev_term) == 0) {
-            installed = true;
+        if (sigaction(SIGINT, &sa, &prev_int) == 0) {
+            installed_int = true;
+            if (sigaction(SIGTERM, &sa, &prev_term) == 0) {
+                installed_term = true;
+            } else {
+                sigaction(SIGINT, &prev_int, nullptr);
+                installed_int = false;
+            }
         }
     }
 
     ~ScopedChildSignalForwarder() {
         g_active_child_pgid = 0;
-        if (installed) {
+        if (installed_int) {
             sigaction(SIGINT, &prev_int, nullptr);
+        }
+        if (installed_term) {
             sigaction(SIGTERM, &prev_term, nullptr);
         }
     }
+};
+
+struct LaunchFailureMsg {
+    int stage = 0; // 1 = chdir, 2 = execvp
+    int err = 0;
 };
 
 void set_nonblocking(int fd) noexcept {
@@ -92,7 +107,8 @@ void append_capped(std::string& dst, const char* data, size_t n, size_t cap, boo
 
 ProcessResult run_process(const std::vector<std::string>& argv,
                           const std::vector<std::pair<std::string, std::string>>& env_overrides, int timeout_sec,
-                          bool capture_stderr, bool disable_aslr, const OutputCallback& on_stdout) {
+                          bool capture_stderr, bool disable_aslr, const OutputCallback& on_stdout,
+                          const std::string& working_directory) {
     if (argv.empty()) {
         throw std::runtime_error("run_process: empty argv");
     }
@@ -150,6 +166,14 @@ ProcessResult run_process(const std::vector<std::string>& argv,
         for (const auto& [k, v] : env_overrides) {
             setenv(k.c_str(), v.c_str(), 1);
         }
+        if (!working_directory.empty() && ::chdir(working_directory.c_str()) != 0) {
+            const LaunchFailureMsg msg{1, errno};
+            if (write(exec_pipe[1], &msg, sizeof(msg)) < 0) {
+                // Best-effort errno propagation; child immediately exits with 127.
+            }
+            close(exec_pipe[1]);
+            _exit(127);
+        }
 #ifdef __linux__
         if (disable_aslr) {
             const int cur = personality(0xffffffffUL);
@@ -169,8 +193,8 @@ ProcessResult run_process(const std::vector<std::string>& argv,
         cargv.push_back(nullptr);
 
         execvp(cargv[0], cargv.data());
-        const int err = errno;
-        if (write(exec_pipe[1], &err, sizeof(err)) < 0) {
+        const LaunchFailureMsg msg{2, errno};
+        if (write(exec_pipe[1], &msg, sizeof(msg)) < 0) {
             // Best-effort errno propagation; child immediately exits with 127.
         }
         close(exec_pipe[1]);
@@ -190,11 +214,18 @@ ProcessResult run_process(const std::vector<std::string>& argv,
     }
 
     ProcessResult result;
-    int child_exec_errno = 0;
-    const ssize_t er = read(exec_pipe[0], &child_exec_errno, sizeof(child_exec_errno));
+    LaunchFailureMsg fail_msg{};
+    const ssize_t er = read(exec_pipe[0], &fail_msg, sizeof(fail_msg));
     close(exec_pipe[0]);
-    if (er == static_cast<ssize_t>(sizeof(child_exec_errno)) && child_exec_errno != 0) {
+    if (er == static_cast<ssize_t>(sizeof(fail_msg)) && fail_msg.err != 0) {
         result.launch_failed = true;
+        result.launch_errno = fail_msg.err;
+        if (fail_msg.stage == 1) {
+            result.launch_error =
+                "chdir('" + working_directory + "') failed: " + std::string(std::strerror(fail_msg.err));
+        } else {
+            result.launch_error = "execvp('" + argv[0] + "') failed: " + std::string(std::strerror(fail_msg.err));
+        }
     }
 
     auto monotonic_ms = []() -> int64_t {

@@ -154,8 +154,14 @@ void walk_ast(const Json& node, const std::string& target_file, const std::strin
             if (const auto* inner = node.find("inner"); inner && inner->is_array()) {
                 for (const auto& child : inner->as_array()) {
                     const std::string ckind = get_string_or(child, "kind");
-                    if (ckind == "PackedAttr" || ckind == "MaxFieldAlignmentAttr") {
+                    if (ckind == "PackedAttr") {
                         st.is_packed = true;
+                    } else if (ckind == "MaxFieldAlignmentAttr") {
+                        // Only treat `#pragma pack(1)` as byte-packed; pack(4)/pack(8) still inserts alignment padding.
+                        const std::string align_val = extract_const_expr_value(child);
+                        if (align_val == "8") { // Clang stores MaxFieldAlignmentAttr in bits (8 bits == 1 byte)
+                            st.is_packed = true;
+                        }
                     } else if (ckind == "FieldDecl") {
                         FieldIR fld;
                         fld.name = get_string_or(child, "name");

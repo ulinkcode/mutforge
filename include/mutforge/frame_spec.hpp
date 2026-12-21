@@ -154,19 +154,46 @@ struct SerializeResult {
     std::vector<std::pair<size_t, size_t>> field_spans; // [offset, size) per field
 };
 
+struct InspectedField {
+    std::string name;
+    std::string kind;
+    size_t offset = 0;
+    size_t size = 0;
+    std::string raw_hex;
+    std::string summary;
+    bool matches_repaired = true;
+    std::string repaired_hex;
+    std::vector<InspectedField> children;
+};
+
+struct FrameInspectReport {
+    bool parsed = false;
+    bool strict_valid = false;
+    std::string error;
+    std::string spec_name;
+    size_t input_bytes = 0;
+    std::vector<InspectedField> fields;
+
+    [[nodiscard]] Json to_json() const;
+};
+
 // Resolve active switch branch for discriminator value `disc_val`.
 // Returns {case_idx, branch_spec_ptr} where case_idx is >=0 (case), -1 (default), or -2 (none).
 [[nodiscard]] std::pair<int, const FrameSpec*> resolve_switch_branch(const FieldSpec& f, uint64_t disc_val) noexcept;
 
 [[nodiscard]] size_t min_encoded_size(const FrameSpec& spec) noexcept;
 
-// Permissive wire parser used inside the mutator hot path (does not reject out-of-range values or bad checksums).
+// Permissive wire parser (does not reject out-of-range values or bad checksums).
+// On failure, `out` is left unmodified.
 [[nodiscard]] bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameInstance& out);
 
 // Strict sample validator: verifies wire parsing, all field min/max/enum/tag/length constraints, and exact round-trip
 // equality against auto-repaired length_of and checksum values.
 [[nodiscard]] bool validate_sample_strict(const FrameSpec& spec, std::span<const uint8_t> input,
                                           std::string* reason = nullptr);
+
+// Decode a binary sample field-by-field and compare against auto-repaired lengths/checksums for debugging specs.
+[[nodiscard]] FrameInspectReport inspect_frame(const FrameSpec& spec, std::span<const uint8_t> input);
 
 [[nodiscard]] SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst,
                                               bool auto_repair = true);

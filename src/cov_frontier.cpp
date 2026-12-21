@@ -12,8 +12,8 @@ namespace mutforge {
 
 namespace {
 
-std::vector<std::string> load_file_lines(const std::string& path,
-                                         std::unordered_map<std::string, std::vector<std::string>>& cache) {
+const std::vector<std::string>& load_file_lines(const std::string& path,
+                                                std::unordered_map<std::string, std::vector<std::string>>& cache) {
     auto it = cache.find(path);
     if (it != cache.end()) {
         return it->second;
@@ -29,8 +29,7 @@ std::vector<std::string> load_file_lines(const std::string& path,
             lines.push_back(std::move(line));
         }
     }
-    cache[path] = lines;
-    return lines;
+    return cache.emplace(path, std::move(lines)).first->second;
 }
 
 std::string build_snippet(const std::vector<std::string>& lines, uint64_t target_line, size_t ctx) {
@@ -172,7 +171,7 @@ FrontierReport analyze_llvm_cov_json(const Json& cov_json, const FrontierOptions
     }
 
     for (auto& fb : report.branches) {
-        const auto lines = load_file_lines(fb.file, file_cache);
+        const auto& lines = load_file_lines(fb.file, file_cache);
         fb.snippet = build_snippet(lines, fb.line_start, opts.context_lines);
     }
 
@@ -183,8 +182,11 @@ FrontierReport analyze_profdata(const std::string& binary_path, const std::strin
                                 const FrontierOptions& opts) {
     const char* env_cov = std::getenv("MUTFORGE_LLVM_COV");
     const std::string llvm_cov_bin = (env_cov && *env_cov) ? std::string(env_cov) : std::string("llvm-cov");
+    // Drop per-function & macro expansion arrays that we don't consume, dramatically shrinking JSON output on large
+    // binaries.
     auto proc = run_process(
-        {llvm_cov_bin, "export", "-skip-expansions", binary_path, "-instr-profile=" + profdata_path}, {}, 60, false);
+        {llvm_cov_bin, "export", "-skip-expansions", "-skip-functions", binary_path, "-instr-profile=" + profdata_path},
+        {}, 60, false);
     if (proc.exit_code != 0) {
         std::string msg = llvm_cov_bin + " export failed with exit code " + std::to_string(proc.exit_code);
         if (!proc.stderr_output.empty()) {

@@ -245,6 +245,28 @@ CrashReport parse_sanitizer_output(std::string_view log, int exit_code, int term
             const size_t sp = rest.find(' ');
             report.error_kind = (sp == std::string::npos) ? rest : rest.substr(0, sp);
             excerpt_lines.push_back(line);
+        } else if (line.find("ERROR: MemorySanitizer:") != std::string::npos) {
+            has_sanitizer_error = true;
+            report.sanitizer = "MemorySanitizer";
+            const size_t pos = line.find("MemorySanitizer:");
+            std::string rest = trim(line.substr(pos + 16));
+            const size_t sp = rest.find(' ');
+            report.error_kind = (sp == std::string::npos) ? rest : rest.substr(0, sp);
+            excerpt_lines.push_back(line);
+        } else if (line.find("WARNING: ThreadSanitizer:") != std::string::npos) {
+            has_sanitizer_error = true;
+            report.sanitizer = "ThreadSanitizer";
+            const size_t pos = line.find("ThreadSanitizer:");
+            std::string rest = trim(line.substr(pos + 16));
+            const size_t lp = rest.find('(');
+            report.error_kind = trim((lp == std::string::npos) ? rest : rest.substr(0, lp));
+            excerpt_lines.push_back(line);
+        } else if (line.find("ERROR: LeakSanitizer:") != std::string::npos) {
+            has_sanitizer_error = true;
+            report.sanitizer = "LeakSanitizer";
+            const size_t pos = line.find("LeakSanitizer:");
+            report.error_kind = trim(line.substr(pos + 14));
+            excerpt_lines.push_back(line);
         } else if (line.find("ERROR: libFuzzer:") != std::string::npos) {
             has_sanitizer_error = true;
             if (report.sanitizer.empty())
@@ -329,27 +351,34 @@ CrashReport parse_sanitizer_output(std::string_view log, int exit_code, int term
     return report;
 }
 
-CrashReport prove_crash(const std::string& binary_path, const std::string& input_path, int timeout_sec) {
+CrashReport prove_crash(const std::string& binary_path, const std::string& input_path, int timeout_sec,
+                        const std::string& working_directory) {
     if (!std::filesystem::exists(binary_path)) {
         return parse_sanitizer_output("", 127, 0, false, true);
     }
-    auto proc = run_process({binary_path, input_path},
+    const std::string abs_bin = std::filesystem::absolute(binary_path).lexically_normal().string();
+    const std::string abs_in = std::filesystem::absolute(input_path).lexically_normal().string();
+    auto proc = run_process({abs_bin, abs_in},
                             {{"ASAN_OPTIONS", "detect_leaks=0:symbolize=1:abort_on_error=0"},
                              {"UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1"}},
-                            timeout_sec, true, true);
+                            timeout_sec, true, true, {}, working_directory);
     return parse_sanitizer_output(proc.output, proc.exit_code, proc.term_signal, proc.timed_out, proc.launch_failed);
 }
 
 bool minimize_crash_input(const std::string& binary_path, const std::string& input_path, const std::string& out_path,
-                          int timeout_sec) {
-    auto proc = run_process({binary_path, "-minimize_crash=1",
-                             "-max_total_time=" + std::to_string(std::max(3, timeout_sec - 2)),
-                             "-exact_artifact_path=" + out_path, input_path},
-                            {{"ASAN_OPTIONS", "detect_leaks=0:symbolize=0:abort_on_error=0"}}, timeout_sec, true, true);
+                          int timeout_sec, const std::string& working_directory) {
+    const std::string abs_bin = std::filesystem::absolute(binary_path).lexically_normal().string();
+    const std::string abs_in = std::filesystem::absolute(input_path).lexically_normal().string();
+    const std::string abs_out = std::filesystem::absolute(out_path).lexically_normal().string();
+    auto proc =
+        run_process({abs_bin, "-minimize_crash=1", "-max_total_time=" + std::to_string(std::max(3, timeout_sec - 2)),
+                     "-exact_artifact_path=" + abs_out, abs_in},
+                    {{"ASAN_OPTIONS", "detect_leaks=0:symbolize=0:abort_on_error=0"}}, timeout_sec, true, true, {},
+                    working_directory);
     if (proc.launch_failed) {
         return false;
     }
-    return std::filesystem::exists(out_path) && std::filesystem::file_size(out_path) > 0;
+    return std::filesystem::exists(abs_out) && std::filesystem::file_size(abs_out) > 0;
 }
 
 void emit_c_reproducer(const std::string& poc_path, const std::string& out_c_path, const std::string& target_fn) {
@@ -401,14 +430,14 @@ void emit_c_reproducer(const std::string& poc_path, const std::string& out_c_pat
 }
 
 PatchVerifyResult verify_patch(const std::string& before_bin, const std::string& after_bin, const std::string& poc_path,
-                               int timeout_sec) {
+                               int timeout_sec, const std::string& working_directory) {
     PatchVerifyResult res;
-    res.before = prove_crash(before_bin, poc_path, timeout_sec);
+    res.before = prove_crash(before_bin, poc_path, timeout_sec, working_directory);
     if (!res.before.crashed) {
         res.status = PatchStatus::NoReproBefore;
         return res;
     }
-    res.after = prove_crash(after_bin, poc_path, timeout_sec);
+    res.after = prove_crash(after_bin, poc_path, timeout_sec, working_directory);
     if (res.after.crashed) {
         res.status = PatchStatus::StillCrashes;
     } else if (res.after.outcome == CrashOutcome::CleanExit) {
