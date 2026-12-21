@@ -399,6 +399,12 @@ def main() -> int:
             "(d / 'fuzzer_stats').write_text('execs_done : 4200\\nexecs_per_sec : 2100.0\\nbitmap_cvg : 18.50%\\n', encoding='utf-8')\n"
             "assert os.environ.get('AFL_CUSTOM_MUTATOR_LIBRARY'), 'missing AFL_CUSTOM_MUTATOR_LIBRARY'\n"
             "assert os.environ.get('MUTFORGE_SPEC'), 'missing MUTFORGE_SPEC'\n"
+            "if os.environ.get('MUTFORGE_STUB_CAPTURE'):\n"
+            "    Path(os.environ['MUTFORGE_STUB_CAPTURE']).write_text(json.dumps({\n"
+            "        'argv': args,\n"
+            "        'autoresume': os.environ.get('AFL_AUTORESUME'),\n"
+            "        'afl_only': os.environ.get('AFL_CUSTOM_MUTATOR_ONLY'),\n"
+            "    }), encoding='utf-8')\n"
             "if os.environ.get('MUTFORGE_STUB_NO_HS') != '1':\n"
             "    spec_p = Path(os.environ['MUTFORGE_SPEC'])\n"
             "    spec_doc = json.loads(spec_p.read_text(encoding='utf-8'))\n"
@@ -428,6 +434,10 @@ def main() -> int:
                 "--spec",
                 demo_spec,
                 "--afl-only",
+                "--target-arg",
+                "--in",
+                "--target-arg",
+                "@@",
                 "--time",
                 "1",
                 "--out",
@@ -441,6 +451,60 @@ def main() -> int:
         assert afl_ok_rep["engine"] == "aflpp" and afl_ok_rep["runtime_verified"] is True, afl_ok_rep
         assert afl_ok_rep["total_runs"] == 4200 and afl_ok_rep["initial_seeds"] == 8, afl_ok_rep
         assert abs(afl_ok_rep["bitmap_cvg_percent"] - 18.5) < 0.01, afl_ok_rep
+
+        # Round 1: AFL++ --resume restores afl_only and target_args, passes -i - and AFL_AUTORESUME=1.
+        afl_cap = tmp / "afl_resume_cap.json"
+        afl_resume_env = afl_env.copy()
+        afl_resume_env["MUTFORGE_STUB_CAPTURE"] = str(afl_cap)
+        afl_res = run_cli(
+            [mutforge, "fuzz", "--resume", "--out", str(afl_ok_out), "--time", "1"],
+            caller,
+            env=afl_resume_env,
+        )
+        assert afl_res.returncode == 0, afl_res.stderr + afl_res.stdout
+        cap = json.loads(afl_cap.read_text(encoding="utf-8"))
+        assert cap["autoresume"] == "1" and cap["afl_only"] == "1", cap
+        assert cap["argv"][cap["argv"].index("-i") + 1] == "-", cap
+        dd = cap["argv"].index("--")
+        assert cap["argv"][dd + 2 :] == ["--in", "@@"], cap
+
+        # Changing --target-arg or --engine on AFL++ --resume must fail with --resume mismatch.
+        afl_arg_drift = run_cli(
+            [mutforge, "fuzz", "--resume", "--out", str(afl_ok_out), "--target-arg", "@@", "--time", "1"],
+            caller,
+            env=afl_env,
+        )
+        assert afl_arg_drift.returncode != 0 and "--resume mismatch" in afl_arg_drift.stderr, afl_arg_drift.stderr
+        afl_eng_drift = run_cli(
+            [mutforge, "fuzz", "--resume", "--out", str(afl_ok_out), "--engine", "libfuzzer", "--time", "1"],
+            caller,
+            env=afl_env,
+        )
+        assert afl_eng_drift.returncode != 0 and "--resume mismatch" in afl_eng_drift.stderr, afl_eng_drift.stderr
+
+        # Round 1: malformed MUTFORGE_DICT propagated via --dict must fail closed during LibFuzzer preflight.
+        bad_dict = tmp / "bad.dict"
+        bad_dict.write_text('not_a_quoted_entry\n', encoding="utf-8")
+        bad_dict_out = tmp / "bad_dict_run"
+        bad_dict_run = run_cli(
+            [
+                mutforge,
+                "fuzz",
+                mutforge_fuzzer,
+                "--spec",
+                demo_spec,
+                "--dict",
+                str(bad_dict),
+                "--time",
+                "1",
+                "--out",
+                str(bad_dict_out),
+            ],
+            caller,
+        )
+        assert bad_dict_run.returncode != 0, bad_dict_run.stdout
+        bad_dict_rep = json.loads(bad_dict_run.stdout)
+        assert bad_dict_rep["stop_reason"] == "runtime_error", bad_dict_rep
 
         # Missing handshake under --engine aflpp MUST fail closed with runtime_not_loaded.
         afl_bad_env = afl_env.copy()

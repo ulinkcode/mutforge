@@ -123,6 +123,7 @@ int cmd_fuzz(const std::vector<std::string>& args) {
             opt.extra_fuzzer_args.push_back(require_value(args, i, "--fuzzer-arg"));
         } else if (args[i] == "--afl-only") {
             opt.afl_only = true;
+            opt.afl_only_explicit = true;
         } else if (args[i] == "--target-arg") {
             opt.target_args.push_back(require_value(args, i, "--target-arg"));
         } else if (args[i] == "--target-cwd") {
@@ -319,7 +320,8 @@ int cmd_bench(const std::vector<std::string>& args) {
         if (!preflight_runtime_handshake(
                 fs::absolute(mf_bin).lexically_normal().string(), fs::absolute(spec_path).lexically_normal().string(),
                 mf_spec_sha256, mf_spec.name, fs::absolute(base_dir / ".mutforge_bench_preflight").lexically_normal(),
-                preflight_cwd, pre_reason, pre_err)) {
+                preflight_cwd, pre_reason, pre_err,
+                dict_path.empty() ? std::string() : fs::absolute(dict_path).lexically_normal().string())) {
             std::cerr << "bench preflight failed on mutforge engine (" << pre_reason << "): " << pre_err << "\n";
             return 1;
         }

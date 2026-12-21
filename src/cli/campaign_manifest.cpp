@@ -10,11 +10,14 @@ namespace mutforge::cli {
 
 namespace {
 
-Json current_mutator_env_json() {
+Json current_mutator_env_json(std::string_view engine) {
     Json m = Json::object();
     m["MUTFORGE_BAD_LENGTH_PCT"] = read_env_or("MUTFORGE_BAD_LENGTH_PCT", "3");
     m["MUTFORGE_BAD_CHECKSUM_PCT"] = read_env_or("MUTFORGE_BAD_CHECKSUM_PCT", "3");
     m["MUTFORGE_RAW_FALLBACK_PCT"] = read_env_or("MUTFORGE_RAW_FALLBACK_PCT", "5");
+    if (engine == "aflpp") {
+        m["MUTFORGE_AFL_HAVOC_PCT"] = read_env_or("MUTFORGE_AFL_HAVOC_PCT", "50");
+    }
     return m;
 }
 
@@ -279,10 +282,34 @@ ResolvedCampaign resolve_and_validate_campaign(const CampaignOptions& opt) {
         }
 
         const auto* prev_env = prev.find("mutator_env");
-        const Json cur_env = current_mutator_env_json();
+        const Json cur_env = current_mutator_env_json(rc.engine);
         if (!prev_env || !prev_env->is_object() || prev_env->dump() != cur_env.dump()) {
             throw std::runtime_error(
                 "--resume mismatch: mutator environment (MUTFORGE_*_PCT) changed since original run");
+        }
+
+        if (rc.engine == "aflpp") {
+            const auto* prev_afl_only = prev.find("afl_only");
+            const bool rec_afl_only = (prev_afl_only && prev_afl_only->is_bool()) ? prev_afl_only->as_bool() : false;
+            rc.afl_only = opt.afl_only_explicit ? opt.afl_only : rec_afl_only;
+            if (opt.afl_only_explicit && opt.afl_only != rec_afl_only) {
+                throw std::runtime_error("--resume mismatch: afl_only changed since original run");
+            }
+            std::vector<std::string> rec_target_args;
+            if (const auto* prev_targs = prev.find("target_args"); prev_targs && prev_targs->is_array()) {
+                for (const auto& item : prev_targs->as_array()) {
+                    if (item.is_string()) {
+                        rec_target_args.push_back(item.as_string());
+                    }
+                }
+            }
+            if (rec_target_args.empty()) {
+                rec_target_args.emplace_back("@@");
+            }
+            rc.target_args = opt.target_args.empty() ? rec_target_args : opt.target_args;
+            if (!opt.target_args.empty() && opt.target_args != rec_target_args) {
+                throw std::runtime_error("--resume mismatch: target_args changed since original run");
+            }
         }
 
         if (rec_extra != rc.canonical_extra_args) {
@@ -335,8 +362,12 @@ ResolvedCampaign resolve_and_validate_campaign(const CampaignOptions& opt) {
     rc.effective_jobs = norm.jobs;
     rc.configured_workers = norm.workers;
     rc.auto_seed_count = opt.auto_seed_count;
-    if (rc.engine == "aflpp" && rc.loaded_spec && rc.abs_input_corpus.empty() && !opt.auto_seed_explicit) {
-        rc.auto_seed_count = 8; // AFL++ requires a non-empty initial corpus directory.
+    if (rc.engine == "aflpp") {
+        rc.afl_only = opt.afl_only;
+        rc.target_args = opt.target_args.empty() ? std::vector<std::string>{"@@"} : opt.target_args;
+        if (rc.loaded_spec && rc.abs_input_corpus.empty() && !opt.auto_seed_explicit) {
+            rc.auto_seed_count = 8; // AFL++ requires a non-empty initial corpus directory.
+        }
     }
     rc.canonical_extra_args = std::move(norm.remaining_sorted);
 
@@ -391,7 +422,11 @@ Json build_run_manifest(const CampaignOptions& opt, const ResolvedCampaign& rc,
     j["target_cwd"] = opt.target_cwd;
     j["target_cwd_abs"] = rc.target_cwd_abs;
     j["job_logs_path_abs"] = (fs::absolute(opt.work_dir) / "job_logs").lexically_normal().string();
-    j["mutator_env"] = current_mutator_env_json();
+    j["mutator_env"] = current_mutator_env_json(rc.engine);
+    if (rc.engine == "aflpp") {
+        j["afl_only"] = rc.afl_only;
+        j["target_args"] = string_vec_to_json(rc.target_args);
+    }
     j["extra_fuzzer_args"] = string_vec_to_json(rc.canonical_extra_args);
     j["llvm_profdata"] = read_env_or("MUTFORGE_LLVM_PROFDATA", "llvm-profdata");
     j["llvm_cov"] = read_env_or("MUTFORGE_LLVM_COV", "llvm-cov");

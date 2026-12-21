@@ -238,16 +238,20 @@ bool verify_handshake_json(const fs::path& hs_path, const std::string& expected_
 bool preflight_runtime_handshake(const std::string& bin_path, const std::string& spec_path,
                                  const std::string& spec_sha256, const std::string& spec_name,
                                  const fs::path& probe_hs_path, const std::string& target_cwd, std::string& out_reason,
-                                 std::string& out_error) {
+                                 std::string& out_error, const std::string& dict_path) {
     std::error_code ec;
     fs::remove(probe_hs_path, ec);
     const std::string nonce = generate_nonce_hex();
-    auto probe = run_process({bin_path, "-runs=0"},
-                             {{"MUTFORGE_SPEC", spec_path},
-                              {"MUTFORGE_HANDSHAKE_FILE", probe_hs_path.string()},
-                              {"MUTFORGE_HANDSHAKE_NONCE", nonce},
-                              {"ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0"}},
-                             10, true, true, {}, target_cwd);
+    std::vector<std::pair<std::string, std::string>> probe_env = {
+        {"MUTFORGE_SPEC", spec_path},
+        {"MUTFORGE_HANDSHAKE_FILE", probe_hs_path.string()},
+        {"MUTFORGE_HANDSHAKE_NONCE", nonce},
+        {"ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0"},
+    };
+    if (!dict_path.empty()) {
+        probe_env.emplace_back("MUTFORGE_DICT", dict_path);
+    }
+    auto probe = run_process({bin_path, "-runs=0"}, probe_env, 10, true, true, {}, target_cwd);
     const bool ok = verify_handshake_json(probe_hs_path, nonce, spec_sha256, spec_name);
     fs::remove(probe_hs_path, ec);
     if (ok) {
@@ -438,7 +442,7 @@ CampaignStats run_aflpp_campaign(const CampaignOptions& opt, ResolvedCampaign& r
         if (!rc.abs_dict.empty()) {
             env.emplace_back("MUTFORGE_DICT", rc.abs_dict);
         }
-        if (opt.afl_only) {
+        if (rc.afl_only) {
             env.emplace_back("AFL_CUSTOM_MUTATOR_ONLY", "1");
         }
     }
@@ -458,10 +462,10 @@ CampaignStats run_aflpp_campaign(const CampaignOptions& opt, ResolvedCampaign& r
     }
     argv.push_back("--");
     argv.push_back(rc.abs_binary);
-    if (opt.target_args.empty()) {
+    if (rc.target_args.empty()) {
         argv.push_back("@@");
     } else {
-        for (const auto& a : opt.target_args) {
+        for (const auto& a : rc.target_args) {
             argv.push_back(a);
         }
     }
@@ -599,7 +603,7 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
         std::string pre_reason;
         std::string pre_err;
         if (!preflight_runtime_handshake(rc.abs_binary, rc.abs_spec, rc.spec_sha256, rc.loaded_spec->name,
-                                         abs_handshake_file, rc.target_cwd_abs, pre_reason, pre_err)) {
+                                         abs_handshake_file, rc.target_cwd_abs, pre_reason, pre_err, rc.abs_dict)) {
             stats.ok = false;
             stats.runtime_verified = false;
             stats.stop_reason = pre_reason;
@@ -654,6 +658,9 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
         env.emplace_back("MUTFORGE_SPEC", rc.abs_spec);
         env.emplace_back("MUTFORGE_HANDSHAKE_FILE", abs_handshake_file.string());
         env.emplace_back("MUTFORGE_HANDSHAKE_NONCE", campaign_nonce);
+        if (!rc.abs_dict.empty()) {
+            env.emplace_back("MUTFORGE_DICT", rc.abs_dict);
+        }
     }
 
     std::vector<std::string> argv = {

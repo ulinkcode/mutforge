@@ -23,6 +23,7 @@ struct CampaignOptions {
     bool jobs_explicit = false;
     bool workers_explicit = false;
     bool afl_only = false;
+    bool afl_only_explicit = false;
     std::vector<std::string> target_args; // AFL++ target args (default: {"@@"})
     fs::path work_dir;
     std::string target_cwd;
@@ -52,6 +53,8 @@ struct ResolvedCampaign {
     int effective_jobs = 1;
     int configured_workers = 0; // 0 = auto
     size_t auto_seed_count = 0;
+    bool afl_only = false;
+    std::vector<std::string> target_args;
     std::vector<std::string> canonical_extra_args; // sorted, excluding -jobs/-workers/-dict
     Json manifest;
 };
@@ -96,7 +99,7 @@ bool verify_handshake_json(const fs::path& hs_path, const std::string& expected_
 bool preflight_runtime_handshake(const std::string& bin_path, const std::string& spec_path,
                                  const std::string& spec_sha256, const std::string& spec_name,
                                  const fs::path& probe_hs_path, const std::string& target_cwd, std::string& out_reason,
-                                 std::string& out_error);
+                                 std::string& out_error, const std::string& dict_path = "");
 
 // Resolves paths, computes SHA-256 provenance, normalizes LibFuzzer args, and validates/restores `--resume` state.
 ResolvedCampaign resolve_and_validate_campaign(const CampaignOptions& opt);
