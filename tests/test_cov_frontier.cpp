@@ -84,4 +84,40 @@ MF_TEST(frontier_classifies_blocker_hints_and_literals) {
     MF_EXPECT_EQ(rep.branches[2].blocker_hint, std::string("length_or_bounds_check"));
 }
 
+MF_TEST(frontier_extracts_char_magic_runs_and_fourcc) {
+    const std::string tmp_src = "/tmp/mutforge_frontier_char_magic_test.c";
+    {
+        FILE* fp = std::fopen(tmp_src.c_str(), "w");
+        MF_EXPECT(fp != nullptr);
+        std::fputs("int parse(const unsigned char* buf, unsigned tag) {\n"
+                   "  if (buf[0] != 'M' || buf[1] != 'F' || buf[2] != 'P' || buf[3] != '1') return -1;\n"
+                   "  if (tag == 'PNG!') return -2;\n"
+                   "  return 0;\n"
+                   "}\n",
+                   fp);
+        std::fclose(fp);
+    }
+    Json cov = Json::parse(R"({
+      "data": [{
+        "files": [{
+          "filename": ")" + tmp_src +
+                           R"(",
+          "branches": [
+            [2, 7, 2, 70, 0, 900, 0, 0, 4],
+            [3, 7, 3, 22, 0, 400, 0, 0, 4]
+          ]
+        }]
+      }]
+    })");
+    auto rep = analyze_llvm_cov_json(cov);
+    std::remove(tmp_src.c_str());
+    MF_EXPECT_EQ(rep.branches.size(), size_t{2});
+    MF_EXPECT_EQ(rep.branches[0].blocker_hint, std::string("magic_or_string_cmp"));
+    MF_EXPECT_EQ(rep.branches[0].extracted_literals.size(), size_t{1});
+    MF_EXPECT_EQ(rep.branches[0].extracted_literals[0], std::string("MFP1"));
+    MF_EXPECT_EQ(rep.branches[1].blocker_hint, std::string("magic_or_string_cmp"));
+    MF_EXPECT_EQ(rep.branches[1].extracted_literals.size(), size_t{1});
+    MF_EXPECT_EQ(rep.branches[1].extracted_literals[0], std::string("PNG!"));
+}
+
 int main() { return mutforge::test::run_all(); }

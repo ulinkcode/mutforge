@@ -59,6 +59,29 @@ std::string to_lower_ascii(std::string_view sv) {
     return out;
 }
 
+int hex_digit_val(char c) noexcept {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+bool is_printable_ascii(std::string_view s) noexcept {
+    for (char ch : s) {
+        const auto b = static_cast<unsigned char>(ch);
+        if (b < 0x20U || b > 0x7EU) {
+            return false;
+        }
+    }
+    return !s.empty();
+}
+
 std::vector<std::string> extract_line_literals(std::string_view line) {
     std::vector<std::string> out;
     std::unordered_set<std::string> seen;
@@ -67,6 +90,13 @@ std::vector<std::string> extract_line_literals(std::string_view line) {
             out.push_back(std::move(s));
         }
     };
+    std::string char_run;
+    auto flush_char_run = [&]() {
+        if (char_run.size() >= 2 && char_run.size() <= 8) {
+            push(char_run);
+        }
+        char_run.clear();
+    };
     for (size_t i = 0; i < line.size(); ++i) {
         const char c = line[i];
         const char next = (i + 1 < line.size()) ? line[i + 1] : '\0';
@@ -74,6 +104,7 @@ std::vector<std::string> extract_line_literals(std::string_view line) {
             break;
         }
         if (c == '"') {
+            flush_char_run();
             std::string s;
             ++i;
             while (i < line.size() && line[i] != '"') {
@@ -87,6 +118,63 @@ std::vector<std::string> extract_line_literals(std::string_view line) {
             }
             continue;
         }
+        if (c == '\'') {
+            std::string decoded;
+            size_t j = i + 1;
+            bool closed = false;
+            while (j < line.size() && decoded.size() <= 8) {
+                if (line[j] == '\'') {
+                    closed = true;
+                    break;
+                }
+                if (line[j] == '\\' && j + 1 < line.size()) {
+                    ++j;
+                    const char esc = line[j];
+                    if (esc == 'n') {
+                        decoded.push_back('\n');
+                    } else if (esc == 'r') {
+                        decoded.push_back('\r');
+                    } else if (esc == 't') {
+                        decoded.push_back('\t');
+                    } else if (esc == '0') {
+                        decoded.push_back('\0');
+                    } else if (esc == '\\' || esc == '\'') {
+                        decoded.push_back(esc);
+                    } else if (esc == 'x' && j + 2 < line.size()) {
+                        const int hi = hex_digit_val(line[j + 1]);
+                        const int lo = hex_digit_val(line[j + 2]);
+                        if (hi >= 0 && lo >= 0) {
+                            decoded.push_back(static_cast<char>((hi << 4) | lo));
+                            j += 2;
+                        } else {
+                            decoded.push_back(esc);
+                        }
+                    } else {
+                        decoded.push_back(esc);
+                    }
+                } else {
+                    decoded.push_back(line[j]);
+                }
+                ++j;
+            }
+            if (closed && !decoded.empty()) {
+                if (decoded.size() >= 2 && decoded.size() <= 8 && is_printable_ascii(decoded)) {
+                    flush_char_run();
+                    push(std::move(decoded));
+                } else if (decoded.size() == 1 && is_printable_ascii(decoded)) {
+                    if (char_run.size() == 8) {
+                        flush_char_run();
+                    }
+                    char_run.push_back(decoded[0]);
+                } else {
+                    flush_char_run();
+                }
+                i = j;
+                continue;
+            }
+            flush_char_run();
+            continue;
+        }
         if (c == '0' && (next == 'x' || next == 'X')) {
             const bool prev_ident =
                 (i > 0 && (std::isalnum(static_cast<unsigned char>(line[i - 1])) || line[i - 1] == '_'));
@@ -96,12 +184,14 @@ std::vector<std::string> extract_line_literals(std::string_view line) {
                     ++j;
                 }
                 if (j > i + 2) {
+                    flush_char_run();
                     push(std::string(line.substr(i, j - i)));
                     i = j - 1;
                 }
             }
         }
     }
+    flush_char_run();
     return out;
 }
 
@@ -115,7 +205,9 @@ std::string classify_blocker_hint(std::string_view line) {
     if (low.find("memcmp") != std::string::npos || low.find("strcmp") != std::string::npos ||
         low.find("strncmp") != std::string::npos || low.find("magic") != std::string::npos ||
         low.find("sig") != std::string::npos || low.find("0x") != std::string::npos ||
-        low.find('"') != std::string::npos) {
+        low.find('"') != std::string::npos || low.find("== '") != std::string::npos ||
+        low.find("!= '") != std::string::npos || low.find("=='") != std::string::npos ||
+        low.find("!='") != std::string::npos) {
         return "magic_or_string_cmp";
     }
     if (low.find("len") != std::string::npos || low.find("size") != std::string::npos ||
@@ -287,6 +379,12 @@ FrontierReport analyze_profdata(const std::string& binary_path, const std::strin
     auto proc = run_process(
         {llvm_cov_bin, "export", "-skip-expansions", "-skip-functions", binary_path, "-instr-profile=" + profdata_path},
         {}, 60, false);
+    if (proc.launch_failed) {
+        throw std::runtime_error("failed to launch " + llvm_cov_bin + " (set MUTFORGE_LLVM_COV or check PATH)");
+    }
+    if (proc.timed_out) {
+        throw std::runtime_error(llvm_cov_bin + " export timed out after 60s");
+    }
     if (proc.exit_code != 0) {
         std::string msg = llvm_cov_bin + " export failed with exit code " + std::to_string(proc.exit_code);
         if (!proc.stderr_output.empty()) {
