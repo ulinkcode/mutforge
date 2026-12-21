@@ -19,6 +19,8 @@ CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
 cmake --build build -j"$(nproc)"
 setarch x86_64 -R ctest --test-dir build --output-on-failure
 setarch x86_64 -R python3 tests/test_schema_parity.py build/mutforge
+setarch x86_64 -R python3 tests/test_cli_contracts.py \
+  build/mutforge build/demo_fuzzer_plain build/demo_fuzzer_mutforge targets/demo_proto/demo_proto.spec.json
 setarch x86_64 -R python3 tests/test_mcp.py build/mutforge
 clang-format --dry-run --Werror include/mutforge/*.hpp src/*.cpp tests/*.cpp tests/*.hpp
 ```

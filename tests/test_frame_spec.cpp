@@ -125,6 +125,11 @@ MF_TEST(rejects_invalid_specs) {
     expect_throw(R"({"name":"","fields":[{"name":"a","type":"u8"}]})");
     // Non-string description
     expect_throw(R"({"name":"bad16","description":123,"fields":[{"name":"a","type":"u8"}]})");
+    // Non-string nested metadata must match the schema at every object level
+    expect_throw(
+        R"({"name":"bad17","fields":[{"name":"b","type":"bitfield","width":1,"parts":[{"name":"p","bits":8,"description":123}]}]})");
+    expect_throw(
+        R"({"name":"bad18","fields":[{"name":"d","type":"u8"},{"name":"s","type":"switch","discriminator":"d","cases":[{"when":1,"description":123,"fields":[]}]}]})");
 }
 
 MF_TEST(strict_sample_validation_rejects_bad_crc_enum_and_tags) {

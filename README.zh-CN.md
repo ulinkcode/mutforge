@@ -10,6 +10,17 @@
 
 MutForge 通过声明式 JSON（[FrameSpec 参考文档](docs/framespec.md)）描述二进制协议帧结构（`const_bytes`、`uint`、`bitfield`、`bytes`、`length_of`、`checksum`、`tlv_list`、`chunk_list`、`switch`），在 C++20 变异热路径中自动维护长度、位域与校验和（`crc32_ieee`、`crc16_modbus`、`adler32`、`sum16`、`inet_csum16`、`xor8`）。
 
+## 10 分钟快速路径：libmodbus
+
+只需 Docker，固定 Ubuntu、Clang/LLVM 与 `libmodbus v3.1.11` 提交，构建带 ASan、coverage 和 MutForge runtime 的靶标并完成一次 60 秒对比：
+
+```bash
+docker build -f benchmarks/libmodbus/Dockerfile -t mutforge-libmodbus .
+docker run --rm mutforge-libmodbus quickstart
+```
+
+正式证据使用 3 组相同随机种子、每组 5 分钟的配对实验；完整结果和复算命令见 [`benchmarks/evidence/libmodbus-v3.1.11/`](benchmarks/evidence/libmodbus-v3.1.11/README.md)。
+
 包含组件：
 - `mutforge_fuzzer_rt` — 静态库，导出 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`（`MUTFORGE_SPEC` 加载失败时进程启动即 fail-closed 退出，并写入供 `fuzz --spec` / `bench` 校验的运行时握手标记）
 - `libmutforge_afl.so` — AFL++ 自定义变异 C ABI 原型（`afl_custom_init` / `afl_custom_fuzz` / `afl_custom_post_process` / `afl_custom_deinit`；当前通过 `tests/test_afl_bridge.cpp` 做 `dlopen` ABI 单测，CI 未运行端到端 `afl-fuzz`）
@@ -87,7 +98,7 @@ afl-fuzz -i in/ -o out/ -- ./my_target @@
 
 ### CLI 基本流程（`demo_proto`）
 
-所有子命令均支持 `mutforge <command> --help`。`fuzz` 与 `bench` 默认在 `./mutforge_runs/` 下创建带时间戳的独立运行目录并写入 `run.json` 溯源清单；`--resume` 会核对目标二进制、spec 与变异环境变量哈希是否一致。`fuzz` 支持 `--dict`、`--jobs`、`--workers`、`--rss-limit-mb`、`--timeout-per-input` 及可重复的 `--fuzzer-arg` 透传；外部工具路径可通过 `MUTFORGE_CLANG`、`MUTFORGE_CLANGXX`、`MUTFORGE_LLVM_PROFDATA`、`MUTFORGE_LLVM_COV` 覆写。
+所有子命令均支持 `mutforge <command> --help`。`fuzz` 与 `bench` 默认在 `./mutforge_runs/` 下创建带时间戳的独立运行目录并写入 `run.json` 溯源清单；`--resume` 会核对目标二进制、spec、字典、初始 corpus、fuzzer 参数、jobs/workers、auto-seed、目标 cwd 与变异环境变量，并把每次执行追加到 `runs[]`。未显式设置 `--workers` 时 manifest 记录 `workers: 0, workers_mode: "auto"`；多 job 日志归档在本次运行目录的 `job_logs/` 中，执行次数取所有 job 日志之和。默认情况下单 job 继承调用者 cwd、multi-job 使用 `job_logs/`，`--target-cwd <dir>` 可为预检和正式运行指定同一个目标 cwd。`fuzz` 支持 `--dict`、`--jobs`、`--workers`、`--rss-limit-mb`、`--timeout-per-input` 及可重复的 `--fuzzer-arg` 透传；`bench --json` 输出带配置、双引擎原始指标、覆盖完整性和比较值的机器可读结果。外部工具路径可通过 `MUTFORGE_CLANG`、`MUTFORGE_CLANGXX`、`MUTFORGE_LLVM_PROFDATA`、`MUTFORGE_LLVM_COV` 覆写。
 
 ```bash
 ./build/mutforge bench \

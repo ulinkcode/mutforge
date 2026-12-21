@@ -291,7 +291,14 @@ def main() -> int:
             checks += 1
 
     # 10. Non-object JSON and malformed request types must return -32600 without crashing the server.
-    for raw_bad in ("[]", "null", "123", '{"jsonrpc":"2.0","id":77,"method":123}'):
+    for raw_bad in (
+        "[]",
+        "null",
+        "123",
+        '{"jsonrpc":"2.0","id":77,"method":123}',
+        '{"id":78,"method":"tools/list"}',
+        '{"jsonrpc":"2.0","id":true,"method":"tools/list"}',
+    ):
         proc.stdin.write(raw_bad + "\n")
         proc.stdin.flush()
         err_line = proc.stdout.readline()

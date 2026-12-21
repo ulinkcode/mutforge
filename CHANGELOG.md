@@ -9,7 +9,8 @@
 - `mutforge draft` CLI & `mutforge_draft_spec` MCP tool to scaffold editable FrameSpecs from C/C++ structs with Clang `packed`/padding/bitfield layout warnings.
 - `mutforge validate --sample <file>` strict sample validation checking all constraints, lengths, checksums, and exact round-trip equality.
 - Fast startup JSON runtime handshake (nonce + SHA-256 spec hash) verifying `mutforge_fuzzer_rt` activation before spending fuzzing budgets.
-- `run.json` SHA-256 provenance manifest (recording binary, spec, dictionary, initial corpus, `extra_fuzzer_args`, `jobs`/`workers`, and per-run history in `runs[]`) verified strictly by `--resume`; LibFuzzer passthrough flags (`--dict`, `--jobs`, `--workers`, `--rss-limit-mb`, `--timeout-per-input`, `--fuzzer-arg`) with multi-job wave-aware outer timeout; configurable toolchain paths (`MUTFORGE_CLANG`, `MUTFORGE_LLVM_PROFDATA`, `MUTFORGE_LLVM_COV`).
+- `run.json` SHA-256 provenance manifest (recording binary, spec, dictionary, input/initial corpus, auto-seed count, effective `extra_fuzzer_args`/`jobs`/`workers`, and per-run history in `runs[]`) verified strictly by `--resume`; LibFuzzer passthrough flags (`--dict`, `--jobs`, `--workers`, `--rss-limit-mb`, `--timeout-per-input`, `--fuzzer-arg`) with wave-aware outer timeout, isolated `job_logs/`, and summed per-job statistics; configurable toolchain paths (`MUTFORGE_CLANG`, `MUTFORGE_LLVM_PROFDATA`, `MUTFORGE_LLVM_COV`).
+- `bench --json` machine-readable v1 report, repeated paired libmodbus evidence runner, and a pinned Docker quickstart image.
 - Installable `mutforge::core` CMake target and installed MCP/Schema/example assets under `share/mutforge/`.
 
 ### Changed

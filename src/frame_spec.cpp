@@ -388,6 +388,9 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 check_allowed_keys(pj,
                                    {"name", "description", "bits", "const", "min", "max", "enum", "length_of", "bias"},
                                    "bitfield part '" + bp.name + "'");
+                if (const auto* desc = pj.find("description")) {
+                    (void)desc->as_string();
+                }
                 bp.bits = static_cast<size_t>(pj.at("bits").as_uint());
                 if (bp.bits == 0 || bp.bits > 64) {
                     throw std::runtime_error("bitfield part bits out of range (1..64): " + bp.name);
@@ -565,6 +568,9 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             for (const auto& cj : cases_arr) {
                 check_allowed_keys(cj, {"when", "fields", "description"},
                                    "switch case #" + std::to_string(cidx) + " on field '" + f.name + "'");
+                if (const auto* desc = cj.find("description")) {
+                    (void)desc->as_string();
+                }
                 SwitchCaseSpec sc;
                 const auto& wj = cj.at("when");
                 if (wj.is_array()) {

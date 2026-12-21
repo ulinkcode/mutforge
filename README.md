@@ -10,6 +10,17 @@ C++20 structure-aware mutator, coverage frontier analyzer, and crash prover for 
 
 MutForge loads a declarative JSON [FrameSpec](docs/framespec.md) (`const_bytes`, `uint`, `bitfield`, `bytes`, `length_of`, `checksum`, `tlv_list`, `chunk_list`, `switch`) and repairs lengths, bitfields, and checksums (`crc32_ieee`, `crc16_modbus`, `adler32`, `sum16`, `inet_csum16`, `xor8`) in native C++20 on every mutation.
 
+## Ten-minute quickstart: libmodbus
+
+Docker is the only host prerequisite. The image pins Ubuntu, Clang/LLVM, and the `libmodbus v3.1.11` commit, builds the ASan/coverage/MutForge targets, and runs a 60-second comparison:
+
+```bash
+docker build -f benchmarks/libmodbus/Dockerfile -t mutforge-libmodbus .
+docker run --rm mutforge-libmodbus quickstart
+```
+
+The formal evidence bundle uses three 5-minute paired runs with identical seeds; see [`benchmarks/evidence/libmodbus-v3.1.11/`](benchmarks/evidence/libmodbus-v3.1.11/README.md) for results and reproduction commands.
+
 Components:
 - `mutforge_fuzzer_rt` — static library exporting `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver` (fails closed at startup if `MUTFORGE_SPEC` cannot be loaded, and writes a runtime handshake marker verified by `fuzz --spec` and `bench`)
 - `libmutforge_afl.so` — AFL++ custom mutator C ABI prototype (`afl_custom_init`, `afl_custom_fuzz`, `afl_custom_post_process`, `afl_custom_deinit`; verified via `dlopen` ABI tests in `tests/test_afl_bridge.cpp`, end-to-end `afl-fuzz` is not run in CI)
@@ -87,7 +98,7 @@ afl-fuzz -i in/ -o out/ -- ./my_target @@
 
 ### CLI workflow (`demo_proto`)
 
-Run `mutforge <command> --help` for per-subcommand flags. `fuzz` and `bench` create fresh timestamped directories under `./mutforge_runs/` with a `run.json` provenance manifest; `--resume` verifies that binary, spec, and mutator environment match `run.json`. `fuzz` also supports `--dict`, `--jobs`, `--workers`, `--rss-limit-mb`, `--timeout-per-input`, and repeatable `--fuzzer-arg`. Override toolchain paths via `MUTFORGE_CLANG`, `MUTFORGE_CLANGXX`, `MUTFORGE_LLVM_PROFDATA`, and `MUTFORGE_LLVM_COV`.
+Run `mutforge <command> --help` for per-subcommand flags. `fuzz` and `bench` create fresh timestamped directories under `./mutforge_runs/` with a `run.json` provenance manifest; `--resume` verifies the target binary, spec, dictionary, input corpus, fuzzer arguments, effective jobs/workers, auto-seed count, target cwd, and mutator environment, then appends each invocation to `runs[]`. Without explicit `--workers`, manifests record `workers: 0, workers_mode: "auto"`; multi-job logs are archived under the run's `job_logs/` directory and totals are summed across every job. Single-job runs inherit the caller cwd by default, multi-job runs use `job_logs/`, and `--target-cwd <dir>` applies the same target cwd to pre-flight and the campaign. `fuzz` also supports `--dict`, `--jobs`, `--workers`, `--rss-limit-mb`, `--timeout-per-input`, and repeatable `--fuzzer-arg`; `bench --json` emits versioned configuration, raw per-engine metrics, coverage completeness, and comparison values. Override toolchain paths via `MUTFORGE_CLANG`, `MUTFORGE_CLANGXX`, `MUTFORGE_LLVM_PROFDATA`, and `MUTFORGE_LLVM_COV`.
 
 ```bash
 ./build/mutforge bench \

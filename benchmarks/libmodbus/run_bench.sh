@@ -8,6 +8,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BUILD_DIR="${1:-$REPO_ROOT/build}"
 DURATION="${2:-20}"
 WORK_DIR="${MUTFORGE_MODBUS_WORK:-/tmp/mutforge-libmodbus-bench}"
+LIBMODBUS_COMMIT="5190e5e141780ae481f24be16d7b39a5f3ad8f8f"
 
 if [ ! -x "$BUILD_DIR/mutforge" ] || [ ! -f "$BUILD_DIR/libmutforge_fuzzer_rt.a" ]; then
   echo "Usage: $0 [mutforge_build_dir] [duration_sec]" >&2
@@ -17,6 +18,15 @@ fi
 mkdir -p "$WORK_DIR/gen"
 if [ ! -d "$WORK_DIR/libmodbus" ]; then
   git clone --depth 1 --branch v3.1.11 https://github.com/stephane/libmodbus.git "$WORK_DIR/libmodbus"
+fi
+ACTUAL_COMMIT="$(git -C "$WORK_DIR/libmodbus" rev-parse HEAD)"
+if [ "$ACTUAL_COMMIT" != "$LIBMODBUS_COMMIT" ]; then
+  echo "libmodbus commit mismatch: expected $LIBMODBUS_COMMIT, got $ACTUAL_COMMIT" >&2
+  exit 2
+fi
+if [ -n "$(git -C "$WORK_DIR/libmodbus" status --porcelain)" ]; then
+  echo "libmodbus checkout is dirty: $WORK_DIR/libmodbus" >&2
+  exit 2
 fi
 
 cat > "$WORK_DIR/gen/config.h" << 'EOF'
@@ -61,10 +71,16 @@ clang++ -std=c++20 $FFLAGS "$SCRIPT_DIR/fuzz_modbus.cpp" "$WORK_DIR/modbus.o" "$
   "$BUILD_DIR/libmutforge_fuzzer_rt.a" -Wl,-u,LLVMFuzzerCustomMutator -Wl,-u,LLVMFuzzerCustomCrossOver \
   -o "$WORK_DIR/modbus_fuzzer_mutforge"
 
+if [ "${MUTFORGE_BUILD_ONLY:-0}" = "1" ]; then
+  echo "Built libmodbus targets in $WORK_DIR"
+  exit 0
+fi
+
+BENCH_OUT="${MUTFORGE_BENCH_OUT:-$WORK_DIR/bench_$(date +%Y%m%d_%H%M%S)}"
 "$BUILD_DIR/mutforge" bench \
   --plain "$WORK_DIR/modbus_fuzzer_plain" \
   --mutforge "$WORK_DIR/modbus_fuzzer_mutforge" \
   --spec "$REPO_ROOT/examples/modbus_rtu.spec.json" \
   --filter "modbus.c" \
   --time "$DURATION" \
-  --out "$WORK_DIR/bench_$(date +%Y%m%d_%H%M%S)"
+  --out "$BENCH_OUT"

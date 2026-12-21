@@ -92,7 +92,8 @@ void append_capped(std::string& dst, const char* data, size_t n, size_t cap, boo
 
 ProcessResult run_process(const std::vector<std::string>& argv,
                           const std::vector<std::pair<std::string, std::string>>& env_overrides, int timeout_sec,
-                          bool capture_stderr, bool disable_aslr, const OutputCallback& on_stdout) {
+                          bool capture_stderr, bool disable_aslr, const OutputCallback& on_stdout,
+                          const std::string& working_directory) {
     if (argv.empty()) {
         throw std::runtime_error("run_process: empty argv");
     }
@@ -149,6 +150,14 @@ ProcessResult run_process(const std::vector<std::string>& argv,
 
         for (const auto& [k, v] : env_overrides) {
             setenv(k.c_str(), v.c_str(), 1);
+        }
+        if (!working_directory.empty() && ::chdir(working_directory.c_str()) != 0) {
+            const int err = errno;
+            if (write(exec_pipe[1], &err, sizeof(err)) < 0) {
+                // Best-effort errno propagation; child immediately exits with 127.
+            }
+            close(exec_pipe[1]);
+            _exit(127);
         }
 #ifdef __linux__
         if (disable_aslr) {

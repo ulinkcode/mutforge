@@ -178,7 +178,7 @@ class StdinQueue:
                 self.protocol_errors.append((-32600, "Invalid Request: expected JSON object"))
                 continue
             method = msg.get("method")
-            if method == "notifications/cancelled":
+            if msg.get("jsonrpc") == "2.0" and method == "notifications/cancelled":
                 params = msg.get("params")
                 if isinstance(params, dict):
                     cid = params.get("requestId")
@@ -457,7 +457,13 @@ def dispatch_tool(
 
 def handle_message(msg: dict[str, Any], stdin_q: StdinQueue) -> dict[str, Any] | None:
     req_id = msg.get("id")
-    if req_id is not None and not isinstance(req_id, (str, int)):
+    if msg.get("jsonrpc") != "2.0":
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'"},
+        }
+    if req_id is not None and (isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
         return {
             "jsonrpc": "2.0",
             "id": None,

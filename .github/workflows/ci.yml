@@ -33,8 +33,10 @@ jobs:
 
       - name: Validate FrameSpecs, JSON Schema parity, and Python syntax
         run: |
-          python3 -m py_compile mcp/mutforge_mcp.py tests/test_mcp.py tests/test_schema_parity.py
+          python3 -m py_compile mcp/mutforge_mcp.py tests/test_mcp.py tests/test_schema_parity.py tests/test_cli_contracts.py
           setarch x86_64 -R python3 tests/test_schema_parity.py build/mutforge
+          setarch x86_64 -R python3 tests/test_cli_contracts.py \
+            build/mutforge build/demo_fuzzer_plain build/demo_fuzzer_mutforge targets/demo_proto/demo_proto.spec.json
 
       - name: Self-fuzz MutForge JSON and FrameSpec parsers (3s smoke)
         run: setarch x86_64 -R ./build/fuzz_mutforge_parsers -max_total_time=3 -max_len=512
@@ -138,3 +140,14 @@ jobs:
           cmake --build /tmp/mf_consumer/build
           /tmp/mf_consumer/build/consumer_rt
           /tmp/mf_consumer/build/consumer_core
+
+  docker-quickstart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build pinned libmodbus quickstart image
+        run: docker build -f benchmarks/libmodbus/Dockerfile -t mutforge-libmodbus .
+
+      - name: Run quickstart smoke
+        run: docker run --rm -e MUTFORGE_QUICKSTART_SECONDS=2 mutforge-libmodbus quickstart

@@ -25,6 +25,7 @@ using OutputCallback = std::function<void(std::string_view)>;
 [[nodiscard]] ProcessResult run_process(const std::vector<std::string>& argv,
                                         const std::vector<std::pair<std::string, std::string>>& env_overrides = {},
                                         int timeout_sec = 0, bool capture_stderr = true, bool disable_aslr = false,
-                                        const OutputCallback& on_stdout = {});
+                                        const OutputCallback& on_stdout = {},
+                                        const std::string& working_directory = "");
 
 } // namespace mutforge

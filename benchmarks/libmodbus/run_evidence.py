@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Run repeated paired libmodbus benchmarks and write an auditable evidence bundle."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def run_command(argv: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=900)
+
+
+def command_output(argv: list[str]) -> str:
+    proc = run_command(argv, cwd=Path.cwd())
+    return (proc.stdout + proc.stderr).strip()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def median(values: list[float]) -> float:
+    return float(statistics.median(values))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("build_dir", type=Path, help="MutForge build directory")
+    parser.add_argument("output_dir", type=Path, help="Evidence output directory")
+    parser.add_argument("--work-dir", type=Path, default=Path("/tmp/mutforge-libmodbus-evidence-work"))
+    parser.add_argument("--duration", type=int, default=300)
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--seed-base", type=int, default=1000)
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args()
+
+    if args.runs < 1 or args.duration < 1:
+        parser.error("--runs and --duration must be positive")
+
+    repo = Path(__file__).resolve().parents[2]
+    build_dir = args.build_dir.resolve()
+    output = args.output_dir.resolve()
+    work = args.work_dir.resolve()
+    mutforge = build_dir / "mutforge"
+
+    if output.exists() and any(output.iterdir()):
+        if not args.overwrite:
+            raise SystemExit(f"output directory is not empty: {output} (pass --overwrite to replace it)")
+        shutil.rmtree(output)
+    output.mkdir(parents=True, exist_ok=True)
+    work.mkdir(parents=True, exist_ok=True)
+
+    build_env = os.environ.copy()
+    build_env["MUTFORGE_MODBUS_WORK"] = str(work)
+    build_env["MUTFORGE_BUILD_ONLY"] = "1"
+    build = run_command([str(repo / "benchmarks/libmodbus/run_bench.sh"), str(build_dir), "0"], cwd=repo, env=build_env)
+    (output / "build.log").write_text(build.stdout + build.stderr, encoding="utf-8")
+    if build.returncode != 0:
+        print((build.stdout + build.stderr), file=sys.stderr)
+        return build.returncode
+
+    plain_bin = work / "modbus_fuzzer_plain"
+    mf_bin = work / "modbus_fuzzer_mutforge"
+    spec = repo / "examples/modbus_rtu.spec.json"
+    rows: list[dict[str, object]] = []
+    for index in range(args.runs):
+        seed = args.seed_base + index
+        run_dir = work / f"benchmark-run-{index + 1:02d}"
+        if run_dir.exists():
+            shutil.rmtree(run_dir)
+        argv = [
+            str(mutforge),
+            "bench",
+            "--plain",
+            str(plain_bin),
+            "--mutforge",
+            str(mf_bin),
+            "--spec",
+            str(spec),
+            "--filter",
+            "modbus.c",
+            "--time",
+            str(args.duration),
+            "--seed",
+            str(seed),
+            "--json",
+            "--require-complete-coverage",
+            "--out",
+            str(run_dir),
+        ]
+        proc = run_command(argv, cwd=repo)
+        (output / f"run-{index + 1:02d}.stderr.log").write_text(proc.stderr, encoding="utf-8")
+        (output / f"run-{index + 1:02d}.command.json").write_text(
+            json.dumps({"argv": argv, "cwd": str(repo), "seed": seed}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if proc.returncode != 0:
+            (output / f"run-{index + 1:02d}.failure.txt").write_text(proc.stderr + proc.stdout, encoding="utf-8")
+            print(f"run {index + 1} failed; see {output}", file=sys.stderr)
+            return 1
+        report = json.loads(proc.stdout)
+        (output / f"run-{index + 1:02d}.benchmark.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        plain = report["engines"]["plain_libfuzzer"]
+        mf = report["engines"]["mutforge"]
+        row = {
+            "run": index + 1,
+            "seed": seed,
+            "plain_branch_percent": plain["coverage"]["summary"]["branches_percent"],
+            "mutforge_branch_percent": mf["coverage"]["summary"]["branches_percent"],
+            "plain_line_percent": plain["coverage"]["summary"]["lines_percent"],
+            "mutforge_line_percent": mf["coverage"]["summary"]["lines_percent"],
+            "plain_execs_per_sec": plain["execs_per_sec"],
+            "mutforge_execs_per_sec": mf["execs_per_sec"],
+            "plain_unique_crashes": plain["unique_crashes"],
+            "mutforge_unique_crashes": mf["unique_crashes"],
+            "coverage_complete": plain["coverage_complete"] and mf["coverage_complete"],
+        }
+        rows.append(row)
+        print(
+            f"run {index + 1}/{args.runs} seed={seed}: "
+            f"plain={row['plain_branch_percent']:.2f}% mutforge={row['mutforge_branch_percent']:.2f}%"
+        )
+
+    plain_med = median([float(r["plain_branch_percent"]) for r in rows])
+    mf_med = median([float(r["mutforge_branch_percent"]) for r in rows])
+    delta = mf_med - plain_med
+    wins = sum(float(r["mutforge_branch_percent"]) > float(r["plain_branch_percent"]) for r in rows)
+    all_complete = all(bool(r["coverage_complete"]) for r in rows)
+    passed = all_complete and delta >= 5.0 and wins >= 2 and args.runs == 3
+
+    env_lines = Path("/etc/os-release").read_text(encoding="utf-8", errors="replace") if Path("/etc/os-release").exists() else ""
+    summary = {
+        "schema_version": 1,
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "target": {"name": "stephane/libmodbus", "tag": "v3.1.11", "commit": "5190e5e141780ae481f24be16d7b39a5f3ad8f8f"},
+        "duration_sec_per_engine": args.duration,
+        "runs_requested": args.runs,
+        "seeds": [args.seed_base + i for i in range(args.runs)],
+        "acceptance": {"required_branch_delta_pp": 5.0, "required_wins": 2, "all_coverage_complete": all_complete},
+        "medians": {
+            "plain_branch_percent": plain_med,
+            "mutforge_branch_percent": mf_med,
+            "branch_delta_pp": delta,
+            "mutforge_wins": wins,
+        },
+        "threshold_passed": passed,
+        "runs": rows,
+        "environment": {
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "processor": platform.processor(),
+            "cpu_count": os.cpu_count(),
+            "os_release": env_lines.strip(),
+            "clang": command_output(["clang", "--version"]),
+            "llvm_cov": command_output(["llvm-cov", "--version"]),
+            "llvm_profdata": command_output(["llvm-profdata", "--version"]),
+            "repo_head": command_output(["git", "-C", str(repo), "rev-parse", "HEAD"]),
+            "repo_status_tracked": command_output(
+                ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"]
+            ),
+            "spec_sha256": sha256_file(spec),
+            "plain_binary_sha256": sha256_file(plain_bin),
+            "mutforge_binary_sha256": sha256_file(mf_bin),
+        },
+    }
+    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    markdown = [
+        "# libmodbus v3.1.11 evidence bundle",
+        "",
+        f"Verdict: **{'PASS' if passed else 'NOT PASSED'}**",
+        "",
+        "| Run | Seed | Plain branches | MutForge branches | Delta pp | Complete |",
+        "| ---: | ---: | ---: | ---: | ---: | :--- |",
+    ]
+    for r in rows:
+        markdown.append(
+            f"| {r['run']} | {r['seed']} | {r['plain_branch_percent']:.2f}% | "
+            f"{r['mutforge_branch_percent']:.2f}% | "
+            f"{float(r['mutforge_branch_percent']) - float(r['plain_branch_percent']):+.2f} | "
+            f"{'yes' if r['coverage_complete'] else 'no'} |"
+        )
+    markdown += [
+        "",
+        f"Median delta: **{delta:+.2f} percentage points**; MutForge wins: **{wins}/{args.runs}**.",
+        "",
+        "Reproduce with the command recorded in each `run-XX.command.json` and `build.log`.",
+        "",
+    ]
+    (output / "README.md").write_text("\n".join(markdown), encoding="utf-8")
+    print(f"threshold_passed={passed} median_delta_pp={delta:+.2f} wins={wins}/{args.runs}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
