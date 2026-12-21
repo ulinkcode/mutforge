@@ -329,6 +329,7 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
         auto& val = out[i];
         val.uint_val = 0;
         val.preserve_raw_override = false;
+        const int prev_switch_case = val.switch_case_idx;
         val.switch_case_idx = -2;
 
         switch (f.kind) {
@@ -339,11 +340,6 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             if (!std::equal(f.const_bytes.begin(), f.const_bytes.end(), input.begin() + static_cast<ptrdiff_t>(pos))) {
                 return false;
             }
-            val.tlv_val.clear();
-            val.bit_parts.clear();
-            val.switch_values.clear();
-            val.repeat_values.clear();
-            val.struct_values.clear();
             reuse_assign_bytes(val.bytes_val, f.const_bytes.data(), f.const_bytes.size());
             pos += f.const_bytes.size();
             break;
@@ -354,23 +350,11 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             if (f.width > input.size() - pos) {
                 return false;
             }
-            val.bytes_val.clear();
-            val.tlv_val.clear();
-            val.bit_parts.clear();
-            val.switch_values.clear();
-            val.repeat_values.clear();
-            val.struct_values.clear();
             val.uint_val = read_uint(input, pos, f.width, f.endian);
             pos += f.width;
             break;
         }
         case FieldKind::LengthOf: {
-            val.bytes_val.clear();
-            val.tlv_val.clear();
-            val.bit_parts.clear();
-            val.switch_values.clear();
-            val.repeat_values.clear();
-            val.struct_values.clear();
             if (f.varint_encoding != VarIntEncoding::Fixed) {
                 uint64_t v = 0;
                 size_t used = 0;
@@ -394,12 +378,6 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             if (!decode_varint(input, pos, f.varint_encoding, v, used)) {
                 return false;
             }
-            val.bytes_val.clear();
-            val.tlv_val.clear();
-            val.bit_parts.clear();
-            val.switch_values.clear();
-            val.repeat_values.clear();
-            val.struct_values.clear();
             val.uint_val = v;
             pos += used;
             break;
@@ -427,11 +405,6 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             if (!f.length_field.empty() && term_pos + 1 != bound) {
                 return false;
             }
-            val.tlv_val.clear();
-            val.bit_parts.clear();
-            val.switch_values.clear();
-            val.repeat_values.clear();
-            val.struct_values.clear();
             reuse_assign_bytes(val.bytes_val, input.data() + pos, slen);
             pos = term_pos + 1;
             break;
@@ -442,11 +415,6 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             }
             const uint64_t raw = read_uint(input, pos, f.width, f.endian);
             val.uint_val = raw;
-            val.bytes_val.clear();
-            val.tlv_val.clear();
-            val.switch_values.clear();
-            val.repeat_values.clear();
-            val.struct_values.clear();
             val.bit_parts.resize(f.bit_parts.size());
             size_t shift = f.width * 8;
             for (size_t p = 0; p < f.bit_parts.size(); ++p) {
@@ -481,21 +449,11 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             if (len < f.min_len || len > f.max_len) {
                 return false;
             }
-            val.tlv_val.clear();
-            val.bit_parts.clear();
-            val.switch_values.clear();
-            val.repeat_values.clear();
-            val.struct_values.clear();
             reuse_assign_bytes(val.bytes_val, input.data() + pos, len);
             pos += len;
             break;
         }
         case FieldKind::TlvList: {
-            val.bytes_val.clear();
-            val.bit_parts.clear();
-            val.switch_values.clear();
-            val.repeat_values.clear();
-            val.struct_values.clear();
             size_t end = 0;
             if (!f.length_field.empty()) {
                 size_t len = 0;
@@ -540,11 +498,6 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             break;
         }
         case FieldKind::ChunkList: {
-            val.bytes_val.clear();
-            val.bit_parts.clear();
-            val.switch_values.clear();
-            val.repeat_values.clear();
-            val.struct_values.clear();
             size_t end = 0;
             if (!f.length_field.empty()) {
                 size_t len = 0;
@@ -599,11 +552,6 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             break;
         }
         case FieldKind::Switch: {
-            val.bytes_val.clear();
-            val.bit_parts.clear();
-            val.tlv_val.clear();
-            val.repeat_values.clear();
-            val.struct_values.clear();
             uint64_t disc_val = 0;
             int64_t unused_bias = 0;
             if (!read_scalar_compiled(plan, out, i, cf.switch_source_field, cf.switch_source_bit_part, disc_val,
@@ -625,6 +573,9 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             }
             const auto [case_idx, branch_plan] = resolve_compiled_switch(f, cf, disc_val);
             val.switch_case_idx = case_idx;
+            if (prev_switch_case != case_idx) {
+                val.switch_values.clear();
+            }
             if (!branch_plan) {
                 if (pos != end) {
                     return false;
@@ -639,11 +590,6 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             break;
         }
         case FieldKind::Struct: {
-            val.bytes_val.clear();
-            val.bit_parts.clear();
-            val.tlv_val.clear();
-            val.switch_values.clear();
-            val.repeat_values.clear();
             if (!cf.sub_plan) {
                 return false;
             }
@@ -666,11 +612,6 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             break;
         }
         case FieldKind::Repeat: {
-            val.bytes_val.clear();
-            val.bit_parts.clear();
-            val.tlv_val.clear();
-            val.switch_values.clear();
-            val.struct_values.clear();
             if (!cf.sub_plan) {
                 return false;
             }
@@ -938,100 +879,103 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
         return;
     }
 
-    // Pass 2: repair CountOf, LengthOf (reverse order for varint convergence), and BitField length_of/count_of parts.
-    const int max_passes = plan.has_varint_length_of ? 3 : 1;
-    for (int pass = 0; pass < max_passes; ++pass) {
-        bool width_changed = false;
-        for (size_t idx_rev = spec.fields.size(); idx_rev > 0; --idx_rev) {
-            const size_t i = idx_rev - 1;
-            const auto& f = spec.fields[i];
-            const auto& cf = plan.fields[i];
-            const auto& val = values[i];
-            if (val.preserve_raw_override) {
-                continue;
-            }
-            if (f.kind == FieldKind::CountOf) {
-                if (pass == 0 && cf.count_target_field >= 0) {
-                    const size_t tidx = static_cast<size_t>(cf.count_target_field);
-                    if (tidx < values.size() && tidx < spec.fields.size()) {
-                        const int64_t computed =
-                            f.length_bias + static_cast<int64_t>(count_field_items(values[tidx], spec.fields[tidx].kind));
+    // Pass 2: repair only pre-indexed CountOf, LengthOf, and BitField length_of/count_of fields.
+    if (!plan.pass2_fields.empty()) {
+        const int max_passes = plan.has_varint_length_of ? 3 : 1;
+        for (int pass = 0; pass < max_passes; ++pass) {
+            bool width_changed = false;
+            for (size_t idx_rev = plan.pass2_fields.size(); idx_rev > 0; --idx_rev) {
+                const size_t i = plan.pass2_fields[idx_rev - 1];
+                const auto& f = spec.fields[i];
+                const auto& cf = plan.fields[i];
+                const auto& val = values[i];
+                if (val.preserve_raw_override) {
+                    continue;
+                }
+                if (f.kind == FieldKind::CountOf) {
+                    if (pass == 0 && cf.count_target_field >= 0) {
+                        const size_t tidx = static_cast<size_t>(cf.count_target_field);
+                        if (tidx < values.size() && tidx < spec.fields.size()) {
+                            const int64_t computed =
+                                f.length_bias +
+                                static_cast<int64_t>(count_field_items(values[tidx], spec.fields[tidx].kind));
+                            const uint64_t clamped =
+                                computed < 0 ? 0 : (static_cast<uint64_t>(computed) & width_mask(f.width));
+                            write_uint(res.bytes, res.field_spans[i].first, clamped, f.width, f.endian);
+                        }
+                    }
+                } else if (f.kind == FieldKind::LengthOf) {
+                    int64_t computed = f.length_bias;
+                    if (f.targets.empty()) {
+                        const size_t after = res.field_spans[i].first + res.field_spans[i].second;
+                        computed += static_cast<int64_t>(res.bytes.size() - after);
+                    } else {
+                        for (size_t tidx : cf.length_targets) {
+                            computed += static_cast<int64_t>(res.field_spans[tidx].second);
+                        }
+                    }
+                    if (f.varint_encoding != VarIntEncoding::Fixed) {
+                        const uint64_t uval = computed < 0 ? 0 : static_cast<uint64_t>(computed);
+                        uint8_t encoded[10];
+                        const size_t new_w = encode_varint(uval, f.varint_encoding, encoded);
+                        const auto [off, old_w] = res.field_spans[i];
+                        if (new_w == old_w) {
+                            std::memcpy(res.bytes.data() + off, encoded, new_w);
+                        } else {
+                            res.bytes.erase(res.bytes.begin() + static_cast<ptrdiff_t>(off),
+                                            res.bytes.begin() + static_cast<ptrdiff_t>(off + old_w));
+                            res.bytes.insert(res.bytes.begin() + static_cast<ptrdiff_t>(off), encoded, encoded + new_w);
+                            const ptrdiff_t delta = static_cast<ptrdiff_t>(new_w) - static_cast<ptrdiff_t>(old_w);
+                            res.field_spans[i].second = new_w;
+                            for (size_t j = i + 1; j < res.field_spans.size(); ++j) {
+                                res.field_spans[j].first =
+                                    static_cast<size_t>(static_cast<ptrdiff_t>(res.field_spans[j].first) + delta);
+                            }
+                            width_changed = true;
+                        }
+                    } else {
                         const uint64_t clamped =
                             computed < 0 ? 0 : (static_cast<uint64_t>(computed) & width_mask(f.width));
                         write_uint(res.bytes, res.field_spans[i].first, clamped, f.width, f.endian);
                     }
-                }
-            } else if (f.kind == FieldKind::LengthOf) {
-                int64_t computed = f.length_bias;
-                if (f.targets.empty()) {
-                    const size_t after = res.field_spans[i].first + res.field_spans[i].second;
-                    computed += static_cast<int64_t>(res.bytes.size() - after);
                 } else {
-                    for (size_t tidx : cf.length_targets) {
-                        computed += static_cast<int64_t>(res.field_spans[tidx].second);
-                    }
-                }
-                if (f.varint_encoding != VarIntEncoding::Fixed) {
-                    const uint64_t uval = computed < 0 ? 0 : static_cast<uint64_t>(computed);
-                    uint8_t encoded[10];
-                    const size_t new_w = encode_varint(uval, f.varint_encoding, encoded);
-                    const auto [off, old_w] = res.field_spans[i];
-                    if (new_w == old_w) {
-                        std::memcpy(res.bytes.data() + off, encoded, new_w);
-                    } else {
-                        res.bytes.erase(res.bytes.begin() + static_cast<ptrdiff_t>(off),
-                                        res.bytes.begin() + static_cast<ptrdiff_t>(off + old_w));
-                        res.bytes.insert(res.bytes.begin() + static_cast<ptrdiff_t>(off), encoded, encoded + new_w);
-                        const ptrdiff_t delta = static_cast<ptrdiff_t>(new_w) - static_cast<ptrdiff_t>(old_w);
-                        res.field_spans[i].second = new_w;
-                        for (size_t j = i + 1; j < res.field_spans.size(); ++j) {
-                            res.field_spans[j].first =
-                                static_cast<size_t>(static_cast<ptrdiff_t>(res.field_spans[j].first) + delta);
+                    std::array<uint64_t, 64> parts_buf{};
+                    const size_t np = std::min<size_t>(f.bit_parts.size(), parts_buf.size());
+                    for (size_t p = 0; p < np; ++p) {
+                        const auto& bp = f.bit_parts[p];
+                        if (bp.has_const) {
+                            parts_buf[p] = bp.const_val;
+                        } else if (cf.bit_part_length_targets[p] >= 0) {
+                            const size_t tidx = static_cast<size_t>(cf.bit_part_length_targets[p]);
+                            const int64_t computed =
+                                bp.length_bias + static_cast<int64_t>(res.field_spans[tidx].second);
+                            parts_buf[p] = computed < 0 ? 0 : (static_cast<uint64_t>(computed) & bit_mask(bp.bits));
+                        } else if (cf.bit_part_count_targets[p] >= 0) {
+                            const size_t tidx = static_cast<size_t>(cf.bit_part_count_targets[p]);
+                            const int64_t computed =
+                                bp.length_bias +
+                                static_cast<int64_t>(count_field_items(values[tidx], spec.fields[tidx].kind));
+                            parts_buf[p] = computed < 0 ? 0 : (static_cast<uint64_t>(computed) & bit_mask(bp.bits));
+                        } else {
+                            parts_buf[p] = (p < val.bit_parts.size()) ? val.bit_parts[p] : 0;
                         }
-                        width_changed = true;
                     }
-                } else {
-                    const uint64_t clamped = computed < 0 ? 0 : (static_cast<uint64_t>(computed) & width_mask(f.width));
-                    write_uint(res.bytes, res.field_spans[i].first, clamped, f.width, f.endian);
+                    write_uint(res.bytes, res.field_spans[i].first,
+                               pack_bit_parts(f, std::span<const uint64_t>(parts_buf.data(), np)), f.width, f.endian);
                 }
-            } else if (f.kind == FieldKind::BitField && (cf.has_bit_length_parts || cf.has_bit_count_parts)) {
-                std::array<uint64_t, 64> parts_buf{};
-                const size_t np = std::min<size_t>(f.bit_parts.size(), parts_buf.size());
-                for (size_t p = 0; p < np; ++p) {
-                    const auto& bp = f.bit_parts[p];
-                    if (bp.has_const) {
-                        parts_buf[p] = bp.const_val;
-                    } else if (cf.bit_part_length_targets[p] >= 0) {
-                        const size_t tidx = static_cast<size_t>(cf.bit_part_length_targets[p]);
-                        const int64_t computed = bp.length_bias + static_cast<int64_t>(res.field_spans[tidx].second);
-                        parts_buf[p] = computed < 0 ? 0 : (static_cast<uint64_t>(computed) & bit_mask(bp.bits));
-                    } else if (cf.bit_part_count_targets[p] >= 0) {
-                        const size_t tidx = static_cast<size_t>(cf.bit_part_count_targets[p]);
-                        const int64_t computed =
-                            bp.length_bias + static_cast<int64_t>(count_field_items(values[tidx], spec.fields[tidx].kind));
-                        parts_buf[p] = computed < 0 ? 0 : (static_cast<uint64_t>(computed) & bit_mask(bp.bits));
-                    } else {
-                        parts_buf[p] = (p < val.bit_parts.size()) ? val.bit_parts[p] : 0;
-                    }
-                }
-                write_uint(res.bytes, res.field_spans[i].first,
-                           pack_bit_parts(f, std::span<const uint64_t>(parts_buf.data(), np)), f.width, f.endian);
             }
-        }
-        if (!width_changed) {
-            break;
+            if (!width_changed) {
+                break;
+            }
         }
     }
 
-    // Pass 3: repair Checksum fields using pre-resolved field ranges.
-    for (size_t i = 0; i < spec.fields.size(); ++i) {
+    // Pass 3: repair only pre-indexed Checksum fields.
+    for (size_t i : plan.pass3_checksum_fields) {
         const auto& f = spec.fields[i];
         const auto& cf = plan.fields[i];
         const auto& val = values[i];
-        if (f.kind != FieldKind::Checksum || val.preserve_raw_override) {
-            continue;
-        }
-        if (cf.checksum_start_idx < 0 || cf.checksum_end_idx < 0) {
+        if (val.preserve_raw_override || cf.checksum_start_idx < 0 || cf.checksum_end_idx < 0) {
             continue;
         }
         const size_t start_idx = static_cast<size_t>(cf.checksum_start_idx);

@@ -308,7 +308,8 @@ MF_TEST(v2_dns_mqtt_modbus_tcp_mutate_crossover_and_repair) {
     }
 
     // Verify fast StructureMutator::repair restores corrupted demo_proto CRC32 + length_of.
-    auto demo_spec = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/targets/demo_proto/demo_proto.spec.json");
+    auto demo_spec =
+        FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/targets/demo_proto/demo_proto.spec.json");
     StructureMutator demo_mut(demo_spec, cfg);
     auto sample = demo_mut.generate_bytes(42, demo_spec.max_frame_size);
     auto broken = sample;

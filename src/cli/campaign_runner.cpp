@@ -470,9 +470,8 @@ CampaignStats run_aflpp_campaign(const CampaignOptions& opt, ResolvedCampaign& r
     stats.hard_timeout_sec = hard_timeout_sec;
 
     const std::string run_started_utc = current_utc_iso8601();
-    std::cerr << "[mutforge] running AFL++ (" << afl_bin << ") on " << rc.abs_binary
-              << " (budget=" << opt.duration_sec << "s, initial_seeds=" << stats.initial_seeds
-              << ", out=" << opt.work_dir.string() << ")...\n";
+    std::cerr << "[mutforge] running AFL++ (" << afl_bin << ") on " << rc.abs_binary << " (budget=" << opt.duration_sec
+              << "s, initial_seeds=" << stats.initial_seeds << ", out=" << opt.work_dir.string() << ")...\n";
 
     const double t0 = monotonic_sec();
     auto proc = run_process(argv, env, hard_timeout_sec, true, true, {}, rc.target_cwd_abs);

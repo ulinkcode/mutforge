@@ -163,8 +163,7 @@ std::string make_readme(const std::string& proto) {
         << "5. Or run with AFL++:\n"
         << "     afl-clang-fast -DMUTFORGE_AFL_STANDALONE -fsanitize=address,undefined fuzz_" << proto
         << ".cpp -o fuzz_" << proto << "_afl\n"
-        << "     mutforge fuzz ./fuzz_" << proto << "_afl --engine aflpp --spec " << proto
-        << ".spec.json --time 30\n";
+        << "     mutforge fuzz ./fuzz_" << proto << "_afl --engine aflpp --spec " << proto << ".spec.json --time 30\n";
     return oss.str();
 }
 

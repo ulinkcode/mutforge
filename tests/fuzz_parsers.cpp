@@ -99,9 +99,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     // 2. Fuzz wire parse + repair + inspect + mutate + crossover across v1 and v2 specs.
     std::vector<uint8_t> repaired;
     std::vector<uint8_t> scratch(512);
-    const uint32_t seed = size >= 4 ? (static_cast<uint32_t>(data[0]) | (static_cast<uint32_t>(data[1]) << 8U) |
-                                       (static_cast<uint32_t>(data[2]) << 16U) | (static_cast<uint32_t>(data[3]) << 24U))
-                                    : static_cast<uint32_t>(size + 1);
+    const uint32_t seed = size >= 4
+                              ? (static_cast<uint32_t>(data[0]) | (static_cast<uint32_t>(data[1]) << 8U) |
+                                 (static_cast<uint32_t>(data[2]) << 16U) | (static_cast<uint32_t>(data[3]) << 24U))
+                              : static_cast<uint32_t>(size + 1);
     for (const auto* m : {&demo_tlv_mut(), &bitfield_chunk_mut(), &v2_stream_mut()}) {
         if (m->repair({data, size}, repaired)) {
             (void)mutforge::inspect_frame(m->spec(), {data, size});

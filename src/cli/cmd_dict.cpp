@@ -188,7 +188,8 @@ void scan_source_for_tokens(const std::string& src, std::vector<std::vector<uint
                         tok.push_back('\t');
                     } else if (e == '0') {
                         tok.push_back('\0');
-                    } else if (e == 'x' && i + 2 < src.size() && std::isxdigit(static_cast<unsigned char>(src[i + 1])) &&
+                    } else if (e == 'x' && i + 2 < src.size() &&
+                               std::isxdigit(static_cast<unsigned char>(src[i + 1])) &&
                                std::isxdigit(static_cast<unsigned char>(src[i + 2]))) {
                         auto nib = [](char h) -> uint8_t {
                             if (h >= '0' && h <= '9') {
@@ -235,8 +236,8 @@ void scan_source_for_tokens(const std::string& src, std::vector<std::vector<uint
 
         // Hex literal (0x...)
         if (c == '0' && (next == 'x' || next == 'X')) {
-            const bool prev_ident = (i > 0 && (std::isalnum(static_cast<unsigned char>(src[i - 1])) ||
-                                               src[i - 1] == '_'));
+            const bool prev_ident =
+                (i > 0 && (std::isalnum(static_cast<unsigned char>(src[i - 1])) || src[i - 1] == '_'));
             if (!prev_ident) {
                 size_t j = i + 2;
                 while (j < src.size() && std::isxdigit(static_cast<unsigned char>(src[j]))) {
@@ -270,8 +271,8 @@ int cmd_dict(const std::vector<std::string>& args) {
         } else if (args[i] == "--frontier") {
             frontier_path = require_value(args, i, "--frontier");
         } else if (args[i] == "--max-tokens") {
-            max_tokens = static_cast<size_t>(
-                parse_int_strict(require_value(args, i, "--max-tokens"), "--max-tokens", 1, 4096));
+            max_tokens =
+                static_cast<size_t>(parse_int_strict(require_value(args, i, "--max-tokens"), "--max-tokens", 1, 4096));
         } else if (!args[i].empty() && args[i][0] == '-') {
             throw CliUsageError("unknown option for dict: " + args[i]);
         } else {

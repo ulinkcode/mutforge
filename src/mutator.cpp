@@ -231,7 +231,8 @@ void mutate_cstring_vec(std::vector<uint8_t>& buf, const FieldSpec& f, const std
         const size_t pos = static_cast<size_t>(rng.uniform(buf.size() + 1));
         const size_t add = std::min(f.max_len - buf.size(), static_cast<size_t>(1 + rng.uniform(8)));
         for (size_t i = 0; i < add; ++i) {
-            buf.insert(buf.begin() + static_cast<ptrdiff_t>(pos + i), random_cstring_byte(f.charset, f.terminator, rng));
+            buf.insert(buf.begin() + static_cast<ptrdiff_t>(pos + i),
+                       random_cstring_byte(f.charset, f.terminator, rng));
         }
     } else if (action == 2 && buf.size() > f.min_len) {
         const size_t drop = static_cast<size_t>(1 + rng.uniform(buf.size() - f.min_len));
@@ -425,31 +426,11 @@ void sync_switch_values(const CompiledSpec& plan, std::vector<FieldValue>& value
             val.switch_values.clear();
         } else if (val.switch_case_idx != case_idx || val.switch_values.size() != branch_plan->spec.fields.size()) {
             val.switch_case_idx = case_idx;
+            val.switch_values.clear();
             generate_values_into(*branch_plan, val.switch_values, rng, false);
         } else {
             sync_switch_values(*branch_plan, val.switch_values, rng);
         }
-    }
-}
-
-void clear_unused_value_vectors(FieldValue& val, FieldKind keep) {
-    if (keep != FieldKind::ConstBytes && keep != FieldKind::Bytes && keep != FieldKind::CString) {
-        val.bytes_val.clear();
-    }
-    if (keep != FieldKind::BitField) {
-        val.bit_parts.clear();
-    }
-    if (keep != FieldKind::TlvList && keep != FieldKind::ChunkList) {
-        val.tlv_val.clear();
-    }
-    if (keep != FieldKind::Switch) {
-        val.switch_values.clear();
-    }
-    if (keep != FieldKind::Repeat) {
-        val.repeat_values.clear();
-    }
-    if (keep != FieldKind::Struct) {
-        val.struct_values.clear();
     }
 }
 
@@ -466,8 +447,8 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
         auto& val = values[i];
         val.uint_val = 0;
         val.preserve_raw_override = false;
+        const int prev_switch_case = val.switch_case_idx;
         val.switch_case_idx = -2;
-        clear_unused_value_vectors(val, f.kind);
 
         switch (f.kind) {
         case FieldKind::ConstBytes:
@@ -526,6 +507,9 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
             if (get_discriminator_val(plan, values, i, disc_val)) {
                 const auto [case_idx, branch_plan] = internal::resolve_compiled_switch(f, cf, disc_val);
                 val.switch_case_idx = case_idx;
+                if (prev_switch_case != case_idx) {
+                    val.switch_values.clear();
+                }
                 if (branch_plan) {
                     generate_values_into(*branch_plan, val.switch_values, rng, strict_valid);
                 } else {
@@ -681,10 +665,9 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
             const uint64_t picked = sc.when[static_cast<size_t>(rng.uniform(sc.when.size()))];
             if (set_discriminator_val(plan, values, fidx, picked)) {
                 val.switch_case_idx = static_cast<int>(cidx);
+                val.switch_values.clear();
                 if (const auto& bplan = cf.switch_case_plans[cidx]) {
                     generate_values_into(*bplan, val.switch_values, rng, false);
-                } else {
-                    val.switch_values.clear();
                 }
                 // Sibling switches sharing the same discriminator must be re-synced too!
                 return true;
@@ -855,12 +838,11 @@ void crossover_values(const CompiledSpec& plan, const std::vector<FieldValue>& a
         } else if (f.kind == FieldKind::Switch) {
             if (child[i].switch_case_idx == b[i].switch_case_idx &&
                 child[i].switch_values.size() == b[i].switch_values.size()) {
-                const auto [cidx, bplan] =
-                    internal::resolve_compiled_switch(f, cf, [&]() -> uint64_t {
-                        uint64_t d = 0;
-                        (void)get_discriminator_val(plan, child, i, d);
-                        return d;
-                    }());
+                const auto [cidx, bplan] = internal::resolve_compiled_switch(f, cf, [&]() -> uint64_t {
+                    uint64_t d = 0;
+                    (void)get_discriminator_val(plan, child, i, d);
+                    return d;
+                }());
                 (void)cidx;
                 if (bplan) {
                     std::vector<FieldValue> merged_sub;

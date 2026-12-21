@@ -123,8 +123,8 @@ bool check_values_constraints(const CompiledSpec& plan, std::span<const FieldVal
             break;
         case FieldKind::CString:
             if (val.bytes_val.size() < f.min_len || val.bytes_val.size() > f.max_len) {
-                reason = "cstring field '" + f.name + "' length " + std::to_string(val.bytes_val.size()) + " outside [" +
-                         std::to_string(f.min_len) + ", " + std::to_string(f.max_len) + "]";
+                reason = "cstring field '" + f.name + "' length " + std::to_string(val.bytes_val.size()) +
+                         " outside [" + std::to_string(f.min_len) + ", " + std::to_string(f.max_len) + "]";
                 return false;
             }
             for (uint8_t b : val.bytes_val) {
@@ -387,14 +387,13 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
                     item_info.size = item_sz;
                     item_info.raw_hex = bytes_to_hex(item_raw);
                     item_info.summary = std::to_string(item_sz) + " bytes";
-                    item_info.matches_repaired =
-                        (item_raw.size() == item_sz &&
-                         std::equal(item_raw.begin(), item_raw.end(), item_ser.bytes.begin()));
+                    item_info.matches_repaired = (item_raw.size() == item_sz &&
+                                                  std::equal(item_raw.begin(), item_raw.end(), item_ser.bytes.begin()));
                     if (!item_info.matches_repaired) {
                         item_info.repaired_hex = bytes_to_hex(item_ser.bytes);
                     }
-                    item_info.children = build_inspected_fields(*cf.sub_plan, item_vals, item_raw, item_ser,
-                                                                info.offset + cur_off, ws);
+                    item_info.children =
+                        build_inspected_fields(*cf.sub_plan, item_vals, item_raw, item_ser, info.offset + cur_off, ws);
                     info.children.push_back(std::move(item_info));
                     cur_off += item_sz;
                 }

@@ -112,6 +112,8 @@ struct CompiledSpec {
     std::vector<size_t> mutable_fields;
     std::vector<uint8_t> is_discriminator_field; // 1 if any Switch uses this field as discriminator
     std::vector<size_t> switch_fields;
+    std::vector<size_t> pass2_fields;          // CountOf, LengthOf, and BitField length_of/count_of (ascending order)
+    std::vector<size_t> pass3_checksum_fields; // Checksum fields (ascending order)
     bool has_varint_length_of = false;
 
     static std::shared_ptr<const CompiledSpec> compile(FrameSpec spec);

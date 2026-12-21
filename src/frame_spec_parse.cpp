@@ -208,8 +208,8 @@ ChunkChecksumScope parse_chunk_checksum_scope(std::string_view s) {
 }
 
 FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_fields,
-                                 const std::unordered_map<std::string, Json>* defs,
-                                 std::unordered_set<std::string>* ref_stack) {
+                                const std::unordered_map<std::string, Json>* defs,
+                                std::unordered_set<std::string>* ref_stack) {
     if (depth > kMaxNestDepth) {
         throw std::runtime_error("nesting depth exceeded (max " + std::to_string(kMaxNestDepth) + ")");
     }
@@ -490,10 +490,9 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 f.length_bias = b->as_int();
             }
         } else if (type == "cstring") {
-            check_allowed_keys(fj,
-                               {"name", "type", "description", "min_len", "max_len", "terminator", "charset",
-                                "length_field"},
-                               fctx);
+            check_allowed_keys(
+                fj, {"name", "type", "description", "min_len", "max_len", "terminator", "charset", "length_field"},
+                fctx);
             f.kind = FieldKind::CString;
             f.min_len = 0;
             f.max_len = 64;
@@ -722,8 +721,7 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             const bool has_inline = fj.contains("item_fields");
             const bool has_ref = fj.contains("item_ref");
             if (has_inline == has_ref) {
-                throw std::runtime_error("repeat field requires exactly one of 'item_fields' or 'item_ref': " +
-                                         f.name);
+                throw std::runtime_error("repeat field requires exactly one of 'item_fields' or 'item_ref': " + f.name);
             }
             Json sub_obj = Json::object();
             sub_obj["name"] = f.name + "_item";
@@ -735,8 +733,8 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             } else {
                 const std::string rname = fj.at("item_ref").as_string();
                 if (!active_defs || !active_defs->contains(rname)) {
-                    throw std::runtime_error("repeat 'item_ref' target '$defs." + rname + "' not found on field: " +
-                                             f.name);
+                    throw std::runtime_error("repeat 'item_ref' target '$defs." + rname +
+                                             "' not found on field: " + f.name);
                 }
                 if (!active_ref_stack->insert(rname).second) {
                     throw std::runtime_error("cyclic $defs reference detected: " + rname);
@@ -1186,6 +1184,13 @@ std::shared_ptr<const CompiledSpec> CompiledSpec::compile(FrameSpec spec_in) {
             if (!cf.mutable_bit_parts.empty()) {
                 plan->mutable_fields.push_back(i);
             }
+            if (cf.has_bit_length_parts || cf.has_bit_count_parts) {
+                plan->pass2_fields.push_back(i);
+            }
+        } else if (f.kind == FieldKind::LengthOf || f.kind == FieldKind::CountOf) {
+            plan->pass2_fields.push_back(i);
+        } else if (f.kind == FieldKind::Checksum) {
+            plan->pass3_checksum_fields.push_back(i);
         } else if (f.kind == FieldKind::UInt || f.kind == FieldKind::Bytes || f.kind == FieldKind::CString ||
                    f.kind == FieldKind::VarInt || f.kind == FieldKind::TlvList || f.kind == FieldKind::ChunkList ||
                    f.kind == FieldKind::Switch || f.kind == FieldKind::Repeat) {
