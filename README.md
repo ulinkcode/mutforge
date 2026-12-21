@@ -4,19 +4,29 @@
 
 English | [简体中文](README.zh-CN.md)
 
-C++20 structure-aware mutator, coverage frontier analyzer, and crash prover for LibFuzzer (with an AFL++ C ABI shared library and stdio MCP wrapper).
+Zero-dependency C++20 structure-aware mutator, coverage frontier analyzer, and crash prover for LibFuzzer (with an AFL++ C ABI shared library and stdio MCP server).
 
 ## Overview
 
 MutForge loads a declarative JSON [FrameSpec](docs/framespec.md) (`const_bytes`, `uint`, `bitfield`, `bytes`, `length_of`, `checksum`, `tlv_list`, `chunk_list`, `switch`) and repairs lengths, bitfields, and checksums (`crc32_ieee`, `crc16_modbus`, `adler32`, `sum16`, `inet_csum16`, `xor8`) in native C++20 on every mutation.
 
 Components:
-- `mutforge_fuzzer_rt` — static library exporting `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver` (fails closed at startup if `MUTFORGE_SPEC` cannot be loaded, and writes a runtime handshake marker verified by `fuzz --spec` and `bench`)
+- `mutforge::fuzzer_rt` — static library exporting `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver` (fails closed at startup if `MUTFORGE_SPEC` cannot be loaded, and writes a per-PID atomic handshake verified by `fuzz --spec` and `bench`)
+- `mutforge::core` / `mutforge::engine` — reusable C++20 SDK for FrameSpec parsing, wire serialization, mutation, `llvm-cov` frontier analysis, and ASan/UBSan/MSan/TSan/LSan/signal crash proving
 - `libmutforge_afl.so` — AFL++ custom mutator C ABI prototype (`afl_custom_init`, `afl_custom_fuzz`, `afl_custom_post_process`, `afl_custom_deinit`; verified via `dlopen` ABI tests in `tests/test_afl_bridge.cpp`, end-to-end `afl-fuzz` is not run in CI)
-- `mutforge` CLI — `extract` (Clang AST IR), `draft` (scaffold FrameSpec from a C/C++ struct with packed/padding/bitfield layout warnings), `validate` (strict schema + min-size + self-roundtrip + strict `--sample` verification), `seed` (validates every generated seed), `fuzz` (fail-closed, runtime handshake check, isolated run dirs), `frontier` (`llvm-cov`), `prove` (ASan/UBSan or fatal-signal triage, `-minimize_crash=1`, C reproducer harness), `verify-patch`, `bench` (identical initial corpus, runtime handshake + required coverage gate)
-- `mcp/mutforge_mcp.py` — stdlib-only stdio MCP server wrapping 7 CLI workflows, with streaming `notifications/progress` and `notifications/cancelled` support
+- `mutforge` CLI — `extract`, `draft`, `validate`, `inspect`, `seed`, `fuzz`, `frontier`, `prove`, `verify-patch`, `bench`
+- `mcp/mutforge_mcp.py` — stdlib-only stdio MCP server exposing 8 CLI workflows, with streaming `notifications/progress` and race-free `notifications/cancelled`
 
 No external C++ or Python dependencies. See [docs/framespec.md](docs/framespec.md), [docs/framespec.schema.json](docs/framespec.schema.json), and [docs/architecture.md](docs/architecture.md).
+
+## Quickstart (Docker)
+
+Run a reproducible 60-second A/B comparison (Plain LibFuzzer vs MutForge) on unmodified `stephane/libmodbus v3.1.11` with zero host toolchain setup:
+
+```bash
+docker build -f benchmarks/libmodbus/Dockerfile -t mutforge-libmodbus .
+docker run --rm mutforge-libmodbus
+```
 
 ## Supported Platforms
 
@@ -26,7 +36,7 @@ No external C++ or Python dependencies. See [docs/framespec.md](docs/framespec.m
 | Windows WSL2 (Linux) | Supported | Wrap ASan runs with `setarch x86_64 -R` if kernel ASLR conflicts with shadow memory |
 | Native Windows (MSVC/MinGW) | Unsupported | Process control and AFL bridge rely on POSIX `fork`, process groups, and `dlopen` |
 
-## Build
+## Build & Install
 
 Requires CMake 3.20+, Ninja, and Clang (for LibFuzzer demo targets, `extract`, and `draft`). Core CLI, unit tests, and `libmutforge_afl.so` also build with GCC 11+ (`-DMUTFORGE_BUILD_DEMO_FUZZERS=OFF`).
 
@@ -38,7 +48,7 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
-Install binary, C++ SDK (`mutforge::core`, `mutforge::fuzzer_rt`), `libmutforge_afl.so`, headers, MCP server, JSON Schema, and example specs:
+Install binary, C++ SDK (`mutforge::engine`, `mutforge::core`, `mutforge::fuzzer_rt`), `libmutforge_afl.so`, headers, MCP server, JSON Schema, and example specs:
 
 ```bash
 cmake --install build --prefix /usr/local
@@ -46,9 +56,9 @@ cmake --install build --prefix /usr/local
 
 ## Usage
 
-### Writing a FrameSpec
+### Authoring and Debugging a FrameSpec
 
-Start from a C/C++ header or source file to scaffold a draft, then edit magic constants, `length_of`, and `checksum` bindings (see [docs/framespec.md](docs/framespec.md)):
+Scaffold a skeleton from C/C++ source, validate it against real packet captures, and inspect field-by-field decoding:
 
 ```bash
 # Inspect Clang AST IR (functions, structs, enums)
@@ -57,14 +67,15 @@ Start from a C/C++ header or source file to scaffold a draft, then edit magic co
 # Scaffold an editable FrameSpec from a C struct
 ./build/mutforge draft targets/demo_proto/demo_proto.c --struct DemoFrameHeader -o my.spec.json
 
-# Generate a valid seed and strictly validate it (or pass real captured packets)
+# Generate a sample, validate constraints + checksums, and inspect every decoded field
 ./build/mutforge seed targets/demo_proto/demo_proto.spec.json -o /tmp/demo_seeds --count 1
 ./build/mutforge validate targets/demo_proto/demo_proto.spec.json --sample /tmp/demo_seeds/seed_00000.bin
+./build/mutforge inspect targets/demo_proto/demo_proto.spec.json /tmp/demo_seeds/seed_00000.bin
 ```
 
-### LibFuzzer
+### LibFuzzer Integration
 
-Link `mutforge::fuzzer_rt` (via `find_package(mutforge)` or `add_subdirectory`) without modifying `LLVMFuzzerTestOneInput`:
+Link `mutforge::fuzzer_rt` without modifying `LLVMFuzzerTestOneInput`:
 
 ```cmake
 find_package(mutforge REQUIRED)
@@ -75,7 +86,7 @@ target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
 MUTFORGE_SPEC=examples/png.spec.json ./my_fuzzer corpus/
 ```
 
-By default, the mutator intentionally injects a small rate of malformed frames to exercise parser error-handling paths: `MUTFORGE_BAD_LENGTH_PCT=3` (3% bad `length_of`), `MUTFORGE_BAD_CHECKSUM_PCT=3` (3% bad checksum), and `MUTFORGE_RAW_FALLBACK_PCT=5` (5% raw `LLVMFuzzerMutate` fallback). Set any of these environment variables to `0` if you want strictly valid repaired frames only.
+By default, the mutator injects a small rate of malformed frames to exercise error-handling paths: `MUTFORGE_BAD_LENGTH_PCT=3`, `MUTFORGE_BAD_CHECKSUM_PCT=3`, and `MUTFORGE_RAW_FALLBACK_PCT=5`. Set any of these environment variables to `0` for strictly repaired frames only.
 
 ### AFL++ (C ABI prototype)
 
@@ -85,9 +96,9 @@ MUTFORGE_SPEC=examples/png.spec.json \
 afl-fuzz -i in/ -o out/ -- ./my_target @@
 ```
 
-### CLI workflow (`demo_proto`)
+### CLI Workflow (`demo_proto`)
 
-Run `mutforge <command> --help` for per-subcommand flags. `fuzz` and `bench` create fresh timestamped directories under `./mutforge_runs/` with a `run.json` provenance manifest; `--resume` verifies that binary, spec, and mutator environment match `run.json`. `fuzz` also supports `--dict`, `--jobs`, `--workers`, `--rss-limit-mb`, `--timeout-per-input`, and repeatable `--fuzzer-arg`. Override toolchain paths via `MUTFORGE_CLANG`, `MUTFORGE_CLANGXX`, `MUTFORGE_LLVM_PROFDATA`, and `MUTFORGE_LLVM_COV`.
+Run `mutforge <command> --help` for per-subcommand flags. `fuzz` and `bench` write isolated timestamped directories under `./mutforge_runs/` with a SHA-256 `run.json` provenance manifest; resume a previous run directly via `mutforge fuzz --resume --out <run_dir> --time 60`. Toolchain binaries can be overridden with `MUTFORGE_CLANG`, `MUTFORGE_CLANGXX`, `MUTFORGE_LLVM_PROFDATA`, and `MUTFORGE_LLVM_COV`.
 
 ```bash
 ./build/mutforge bench \
@@ -102,18 +113,16 @@ Run `mutforge <command> --help` for per-subcommand flags. `fuzz` and `bench` cre
   --filter demo_proto.c --top 5
 
 CRASH=$(find ./bench_demo/mutforge/artifacts -type f | head -n 1)
-# Emits a C reproducer harness (link against the target implementation to compile)
 ./build/mutforge prove --binary ./build/demo_fuzzer_mutforge --crash "$CRASH" \
   --minimize min_poc.bin --emit-repro repro.c --target-fn demo_proto_parse
 
-# Requires a sanitizer/signal crash on --before and a clean exit (0) on --after
 ./build/mutforge verify-patch \
   --before ./build/demo_fuzzer_plain \
   --after ./build/demo_fuzzer_patched \
   --poc min_poc.bin
 ```
 
-### MCP server
+### MCP Server
 
 ```json
 {
@@ -129,11 +138,20 @@ CRASH=$(find ./bench_demo/mutforge/artifacts -type f | head -n 1)
 }
 ```
 
-Tools: `mutforge_extract_ir`, `mutforge_draft_spec`, `mutforge_validate_spec`, `mutforge_run_fuzz`, `mutforge_stuck_branches`, `mutforge_prove_crash`, `mutforge_verify_patch`.
+Tools: `mutforge_extract_ir`, `mutforge_draft_spec`, `mutforge_validate_spec`, `mutforge_inspect_sample`, `mutforge_run_fuzz`, `mutforge_stuck_branches`, `mutforge_prove_crash`, `mutforge_verify_patch`.
 
 ## Benchmarks
 
-Measured on Linux x86_64 (WSL2) with Clang 14 (`-fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping`). Both engines start from **0 initial seeds** (empty corpus) under identical time budgets.
+Measured on Linux x86_64 (WSL2) with Clang 14 (`-fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping`). Both engines start from **0 initial seeds** (empty corpus) under identical time budgets. Raw multi-run benchmark bundles are attached to GitHub Releases rather than committed to git.
+
+### `stephane/libmodbus` v3.1.11 (`modbus.c`, 3× 5-minute paired runs, identical seeds)
+
+Spec: [examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json). Reproduce: `python3 benchmarks/libmodbus/run_evidence.py ./build /tmp/modbus-evidence --duration 300 --runs 3` or `./benchmarks/libmodbus/run_bench.sh ./build 60`.
+
+| Engine | Median Branch Coverage | Wins (3 pairs) | Coverage Scope |
+| :--- | ---: | ---: | :--- |
+| Plain LibFuzzer | 21.5% | 0/3 | `campaign` (complete) |
+| **MutForge** | **28.2%** (+6.7 pp) | **3/3** | `campaign` (complete) |
 
 ### `randy408/libspng` v0.7.4 (`spng.c`, `SPNG_CRC_ERROR`, 30s)
 
@@ -142,25 +160,16 @@ Spec: [examples/png.spec.json](examples/png.spec.json). Reproduce: `./benchmarks
 | Engine | Elapsed (s) | Stop Reason | Execs | Branch Coverage | Line Coverage |
 | :--- | ---: | :--- | ---: | ---: | ---: |
 | Plain LibFuzzer | 31.0 | `time_budget` | 8,472,041 | 656/3,164 (20.7%) | 1,048/4,392 (23.9%) |
-| MutForge | 31.0 | `time_budget` | 1,724,600 | 913/3,164 (28.9%) | 1,364/4,392 (31.1%) |
-
-### `stephane/libmodbus` v3.1.11 (`modbus.c`, RTU `check_integrity` + `modbus_reply`, 20s)
-
-Spec: [examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json) (`switch` over function codes + `crc16_modbus`). Reproduce: `./benchmarks/libmodbus/run_bench.sh ./build 20`.
-
-| Engine | Elapsed (s) | Stop Reason | Execs | Branch Coverage | Line Coverage |
-| :--- | ---: | :--- | ---: | ---: | ---: |
-| Plain LibFuzzer | 21.0 | `time_budget` | 8,589,711 | 91/674 (13.5%) | 271/1,545 (17.5%) |
-| MutForge | 18.9 | `time_budget` | 1,094,180 | 188/674 (27.9%) | 526/1,545 (34.0%) |
+| **MutForge** | 31.0 | `time_budget` | 1,724,600 | **913/3,164 (28.9%)** | **1,364/4,392 (31.1%)** |
 
 ### `targets/demo_proto` — Crash Discovery (magic + length + CRC32 + stateful TLV, 15s budget)
 
-Note: LibFuzzer stops upon its first crash and ASan exits before flushing `.profraw`, so MutForge stopped early at `0.9s` (`crash_found`, `coverage_scope: corpus_only`). Coverage is marked `N/A (corpus_only)` in the A/B table rather than comparing an incomplete corpus replay against Plain's full 15s campaign (partial `corpus_only` replay on MutForge covered 69/74 branches and 95/103 lines before the crashing artifact).
+LibFuzzer stops upon its first crash and ASan exits before flushing `.profraw`, so coverage on the crashing side is marked `N/A (corpus_only)` rather than comparing an incomplete corpus replay against Plain's full 15s campaign.
 
 | Engine | Elapsed (s) | Stop Reason | Coverage Scope | Execs | Branch Coverage | Line Coverage | Unique Crashes |
 | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |
 | Plain LibFuzzer | 16.0 | `time_budget` | `campaign` | 11,959,481 | 27/74 (36.5%) | 40/103 (38.8%) | 0 |
-| MutForge | 0.9 | `crash_found` | `corpus_only` | 77,266 | N/A (`corpus_only`) | N/A (`corpus_only`) | 1 |
+| **MutForge** | **0.9** | `crash_found` | `corpus_only` | 77,266 | N/A (`corpus_only`) | N/A (`corpus_only`) | **1** |
 
 ### `obgm/libcoap` v4.3.5 (`coap_pdu.c`, UDP, no checksum, 20s)
 
@@ -171,7 +180,7 @@ Spec: [examples/coap.spec.json](examples/coap.spec.json). Reproduce: `./benchmar
 | Plain LibFuzzer | 21.0 | `time_budget` | 1,289,831 | 291/742 (39.2%) | 482/1,191 (40.5%) |
 | MutForge | 21.1 | `time_budget` | 1,239,868 | 276/742 (37.2%) | 475/1,191 (39.9%) |
 
-For thin unchecksummed headers like CoAP UDP (2-bit version check), byte-level LibFuzzer already penetrates easily and both run near parity; gains come from formats with checksums, length bindings, or multi-chunk framing.
+For thin unchecksummed headers like CoAP UDP, byte-level LibFuzzer already penetrates easily and both run near parity; gains come from formats with checksums, length bindings, or multi-chunk framing.
 
 ## Example Specs
 

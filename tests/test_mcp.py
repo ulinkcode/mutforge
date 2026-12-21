@@ -69,9 +69,10 @@ def main() -> int:
     # 2. tools/list
     r2 = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
     tool_names = [t["name"] for t in r2["result"]["tools"]]
-    assert len(tool_names) == 7
+    assert len(tool_names) == 8, tool_names
     assert "mutforge_extract_ir" in tool_names
     assert "mutforge_draft_spec" in tool_names
+    assert "mutforge_inspect_sample" in tool_names
     assert "mutforge_verify_patch" in tool_names
     checks += 1
 
@@ -89,6 +90,24 @@ def main() -> int:
     assert payload3["valid"] is True
     assert payload3["roundtrip_seeds_verified"] == 16
     checks += 1
+
+    # 3b. tools/call -> mutforge_inspect_sample
+    with tempfile.TemporaryDirectory(prefix="mutforge_mcp_inspect_") as insp_tmp:
+        seed_dir = Path(insp_tmp) / "seeds"
+        subprocess.run([str(mutforge_bin), "seed", str(demo_spec), "-o", str(seed_dir), "--count", "1"], check=True)
+        r3b = rpc({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "mutforge_inspect_sample",
+                "arguments": {"spec_path": str(demo_spec), "sample_path": str(seed_dir / "seed_00000.bin")},
+            },
+        })
+        assert not r3b["result"]["isError"], r3b
+        payload3b = json.loads(r3b["result"]["content"][0]["text"])
+        assert payload3b["parsed"] is True and payload3b["strict_valid"] is True, payload3b
+        checks += 1
 
     # 4. tools/call -> mutforge_extract_ir
     r4 = rpc({
@@ -291,7 +310,14 @@ def main() -> int:
             checks += 1
 
     # 10. Non-object JSON and malformed request types must return -32600 without crashing the server.
-    for raw_bad in ("[]", "null", "123", '{"jsonrpc":"2.0","id":77,"method":123}'):
+    for raw_bad in (
+        "[]",
+        "null",
+        "123",
+        '{"jsonrpc":"2.0","id":77,"method":123}',
+        '{"id":78,"method":"tools/list"}',
+        '{"jsonrpc":"2.0","id":true,"method":"tools/list"}',
+    ):
         proc.stdin.write(raw_bad + "\n")
         proc.stdin.flush()
         err_line = proc.stdout.readline()
@@ -300,7 +326,34 @@ def main() -> int:
         assert err_msg["error"]["code"] == -32600, err_msg
     # Confirm server is still alive and responsive after malformed inputs.
     r_alive = rpc({"jsonrpc": "2.0", "id": 101, "method": "tools/list", "params": {}})
-    assert len(r_alive["result"]["tools"]) == 7
+    assert len(r_alive["result"]["tools"]) == 8
+    # Explicit "id": null on unknown method must return JSON-RPC -32601 (unlike a notification without "id").
+    proc.stdin.write('{"jsonrpc":"2.0","id":null,"method":"unknown/method"}\n')
+    proc.stdin.flush()
+    null_id_resp = json.loads(proc.stdout.readline())
+    assert null_id_resp["id"] is None and null_id_resp["error"]["code"] == -32601, null_id_resp
+    # Invalid cancellation ids are ignored without crashing the resident server.
+    proc.stdin.write(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": []},
+            }
+        )
+        + "\n"
+    )
+    proc.stdin.flush()
+    r_alive2 = rpc({"jsonrpc": "2.0", "id": 102, "method": "tools/list", "params": {}})
+    assert len(r_alive2["result"]["tools"]) == 8
+    checks += 1
+
+    # 11. Unit check: multi-job wave timeout scales above single-job time_sec
+    sys.path.insert(0, str(repo_root / "mcp"))
+    import mutforge_mcp  # type: ignore
+
+    assert mutforge_mcp.compute_fuzz_timeout({"time_sec": 30, "jobs": 4, "workers": 1}) >= 165
+    assert mutforge_mcp.compute_fuzz_timeout({"time_sec": 30, "fuzzer_args": ["-jobs=4", "-workers=2"]}) >= 105
     checks += 1
 
     proc.stdin.close()

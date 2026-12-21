@@ -171,4 +171,36 @@ MF_TEST(bin_false_is_not_a_crash_and_not_fixed_by_bin_true) {
     fs::remove_all(tmp_dir);
 }
 
+MF_TEST(parse_msan_tsan_and_lsan_reports) {
+    const char* msan_log = R"(
+==111==WARNING: MemorySanitizer: use-of-uninitialized-value
+==111==ERROR: MemorySanitizer: use-of-uninitialized-value
+    #0 0x4010 in parse_hdr /src/hdr.c:42:9
+)";
+    auto r_msan = parse_sanitizer_output(msan_log, 1);
+    MF_EXPECT(r_msan.crashed);
+    MF_EXPECT_EQ(r_msan.sanitizer, std::string("MemorySanitizer"));
+    MF_EXPECT_EQ(r_msan.error_kind, std::string("use-of-uninitialized-value"));
+    MF_EXPECT(r_msan.deduplicated);
+
+    const char* tsan_log = R"(
+WARNING: ThreadSanitizer: data race (pid=222)
+    #0 0x4020 in shared_inc /src/race.c:18:5
+)";
+    auto r_tsan = parse_sanitizer_output(tsan_log, 66);
+    MF_EXPECT(r_tsan.crashed);
+    MF_EXPECT_EQ(r_tsan.sanitizer, std::string("ThreadSanitizer"));
+    MF_EXPECT_EQ(r_tsan.error_kind, std::string("data race"));
+    MF_EXPECT(r_tsan.deduplicated);
+
+    const char* lsan_log = R"(
+==333==ERROR: LeakSanitizer: detected memory leaks
+    #0 0x4030 in alloc_pkt /src/mem.c:55:12
+)";
+    auto r_lsan = parse_sanitizer_output(lsan_log, 1);
+    MF_EXPECT(r_lsan.crashed);
+    MF_EXPECT_EQ(r_lsan.sanitizer, std::string("LeakSanitizer"));
+    MF_EXPECT(r_lsan.deduplicated);
+}
+
 int main() { return mutforge::test::run_all(); }

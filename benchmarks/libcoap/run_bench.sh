@@ -9,7 +9,7 @@ BUILD_DIR="${1:-$REPO_ROOT/build}"
 DURATION="${2:-20}"
 WORK_DIR="${MUTFORGE_COAP_WORK:-/tmp/mutforge-libcoap-bench}"
 
-if [ ! -x "$BUILD_DIR/mutforge" ] || [ ! -f "$BUILD_DIR/libmutforge_fuzzer_rt.a" ]; then
+if [ ! -x "$BUILD_DIR/mutforge" ] || [ ! -f "$BUILD_DIR/libmutforge_fuzzer_rt.a" ] || [ ! -f "$BUILD_DIR/libmutforge_engine.a" ]; then
   echo "Usage: $0 [mutforge_build_dir] [duration_sec]" >&2
   exit 2
 fi
@@ -36,7 +36,8 @@ FUZZ_FLAGS="-fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcover
 
 clang++ -std=c++20 $FUZZ_FLAGS $COAP_INC "$SCRIPT_DIR/fuzz_coap.cpp" "$COAP_LIB" -o "$WORK_DIR/coap_fuzzer_plain"
 clang++ -std=c++20 $FUZZ_FLAGS $COAP_INC "$SCRIPT_DIR/fuzz_coap.cpp" "$COAP_LIB" \
-  "$BUILD_DIR/libmutforge_fuzzer_rt.a" -Wl,-u,LLVMFuzzerCustomMutator -Wl,-u,LLVMFuzzerCustomCrossOver \
+  "$BUILD_DIR/libmutforge_fuzzer_rt.a" "$BUILD_DIR/libmutforge_engine.a" \
+  -Wl,-u,LLVMFuzzerCustomMutator -Wl,-u,LLVMFuzzerCustomCrossOver \
   -o "$WORK_DIR/coap_fuzzer_mutforge"
 
 "$BUILD_DIR/mutforge" bench \

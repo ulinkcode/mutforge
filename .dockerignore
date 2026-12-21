@@ -1,0 +1,10 @@
+.git
+build
+mutforge_runs
+mutforge_bench
+mutforge_out
+fuzz-*.log
+*.profraw
+*.profdata
+__pycache__
+*.pyc

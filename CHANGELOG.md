@@ -1,28 +1,33 @@
 # Changelog
 
-## 0.3.0 (Unreleased)
+## 0.4.0
+
+### Architecture & Performance
+- Separated pure public `FrameSpec`/`FieldSpec` declarations from private `CompiledSpec` execution plans and explicit per-instance workspaces (eliminating public API cache fields and global `thread_local` mutable buffers).
+- Pre-resolved `length_of` targets, `bitfield` length sub-parts, `checksum` ranges, `trailing_fixed_bytes`, compact O(1) `switch` lookup tables, and nested branch plans; accelerated `crc32_ieee` (slice-by-8), `crc16_modbus` (slice-by-4), and `adler32` (deferred modulo), preserving ~2x+ mutator throughput with zero heap allocations in hot paths.
+- Introduced shared `mutforge::engine` CMake target (PIC) reused by `mutforge::core`, `mutforge::fuzzer_rt`, and `libmutforge_afl.so`, eliminating 4x duplicate compilation and ODR conflicts when consumers link both `mutforge::core` and `mutforge::fuzzer_rt`.
+- Split monolithic `src/main.cpp` and `src/frame_spec.cpp` into focused modules (`src/cli/*`, `src/frame_spec_parse.cpp`, `src/frame_wire.cpp`, `src/frame_validate.cpp`).
 
 ### Added
-- `switch` conditional tagged-union primitive (up to nesting depth 4) plus `crc16_modbus` and `adler32` checksums.
-- Five protocol specs (`modbus_rtu`, `uds`, `icmp`, `dns`, `zlib`) and reproducible `libmodbus` v3.1.11 benchmark.
-- Formal JSON Schema (`docs/framespec.schema.json`), field reference (`docs/framespec.md`), and schema-vs-runtime parity test (`tests/test_schema_parity.py`).
-- `mutforge draft` CLI & `mutforge_draft_spec` MCP tool to scaffold editable FrameSpecs from C/C++ structs with Clang `packed`/padding/bitfield layout warnings.
-- `mutforge validate --sample <file>` strict sample validation checking all constraints, lengths, checksums, and exact round-trip equality.
-- Fast startup JSON runtime handshake (nonce + SHA-256 spec hash) verifying `mutforge_fuzzer_rt` activation before spending fuzzing budgets.
-- `run.json` SHA-256 provenance manifest (recording binary, spec, dictionary, initial corpus, `extra_fuzzer_args`, `jobs`/`workers`, and per-run history in `runs[]`) verified strictly by `--resume`; LibFuzzer passthrough flags (`--dict`, `--jobs`, `--workers`, `--rss-limit-mb`, `--timeout-per-input`, `--fuzzer-arg`) with multi-job wave-aware outer timeout; configurable toolchain paths (`MUTFORGE_CLANG`, `MUTFORGE_LLVM_PROFDATA`, `MUTFORGE_LLVM_COV`).
-- Installable `mutforge::core` CMake target and installed MCP/Schema/example assets under `share/mutforge/`.
+- `mutforge inspect <spec.json> <sample.bin> [--json]` CLI subcommand and `mutforge_inspect_sample` MCP tool for field-by-field packet decoding and length/checksum mismatch diagnosis.
+- Ergonomic `mutforge fuzz --resume --out <run_dir> [--time <sec>]` restoring experiment config directly from `run.json` while strictly rejecting conflicting CLI overrides.
+- `bench` support for `--dict`, `--jobs`, `--workers`, `--fuzzer-arg`, `--target-cwd`, and `--json` v1 machine-readable reports; `prove` and `verify-patch` support for `--target-cwd`.
+- MSan, TSan, and LSan recognition in `crash_prover`.
+- Reproducible `mutforge_mutator_microbench` (using `mutforge::Json`) and pinned Docker quickstart for `libmodbus v3.1.11`.
 
-### Changed
-- `fuzz` and `bench` now fail closed on missing binaries, missing LibFuzzer stats, runtime load failure, or missing `bench` coverage; `bench` uses strictly identical 0-seed initial corpora, reports explicit `coverage_scope`, and displays `N/A (corpus_only)` instead of an incomplete percentage when a crashing run exits before LLVM profile flush (plus `--require-complete-coverage` for strict gating).
-- `prove` and `verify-patch` only classify ASan/UBSan reports or fatal POSIX signals as crashes, include normalized `file:line` in `stack_hash`, refuse to merge stackless signal crashes, and verify `stack_hash` stability during `--minimize`.
-- `FrameSpec::from_json` rejects unknown keys (with Levenshtein suggestions), out-of-range integer values, empty root `name`, non-string metadata, and `min_encoded_size > max_frame_size`.
-- `mcp/mutforge_mcp.py` uses a single unbuffered raw-fd stdin queue for streaming `notifications/progress`, race-free MCP cancellation, and strict JSON-RPC type validation (`-32600` / `-32602` on malformed non-object inputs).
+### Fixed
+- Per-PID handshake staging (`.tmp.<pid>`) and per-PID `LLVM_PROFILE_FILE` (`campaign_%p.profraw`) fixing multi-job (`--jobs > 1`) worker handshake races and profile overwrite corruption.
+- Cross-device (`EXDEV`) job log archiving fallback when `--target-cwd` and `--out` reside on different filesystems.
+- Normalized `-dict=` / `-jobs=` / `-workers=` / sorted `extra_fuzzer_args` in `run.json` so flag order or relative vs absolute paths never cause false `--resume` mismatches, and `--resume` never overwrites an evolved corpus with `--corpus` or `--auto-seed`.
+- Multi-switch sibling synchronization when a `switch` case jump updates a shared discriminator, and ordering `max_size` trimming before `bad_length`/`bad_checksum` injection.
+- Propagated `--target-cwd` into crash proving and coverage replay; strict validation on `bench --seed` and `Json::as_int()`/`as_uint()` (rejecting fractional floats).
+- Exact `chdir` vs `execvp` launch failure reporting (`ProcessResult::launch_errno` / `launch_error`) and `sigaction` cleanup in `process.cpp`.
+- Wave-scaled multi-job timeout, `BlockingIOError` guard, bounded cancellation tracking, and `id: null` JSON-RPC handling in `mcp/mutforge_mcp.py`.
+- Fixed shebangs and hardcoded run/timeout limits in benchmark runner scripts; removed raw local benchmark logs from git history in favor of Release attachments.
 
-### Known Limitations
-- `mutforge draft` is a heuristic wire-skeleton generator, not a full Clang ABI record-layout translator (zero-width anonymous bitfields, cross-unit bitfields, and compiler-specific packing must be verified against wire captures).
-- `libmutforge_afl.so` is verified via `dlopen` C ABI unit tests; end-to-end `afl-fuzz` campaigns are not run in CI yet.
-- Linux x86_64 and Windows WSL2 are supported; native Windows is unsupported.
-- FrameSpec models single-frame binary formats (multi-message stateful sessions are planned for a future release).
+## 0.3.0
+
+- Added `switch` conditional tagged-union primitive (nesting depth 4), `crc16_modbus`, `adler32`, five protocol specs, formal JSON Schema (`docs/framespec.schema.json`), `mutforge draft`, strict `validate --sample`, fast startup runtime handshake, SHA-256 `run.json` provenance manifests, and race-free streaming MCP cancellation.
 
 ## 0.2.0
 

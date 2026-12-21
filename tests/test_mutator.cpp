@@ -3,8 +3,38 @@
 #include <mutforge/mutator.hpp>
 
 #include <cstdlib>
+#include <thread>
 
 using namespace mutforge;
+
+namespace {
+
+uint32_t golden_raw_state = 0x9e3779b9U;
+
+size_t golden_raw_mutate(uint8_t* data, size_t size, size_t max_size) {
+    golden_raw_state ^= golden_raw_state << 13U;
+    golden_raw_state ^= golden_raw_state >> 17U;
+    golden_raw_state ^= golden_raw_state << 5U;
+    if (max_size == 0)
+        return 0;
+    if (size == 0 || (golden_raw_state & 3U) == 0U) {
+        if (size < max_size)
+            data[size++] = static_cast<uint8_t>(golden_raw_state >> 24U);
+        return size;
+    }
+    data[golden_raw_state % size] ^= static_cast<uint8_t>(1U << ((golden_raw_state >> 8U) & 7U));
+    return size;
+}
+
+uint64_t golden_update(uint64_t hash, const uint8_t* data, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= data[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+} // namespace
 
 MF_TEST(mutator_preserves_framing_and_crc) {
     const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/targets/demo_proto/demo_proto.spec.json";
@@ -91,6 +121,33 @@ MF_TEST(mutator_config_env_overrides_clamp_safely) {
     unsetenv("MUTFORGE_RAW_FALLBACK_PCT");
 }
 
+MF_TEST(mutator_semantic_golden_trajectory) {
+    struct GoldenCase {
+        const char* relative_path;
+        uint64_t expected;
+    };
+    const GoldenCase cases[] = {
+        {"examples/modbus_rtu.spec.json", 0x6d2c961f31740a76ULL},
+        {"examples/png.spec.json", 0xc509c014ad469f8cULL},
+        {"targets/demo_proto/demo_proto.spec.json", 0x9442985fcfb080ddULL},
+    };
+    for (const auto& c : cases) {
+        const FrameSpec spec = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/" + c.relative_path);
+        const StructureMutator mut(spec);
+        const std::vector<uint8_t> initial = mut.generate_bytes(0x12345678ULL, spec.max_frame_size);
+        std::vector<uint8_t> data = initial;
+        data.resize(std::max<size_t>(spec.max_frame_size, 1));
+        size_t size = initial.size();
+        golden_raw_state = 0x9e3779b9U;
+        uint64_t hash = 14695981039346656037ULL;
+        for (size_t i = 0; i < 256; ++i) {
+            size = mut.mutate(data.data(), size, spec.max_frame_size, static_cast<uint32_t>(i + 1), &golden_raw_mutate);
+            hash = golden_update(hash, data.data(), size);
+        }
+        MF_EXPECT_EQ(hash, c.expected);
+    }
+}
+
 MF_TEST(switch_mutator_explores_cases_and_preserves_crc16) {
     const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/examples/modbus_rtu.spec.json";
     auto spec = FrameSpec::load_file(spec_path);
@@ -117,6 +174,97 @@ MF_TEST(switch_mutator_explores_cases_and_preserves_crc16) {
     }
     MF_EXPECT(saw_fc3);
     MF_EXPECT(saw_fc16);
+}
+
+MF_TEST(sibling_switches_sharing_discriminator_stay_synchronized) {
+    // Regression test: two Switch fields sharing the same discriminator must stay in sync
+    // even when mutating Switch #1 jumps cases and updates the discriminator.
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "dual_switch",
+      "max_frame_size": 128,
+      "fields": [
+        { "name": "kind", "type": "u8", "min": 1, "max": 2, "enum": [1, 2] },
+        { "name": "len1", "type": "length_of", "width": 1, "target": "body1" },
+        {
+          "name": "body1",
+          "type": "switch",
+          "discriminator": "kind",
+          "length_field": "len1",
+          "cases": [
+            { "when": 1, "fields": [{ "name": "a1", "type": "u8", "min": 10, "max": 20 }] },
+            { "when": 2, "fields": [{ "name": "b1", "type": "u16", "endian": "be" }] }
+          ]
+        },
+        {
+          "name": "body2",
+          "type": "switch",
+          "discriminator": "kind",
+          "cases": [
+            { "when": 1, "fields": [{ "name": "a2", "type": "const_bytes", "hex": "aa" }] },
+            { "when": 2, "fields": [{ "name": "b2", "type": "const_bytes", "hex": "bbbb" }] }
+          ]
+        }
+      ]
+    })"));
+    MutatorConfig cfg;
+    cfg.bad_length_percent = 0;
+    cfg.bad_checksum_percent = 0;
+    cfg.raw_fallback_percent = 0;
+    StructureMutator mut(spec, cfg);
+
+    std::vector<uint8_t> buf(128, 0);
+    size_t sz = 0;
+    for (uint32_t seed = 1; seed <= 300; ++seed) {
+        sz = mut.mutate(buf.data(), sz, buf.size(), seed);
+        MF_EXPECT(sz >= 4);
+        const uint8_t kind = buf[0];
+        if (kind == 1) {
+            MF_EXPECT_EQ(buf[1], uint8_t{1}); // len1 == 1
+            MF_EXPECT_EQ(sz, size_t{4});      // kind(1) + len1(1) + a1(1) + a2(1)
+            MF_EXPECT_EQ(buf[3], uint8_t{0xaa});
+        } else if (kind == 2) {
+            MF_EXPECT_EQ(buf[1], uint8_t{2}); // len1 == 2
+            MF_EXPECT_EQ(sz, size_t{6});      // kind(1) + len1(1) + b1(2) + b2(2)
+            MF_EXPECT_EQ(buf[4], uint8_t{0xbb});
+            MF_EXPECT_EQ(buf[5], uint8_t{0xbb});
+        }
+    }
+}
+
+MF_TEST(shared_const_mutator_is_thread_safe) {
+    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/examples/modbus_rtu.spec.json";
+    auto spec = FrameSpec::load_file(spec_path);
+    MutatorConfig cfg;
+    cfg.bad_length_percent = 0;
+    cfg.bad_checksum_percent = 0;
+    cfg.raw_fallback_percent = 0;
+    const StructureMutator mut(spec, cfg);
+
+    bool ok1 = true;
+    bool ok2 = true;
+    auto worker = [&](uint32_t base_seed, bool& ok_flag) {
+        std::vector<uint8_t> buf(256, 0);
+        size_t sz = 0;
+        for (uint32_t i = 0; i < 200; ++i) {
+            sz = mut.mutate(buf.data(), sz, buf.size(), base_seed + i);
+            if (sz < 4 || sz > buf.size()) {
+                ok_flag = false;
+                return;
+            }
+            const uint16_t calc = crc16_modbus(std::span<const uint8_t>(buf.data(), sz - 2));
+            const uint64_t wire = read_uint(buf, sz - 2, 2, Endian::Little);
+            if (wire != calc) {
+                ok_flag = false;
+                return;
+            }
+        }
+    };
+    std::thread t1(worker, 1000U, std::ref(ok1));
+    std::thread t2(worker, 5000U, std::ref(ok2));
+    t1.join();
+    t2.join();
+    MF_EXPECT(ok1);
+    MF_EXPECT(ok2);
 }
 
 int main() { return mutforge::test::run_all(); }

@@ -9,9 +9,9 @@ BUILD_DIR="${1:-$REPO_ROOT/build}"
 DURATION="${2:-30}"
 WORK_DIR="${MUTFORGE_BENCH_WORK:-/tmp/mutforge-libspng-bench}"
 
-if [ ! -x "$BUILD_DIR/mutforge" ] || [ ! -f "$BUILD_DIR/libmutforge_fuzzer_rt.a" ]; then
+if [ ! -x "$BUILD_DIR/mutforge" ] || [ ! -f "$BUILD_DIR/libmutforge_fuzzer_rt.a" ] || [ ! -f "$BUILD_DIR/libmutforge_engine.a" ]; then
   echo "Usage: $0 [mutforge_build_dir] [duration_sec]" >&2
-  echo "Error: expected $BUILD_DIR/mutforge and $BUILD_DIR/libmutforge_fuzzer_rt.a" >&2
+  echo "Error: expected $BUILD_DIR/mutforge, libmutforge_fuzzer_rt.a, and libmutforge_engine.a" >&2
   exit 2
 fi
 
@@ -25,7 +25,8 @@ clang $COMMON_FLAGS -c "$WORK_DIR/libspng/spng/spng.c" -o "$WORK_DIR/spng.o"
 clang++ -std=c++20 $COMMON_FLAGS "$SCRIPT_DIR/fuzz_spng.cpp" "$WORK_DIR/spng.o" \
   -lz -lm -o "$WORK_DIR/spng_fuzzer_plain"
 clang++ -std=c++20 $COMMON_FLAGS "$SCRIPT_DIR/fuzz_spng.cpp" "$WORK_DIR/spng.o" \
-  "$BUILD_DIR/libmutforge_fuzzer_rt.a" -Wl,-u,LLVMFuzzerCustomMutator -Wl,-u,LLVMFuzzerCustomCrossOver \
+  "$BUILD_DIR/libmutforge_fuzzer_rt.a" "$BUILD_DIR/libmutforge_engine.a" \
+  -Wl,-u,LLVMFuzzerCustomMutator -Wl,-u,LLVMFuzzerCustomCrossOver \
   -lz -lm -o "$WORK_DIR/spng_fuzzer_mutforge"
 
 "$BUILD_DIR/mutforge" bench \

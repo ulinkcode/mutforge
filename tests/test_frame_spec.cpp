@@ -125,6 +125,11 @@ MF_TEST(rejects_invalid_specs) {
     expect_throw(R"({"name":"","fields":[{"name":"a","type":"u8"}]})");
     // Non-string description
     expect_throw(R"({"name":"bad16","description":123,"fields":[{"name":"a","type":"u8"}]})");
+    // Non-string nested metadata must match the schema at every object level
+    expect_throw(
+        R"({"name":"bad17","fields":[{"name":"b","type":"bitfield","width":1,"parts":[{"name":"p","bits":8,"description":123}]}]})");
+    expect_throw(
+        R"({"name":"bad18","fields":[{"name":"d","type":"u8"},{"name":"s","type":"switch","discriminator":"d","cases":[{"when":1,"description":123,"fields":[]}]}]})");
 }
 
 MF_TEST(strict_sample_validation_rejects_bad_crc_enum_and_tags) {
@@ -394,6 +399,114 @@ MF_TEST(frame_spec_serialize_repair_and_parse) {
     MF_EXPECT_EQ(parsed.values[6].tlv_val.size(), size_t{2});
     MF_EXPECT_EQ(parsed.values[6].tlv_val[0].tag, uint64_t{0x10});
     MF_EXPECT_EQ(parsed.values[6].tlv_val[1].value.size(), size_t{4});
+}
+
+MF_TEST(programmatically_constructed_specs_keep_name_reference_fallbacks) {
+    FrameSpec length_spec;
+    length_spec.name = "manual_length";
+    length_spec.max_frame_size = 64;
+    FieldSpec len;
+    len.name = "len";
+    len.kind = FieldKind::LengthOf;
+    len.width = 1;
+    len.targets = {"body"};
+    FieldSpec body;
+    body.name = "body";
+    body.kind = FieldKind::Bytes;
+    body.min_len = 0;
+    body.max_len = 8;
+    body.length_field = "len";
+    length_spec.fields = {len, body};
+    FrameInstance inst;
+    inst.values.resize(2);
+    inst.values[0].uint_val = 3;
+    inst.values[1].bytes_val = {1, 2, 3};
+    auto encoded = serialize_frame(length_spec, inst, true);
+    FrameInstance parsed;
+    MF_EXPECT(parse_frame(length_spec, encoded.bytes, parsed));
+    MF_EXPECT_EQ(parsed.values[0].uint_val, uint64_t{3});
+
+    FrameSpec switch_spec;
+    switch_spec.name = "manual_switch";
+    switch_spec.max_frame_size = 64;
+    FieldSpec kind;
+    kind.name = "kind";
+    kind.kind = FieldKind::UInt;
+    kind.width = 1;
+    FieldSpec sw;
+    sw.name = "payload";
+    sw.kind = FieldKind::Switch;
+    sw.switch_discriminator = "kind";
+    SwitchCaseSpec sc;
+    sc.when = {1};
+    auto branch = std::make_shared<FrameSpec>();
+    FieldSpec value;
+    value.name = "value";
+    value.kind = FieldKind::UInt;
+    value.width = 2;
+    branch->fields = {value};
+    sc.branch_spec = branch;
+    sw.switch_cases = {sc};
+    switch_spec.fields = {kind, sw};
+    FrameInstance sw_inst;
+    sw_inst.values.resize(2);
+    sw_inst.values[0].uint_val = 1;
+    sw_inst.values[1].switch_case_idx = 0;
+    sw_inst.values[1].switch_values.resize(1);
+    sw_inst.values[1].switch_values[0].uint_val = 0x1234;
+    auto sw_encoded = serialize_frame(switch_spec, sw_inst, true);
+    FrameInstance sw_parsed;
+    MF_EXPECT(parse_frame(switch_spec, sw_encoded.bytes, sw_parsed));
+    MF_EXPECT_EQ(sw_parsed.values[1].switch_case_idx, 0);
+    MF_EXPECT_EQ(sw_parsed.values[1].switch_values[0].uint_val, uint64_t{0x1234});
+}
+
+MF_TEST(parse_frame_leaves_output_unmodified_on_failure_and_inspect_reports_mismatch) {
+    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/targets/demo_proto/demo_proto.spec.json";
+    auto spec = FrameSpec::load_file(spec_path);
+
+    FrameInstance inst;
+    inst.values.resize(spec.fields.size());
+    inst.values[1].uint_val = 1;
+    inst.values[2].uint_val = 2;
+    inst.values[6].tlv_val = {{0x10, {0xAA, 0xBB}}};
+    auto valid = serialize_frame(spec, inst, true);
+
+    FrameInstance parsed;
+    MF_EXPECT(parse_frame(spec, valid.bytes, parsed));
+    const uint64_t saved_msg_type = parsed.values[2].uint_val;
+
+    // Truncated input fails parse_frame and must NOT clobber `parsed`.
+    std::vector<uint8_t> broken(valid.bytes.begin(), valid.bytes.begin() + 6);
+    MF_EXPECT(!parse_frame(spec, broken, parsed));
+    MF_EXPECT_EQ(parsed.values.size(), spec.fields.size());
+    MF_EXPECT_EQ(parsed.values[2].uint_val, saved_msg_type);
+
+    // inspect_frame passes on valid sample and pinpoints flipped CRC32 on corrupted sample.
+    auto ok_rep = inspect_frame(spec, valid.bytes);
+    MF_EXPECT(ok_rep.parsed);
+    MF_EXPECT(ok_rep.strict_valid);
+    MF_EXPECT_EQ(ok_rep.fields.size(), spec.fields.size());
+
+    auto bad_crc = valid.bytes;
+    bad_crc.back() ^= 0xFFU;
+    auto bad_rep = inspect_frame(spec, bad_crc);
+    MF_EXPECT(bad_rep.parsed);
+    MF_EXPECT(!bad_rep.strict_valid);
+    MF_EXPECT(!bad_rep.fields.back().matches_repaired);
+    MF_EXPECT(!bad_rep.fields.back().repaired_hex.empty());
+
+    // Verify deferred-modulo adler32 on >5552 bytes matches naive RFC 1950 calculation.
+    std::vector<uint8_t> large(12000);
+    for (size_t i = 0; i < large.size(); ++i) {
+        large[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFFU);
+    }
+    uint32_t a = 1, b = 0;
+    for (uint8_t x : large) {
+        a = (a + x) % 65521U;
+        b = (b + a) % 65521U;
+    }
+    MF_EXPECT_EQ(adler32(large), (b << 16U) | a);
 }
 
 int main() { return mutforge::test::run_all(); }

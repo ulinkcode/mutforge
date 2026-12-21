@@ -106,4 +106,26 @@ MF_TEST(utf16_surrogate_pairs_and_depth_limit) {
     MF_EXPECT(threw);
 }
 
+MF_TEST(rejects_fractional_float_as_integer) {
+    auto j = Json::parse("{\"frac\": 2.75, \"whole\": 4.0}");
+    MF_EXPECT_EQ(j.at("whole").as_uint(), uint64_t{4});
+    MF_EXPECT_EQ(j.at("whole").as_int(), int64_t{4});
+
+    bool threw_uint = false;
+    try {
+        (void)j.at("frac").as_uint();
+    } catch (const JsonError&) {
+        threw_uint = true;
+    }
+    MF_EXPECT(threw_uint);
+
+    bool threw_int = false;
+    try {
+        (void)j.at("frac").as_int();
+    } catch (const JsonError&) {
+        threw_int = true;
+    }
+    MF_EXPECT(threw_int);
+}
+
 int main() { return mutforge::test::run_all(); }
