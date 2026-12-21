@@ -23,6 +23,8 @@ The formal evidence bundle uses three 5-minute paired runs with identical seeds:
 
 The development line also includes the v0.4 hot-path optimization. Across five release microbenchmark rounds of 1,000,000 operations each, median ns/op fell by 50.1% / 53.0% / 54.5% (2.00x–2.20x) for `modbus_rtu` / `png` / `demo_proto`; all golden mutation hashes were unchanged and peak RSS did not increase. See [`benchmarks/evidence/mutator-v0.4.json`](benchmarks/evidence/mutator-v0.4.json).
 
+The v0.4 libmodbus rerun also had complete coverage in all runs: MutForge median branches were 28.19% versus Plain 21.51% (+6.68 pp, 3/3 wins). MutForge median throughput was 70,659 exec/s, about 19% above v0.3 but below the 120,000 exec/s target, so the 60-minute long-run gate remains closed. The full negative result is in [`benchmarks/evidence/libmodbus-v3.1.11-v0.4/`](benchmarks/evidence/libmodbus-v3.1.11-v0.4/README.md).
+
 Components:
 - `mutforge_fuzzer_rt` — static library exporting `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver` (fails closed at startup if `MUTFORGE_SPEC` cannot be loaded, and writes a runtime handshake marker verified by `fuzz --spec` and `bench`)
 - `libmutforge_afl.so` — AFL++ custom mutator C ABI prototype (`afl_custom_init`, `afl_custom_fuzz`, `afl_custom_post_process`, `afl_custom_deinit`; verified via `dlopen` ABI tests in `tests/test_afl_bridge.cpp`, end-to-end `afl-fuzz` is not run in CI)

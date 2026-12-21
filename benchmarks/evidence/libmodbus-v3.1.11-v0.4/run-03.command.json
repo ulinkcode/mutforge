@@ -1,0 +1,24 @@
+{
+  "argv": [
+    "/home/u0k/oss-builds/mutforge/mutforge",
+    "bench",
+    "--plain",
+    "/tmp/mf-v04-perf-work/modbus_fuzzer_plain",
+    "--mutforge",
+    "/tmp/mf-v04-perf-work/modbus_fuzzer_mutforge",
+    "--spec",
+    "/mnt/d/dev/mutforge/examples/modbus_rtu.spec.json",
+    "--filter",
+    "modbus.c",
+    "--time",
+    "300",
+    "--seed",
+    "1002",
+    "--json",
+    "--require-complete-coverage",
+    "--out",
+    "/tmp/mf-v04-perf-work/benchmark-run-03"
+  ],
+  "cwd": "/mnt/d/dev/mutforge",
+  "seed": 1002
+}

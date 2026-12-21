@@ -1,0 +1,308 @@
+{
+  "comparison": {
+    "branch_delta_pp": 4.154302670623146,
+    "branch_winner": "mutforge",
+    "coverage_comparable": true,
+    "line_delta_pp": 4.530744336569583,
+    "line_winner": "mutforge"
+  },
+  "configuration": {
+    "initial_seeds": 0,
+    "initial_seeds_identical": true,
+    "mutforge_binary_sha256": "451b5dae86c734b275cf0bd7644b1127844596d15370db7826cea954159f3ca2",
+    "plain_binary_sha256": "29d9e3f1b6131cd16fb4adbc69c88bfa6853aca859a478e60868b00ef406dcb0",
+    "require_complete_coverage": true,
+    "run_dir": "/tmp/mf-v04-perf-work/benchmark-run-01",
+    "spec_path": "/mnt/d/dev/mutforge/examples/modbus_rtu.spec.json",
+    "spec_sha256": "9bbb04888b91dd67a3d10fe3f8dd4501196e4df8cae5a5d74b98244ecac1f1ea",
+    "target_filter": "modbus.c",
+    "time_budget_sec": 300
+  },
+  "engines": {
+    "mutforge": {
+      "coverage": {
+        "frontier_branches": [
+          {
+            "col_end": 33,
+            "col_start": 21,
+            "false_count": 21268477,
+            "file": "/mnt/d/dev/mutforge/benchmarks/libmodbus/fuzz_modbus.cpp",
+            "line_end": 53,
+            "line_start": 53,
+            "snippet": "   49 | } // namespace\n   50 | \n   51 | extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {\n   52 |     auto& env = get_env();\n>> 53 |     if (!env.ctx || !env.mapping) {\n   54 |         return 0;\n   55 |     }\n   56 |     if (size < 4 || size > MODBUS_RTU_MAX_ADU_LENGTH) {\n   57 |         return 0;",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 17,
+            "col_start": 9,
+            "false_count": 21268477,
+            "file": "/mnt/d/dev/mutforge/benchmarks/libmodbus/fuzz_modbus.cpp",
+            "line_end": 53,
+            "line_start": 53,
+            "snippet": "   49 | } // namespace\n   50 | \n   51 | extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {\n   52 |     auto& env = get_env();\n>> 53 |     if (!env.ctx || !env.mapping) {\n   54 |         return 0;\n   55 |     }\n   56 |     if (size < 4 || size > MODBUS_RTU_MAX_ADU_LENGTH) {\n   57 |         return 0;",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 20,
+            "col_start": 9,
+            "false_count": 13382074,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 795,
+            "line_start": 795,
+            "snippet": "   791 |     uint8_t rsp[MAX_MESSAGE_LENGTH];\n   792 |     int rsp_length = 0;\n   793 |     sft_t sft;\n   794 | \n>> 795 |     if (ctx == NULL) {\n   796 |         errno = EINVAL;\n   797 |         return -1;\n   798 |     }\n   799 | ",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 63,
+            "col_start": 9,
+            "false_count": 0,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 1187,
+            "line_start": 1187,
+            "snippet": "   1183 |     }\n   1184 | \n   1185 |     /* Suppress any responses in RTU when the request was a broadcast, excepted when\n   1186 |      * quirk is enabled. */\n>> 1187 |     if (ctx->backend->backend_type == _MODBUS_BACKEND_TYPE_RTU &&\n   1188 |         slave == MODBUS_BROADCAST_ADDRESS &&\n   1189 |         !(ctx->quirks & MODBUS_QUIRK_REPLY_TO_BROADCAST)) {\n   1190 |         return 0;\n   1191 |     }",
+            "stuck_side": "false",
+            "true_count": 13268023
+          },
+          {
+            "col_end": 19,
+            "col_start": 9,
+            "false_count": 13075061,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 172,
+            "line_start": 172,
+            "snippet": "   168 |     int i;\n   169 | \n   170 |     msg_length = ctx->backend->send_msg_pre(msg, msg_length);\n   171 | \n>> 172 |     if (ctx->debug) {\n   173 |         for (i = 0; i < msg_length; i++)\n   174 |             printf(\"[%.2X]\", msg[i]);\n   175 |         printf(\"\\n\");\n   176 |     }",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 21,
+            "col_start": 13,
+            "false_count": 13075061,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 182,
+            "line_start": 182,
+            "snippet": "   178 |     /* In recovery mode, the write command will be issued until to be\n   179 |        successful! Disabled by default. */\n   180 |     do {\n   181 |         rc = ctx->backend->send(ctx, msg, msg_length);\n>> 182 |         if (rc == -1) {\n   183 |             _error_print(ctx, NULL);\n   184 |             if (ctx->error_recovery & MODBUS_ERROR_RECOVERY_LINK) {\n   185 | #ifdef _WIN32\n   186 |                 const int wsa_err = WSAGetLastError();",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 64,
+            "col_start": 14,
+            "false_count": 13075061,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 213,
+            "line_start": 213,
+            "snippet": "   209 |                 errno = saved_errno;\n   210 | #endif\n   211 |             }\n   212 |         }\n>> 213 |     } while ((ctx->error_recovery & MODBUS_ERROR_RECOVERY_LINK) && rc == -1);\n   214 | \n   215 |     if (rc > 0 && rc != msg_length) {\n   216 |         errno = EMBBADDATA;\n   217 |         return -1;",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 15,
+            "col_start": 9,
+            "false_count": 0,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 215,
+            "line_start": 215,
+            "snippet": "   211 |             }\n   212 |         }\n   213 |     } while ((ctx->error_recovery & MODBUS_ERROR_RECOVERY_LINK) && rc == -1);\n   214 | \n>> 215 |     if (rc > 0 && rc != msg_length) {\n   216 |         errno = EMBBADDATA;\n   217 |         return -1;\n   218 |     }\n   219 | ",
+            "stuck_side": "false",
+            "true_count": 13075061
+          },
+          {
+            "col_end": 35,
+            "col_start": 19,
+            "false_count": 13075061,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 215,
+            "line_start": 215,
+            "snippet": "   211 |             }\n   212 |         }\n   213 |     } while ((ctx->error_recovery & MODBUS_ERROR_RECOVERY_LINK) && rc == -1);\n   214 | \n>> 215 |     if (rc > 0 && rc != msg_length) {\n   216 |         errno = EMBBADDATA;\n   217 |         return -1;\n   218 |     }\n   219 | ",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 19,
+            "col_start": 9,
+            "false_count": 5434041,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 754,
+            "line_start": 754,
+            "snippet": "   750 | {\n   751 |     int rsp_length;\n   752 | \n   753 |     /* Print debug message */\n>> 754 |     if (ctx->debug) {\n   755 |         va_list ap;\n   756 | \n   757 |         va_start(ap, template);\n   758 |         vfprintf(stderr, template, ap);",
+            "stuck_side": "true",
+            "true_count": 0
+          }
+        ],
+        "summary": {
+          "branches_covered": 190,
+          "branches_percent": 28.189910979228486,
+          "branches_total": 674,
+          "functions_covered": 21,
+          "functions_total": 61,
+          "lines_covered": 536,
+          "lines_percent": 34.69255663430421,
+          "lines_total": 1545
+        }
+      },
+      "coverage_complete": true,
+      "coverage_note": "",
+      "coverage_ok": true,
+      "coverage_scope": "campaign",
+      "crash_files": 0,
+      "dedup_complete": true,
+      "elapsed_sec": 301.03531108100003,
+      "execs_per_sec": 70659,
+      "hard_timeout_sec": 320,
+      "new_crash_files": 0,
+      "ok": true,
+      "stop_reason": "time_budget",
+      "time_budget_sec": 300,
+      "total_runs": 21268477,
+      "undeduplicated_crashes": 0,
+      "unique_crashes": 0
+    },
+    "plain_libfuzzer": {
+      "coverage": {
+        "frontier_branches": [
+          {
+            "col_end": 33,
+            "col_start": 21,
+            "false_count": 219626174,
+            "file": "/mnt/d/dev/mutforge/benchmarks/libmodbus/fuzz_modbus.cpp",
+            "line_end": 53,
+            "line_start": 53,
+            "snippet": "   49 | } // namespace\n   50 | \n   51 | extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {\n   52 |     auto& env = get_env();\n>> 53 |     if (!env.ctx || !env.mapping) {\n   54 |         return 0;\n   55 |     }\n   56 |     if (size < 4 || size > MODBUS_RTU_MAX_ADU_LENGTH) {\n   57 |         return 0;",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 17,
+            "col_start": 9,
+            "false_count": 219626174,
+            "file": "/mnt/d/dev/mutforge/benchmarks/libmodbus/fuzz_modbus.cpp",
+            "line_end": 53,
+            "line_start": 53,
+            "snippet": "   49 | } // namespace\n   50 | \n   51 | extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {\n   52 |     auto& env = get_env();\n>> 53 |     if (!env.ctx || !env.mapping) {\n   54 |         return 0;\n   55 |     }\n   56 |     if (size < 4 || size > MODBUS_RTU_MAX_ADU_LENGTH) {\n   57 |         return 0;",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 20,
+            "col_start": 9,
+            "false_count": 3224692,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 795,
+            "line_start": 795,
+            "snippet": "   791 |     uint8_t rsp[MAX_MESSAGE_LENGTH];\n   792 |     int rsp_length = 0;\n   793 |     sft_t sft;\n   794 | \n>> 795 |     if (ctx == NULL) {\n   796 |         errno = EINVAL;\n   797 |         return -1;\n   798 |     }\n   799 | ",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 63,
+            "col_start": 9,
+            "false_count": 0,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 1187,
+            "line_start": 1187,
+            "snippet": "   1183 |     }\n   1184 | \n   1185 |     /* Suppress any responses in RTU when the request was a broadcast, excepted when\n   1186 |      * quirk is enabled. */\n>> 1187 |     if (ctx->backend->backend_type == _MODBUS_BACKEND_TYPE_RTU &&\n   1188 |         slave == MODBUS_BROADCAST_ADDRESS &&\n   1189 |         !(ctx->quirks & MODBUS_QUIRK_REPLY_TO_BROADCAST)) {\n   1190 |         return 0;\n   1191 |     }",
+            "stuck_side": "false",
+            "true_count": 3087201
+          },
+          {
+            "col_end": 57,
+            "col_start": 9,
+            "false_count": 0,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 1189,
+            "line_start": 1189,
+            "snippet": "   1185 |     /* Suppress any responses in RTU when the request was a broadcast, excepted when\n   1186 |      * quirk is enabled. */\n   1187 |     if (ctx->backend->backend_type == _MODBUS_BACKEND_TYPE_RTU &&\n   1188 |         slave == MODBUS_BROADCAST_ADDRESS &&\n>> 1189 |         !(ctx->quirks & MODBUS_QUIRK_REPLY_TO_BROADCAST)) {\n   1190 |         return 0;\n   1191 |     }\n   1192 |     return send_msg(ctx, rsp, rsp_length);\n   1193 | }",
+            "stuck_side": "false",
+            "true_count": 2267342
+          },
+          {
+            "col_end": 19,
+            "col_start": 9,
+            "false_count": 1605375,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 754,
+            "line_start": 754,
+            "snippet": "   750 | {\n   751 |     int rsp_length;\n   752 | \n   753 |     /* Print debug message */\n>> 754 |     if (ctx->debug) {\n   755 |         va_list ap;\n   756 | \n   757 |         va_start(ap, template);\n   758 |         vfprintf(stderr, template, ap);",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 49,
+            "col_start": 12,
+            "false_count": 1095602,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 105,
+            "line_start": 105,
+            "snippet": "   101 |     /* usleep source code */\n   102 |     struct timespec request, remaining;\n   103 |     request.tv_sec = ctx->response_timeout.tv_sec;\n   104 |     request.tv_nsec = ((long int) ctx->response_timeout.tv_usec) * 1000;\n>> 105 |     while (nanosleep(&request, &remaining) == -1 && errno == EINTR) {\n   106 |         request = remaining;\n   107 |     }\n   108 | #endif\n   109 | }",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 20,
+            "col_start": 9,
+            "false_count": 1095602,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 115,
+            "line_start": 115,
+            "snippet": "   111 | int modbus_flush(modbus_t *ctx)\n   112 | {\n   113 |     int rc;\n   114 | \n>> 115 |     if (ctx == NULL) {\n   116 |         errno = EINVAL;\n   117 |         return -1;\n   118 |     }\n   119 | ",
+            "stuck_side": "true",
+            "true_count": 0
+          },
+          {
+            "col_end": 17,
+            "col_start": 9,
+            "false_count": 0,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 121,
+            "line_start": 121,
+            "snippet": "   117 |         return -1;\n   118 |     }\n   119 | \n   120 |     rc = ctx->backend->flush(ctx);\n>> 121 |     if (rc != -1 && ctx->debug) {\n   122 |         /* Not all backends are able to return the number of bytes flushed */\n   123 |         printf(\"Bytes flushed (%d)\\n\", rc);\n   124 |     }\n   125 |     return rc;",
+            "stuck_side": "false",
+            "true_count": 1095602
+          },
+          {
+            "col_end": 31,
+            "col_start": 21,
+            "false_count": 1095602,
+            "file": "/tmp/mf-v04-perf-work/libmodbus/src/modbus.c",
+            "line_end": 121,
+            "line_start": 121,
+            "snippet": "   117 |         return -1;\n   118 |     }\n   119 | \n   120 |     rc = ctx->backend->flush(ctx);\n>> 121 |     if (rc != -1 && ctx->debug) {\n   122 |         /* Not all backends are able to return the number of bytes flushed */\n   123 |         printf(\"Bytes flushed (%d)\\n\", rc);\n   124 |     }\n   125 |     return rc;",
+            "stuck_side": "true",
+            "true_count": 0
+          }
+        ],
+        "summary": {
+          "branches_covered": 162,
+          "branches_percent": 24.03560830860534,
+          "branches_total": 674,
+          "functions_covered": 21,
+          "functions_total": 61,
+          "lines_covered": 466,
+          "lines_percent": 30.161812297734627,
+          "lines_total": 1545
+        }
+      },
+      "coverage_complete": true,
+      "coverage_note": "",
+      "coverage_ok": true,
+      "coverage_scope": "campaign",
+      "crash_files": 0,
+      "dedup_complete": true,
+      "elapsed_sec": 301.03674300299997,
+      "execs_per_sec": 729655,
+      "hard_timeout_sec": 320,
+      "new_crash_files": 0,
+      "ok": true,
+      "stop_reason": "time_budget",
+      "time_budget_sec": 300,
+      "total_runs": 219626174,
+      "undeduplicated_crashes": 0,
+      "unique_crashes": 0
+    }
+  },
+  "schema_version": 1
+}

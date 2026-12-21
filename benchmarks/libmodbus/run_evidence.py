@@ -45,6 +45,7 @@ def main() -> int:
     parser.add_argument("--duration", type=int, default=300)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--seed-base", type=int, default=1000)
+    parser.add_argument("--target-mutforge-execs-per-sec", type=float, default=120000.0)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
@@ -137,10 +138,13 @@ def main() -> int:
 
     plain_med = median([float(r["plain_branch_percent"]) for r in rows])
     mf_med = median([float(r["mutforge_branch_percent"]) for r in rows])
+    plain_execs_med = median([float(r["plain_execs_per_sec"]) for r in rows])
+    mf_execs_med = median([float(r["mutforge_execs_per_sec"]) for r in rows])
     delta = mf_med - plain_med
     wins = sum(float(r["mutforge_branch_percent"]) > float(r["plain_branch_percent"]) for r in rows)
     all_complete = all(bool(r["coverage_complete"]) for r in rows)
-    passed = all_complete and delta >= 5.0 and wins >= 2 and args.runs == 3
+    coverage_passed = all_complete and delta >= 5.0 and wins >= 2 and args.runs == 3
+    performance_passed = mf_execs_med >= args.target_mutforge_execs_per_sec
 
     env_lines = Path("/etc/os-release").read_text(encoding="utf-8", errors="replace") if Path("/etc/os-release").exists() else ""
     summary = {
@@ -156,8 +160,13 @@ def main() -> int:
             "mutforge_branch_percent": mf_med,
             "branch_delta_pp": delta,
             "mutforge_wins": wins,
+            "plain_execs_per_sec": plain_execs_med,
+            "mutforge_execs_per_sec": mf_execs_med,
+            "mutforge_target_execs_per_sec": args.target_mutforge_execs_per_sec,
         },
-        "threshold_passed": passed,
+        "coverage_threshold_passed": coverage_passed,
+        "performance_threshold_passed": performance_passed,
+        "threshold_passed": coverage_passed,
         "runs": rows,
         "environment": {
             "platform": platform.platform(),
@@ -178,15 +187,23 @@ def main() -> int:
         },
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    coverage_verdict = "PASS" if coverage_passed else "NOT MET"
+    performance_verdict = "PASS" if performance_passed else "NOT MET"
     verdict_note = (
-        "The coverage acceptance criterion passed."
-        if passed
-        else "The coverage acceptance threshold was not met; report this as a negative result."
+        f"Coverage acceptance: **{coverage_verdict}**. "
+        f"Throughput target {args.target_mutforge_execs_per_sec:,.0f} exec/s: **{performance_verdict}**."
     )
+    try:
+        documented_output = str(output.relative_to(repo))
+    except ValueError:
+        documented_output = str(output)
     markdown = [
         "# libmodbus v3.1.11 evidence bundle",
         "",
-        f"Verdict: **{'PASS' if passed else 'NOT PASSED'}**",
+        f"Coverage verdict: **{coverage_verdict}**",
+        "",
+        f"Throughput verdict: **{performance_verdict}** "
+        f"(median {mf_execs_med:,.0f} vs target {args.target_mutforge_execs_per_sec:,.0f} exec/s)",
         "",
         "| Run | Seed | Plain branches | MutForge branches | Delta pp | Plain exec/s | MutForge exec/s | Plain crashes | MutForge crashes | Complete |",
         "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
@@ -211,7 +228,7 @@ def main() -> int:
         "",
         "```bash",
         "setarch x86_64 -R python3 benchmarks/libmodbus/run_evidence.py \\",
-        "  ./build benchmarks/evidence/libmodbus-v3.1.11 \\",
+        f"  ./build {documented_output} \\",
         "  --duration 300 --runs 3 --seed-base 1000 --overwrite",
         "```",
         "",
@@ -220,7 +237,10 @@ def main() -> int:
         "",
     ]
     (output / "README.md").write_text("\n".join(markdown), encoding="utf-8")
-    print(f"threshold_passed={passed} median_delta_pp={delta:+.2f} wins={wins}/{args.runs}")
+    print(
+        f"coverage_passed={coverage_passed} performance_passed={performance_passed} "
+        f"median_delta_pp={delta:+.2f} mutforge_execs_per_sec={mf_execs_med:.0f}"
+    )
     return 0
 
 
