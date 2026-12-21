@@ -203,4 +203,97 @@ WARNING: ThreadSanitizer: data race (pid=222)
     MF_EXPECT(r_lsan.deduplicated);
 }
 
+MF_TEST(non_ubsan_runtime_error_message_is_not_a_crash) {
+    auto r1 = parse_sanitizer_output("myapp: runtime error: bad config\n", 1);
+    MF_EXPECT(!r1.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(r1.outcome), std::string_view("nonzero_exit"));
+
+    auto r2 = parse_sanitizer_output("runtime error: invalid flag\n", 1);
+    MF_EXPECT(!r2.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(r2.outcome), std::string_view("nonzero_exit"));
+
+    auto r3 = parse_sanitizer_output("foo :12: runtime error: misleading message\n", 1);
+    MF_EXPECT(!r3.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(r3.outcome), std::string_view("nonzero_exit"));
+
+    auto line_only = parse_sanitizer_output("parser.c:42: runtime error: shift exponent 64 is too large\n", 1);
+    MF_EXPECT(line_only.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(line_only.outcome), std::string_view("sanitizer_crash"));
+    MF_EXPECT_EQ(line_only.sanitizer, std::string("UndefinedBehaviorSanitizer"));
+
+    auto summary_only =
+        parse_sanitizer_output("SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /work/parser.c:42\n", 1);
+    MF_EXPECT(summary_only.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(summary_only.outcome), std::string_view("sanitizer_crash"));
+    MF_EXPECT_EQ(summary_only.sanitizer, std::string("UndefinedBehaviorSanitizer"));
+    MF_EXPECT_EQ(summary_only.error_kind, std::string("undefined-behavior"));
+}
+
+MF_TEST(tsan_secondary_stack_does_not_pollute_frames_or_hash) {
+    const char* primary_only = R"(
+WARNING: ThreadSanitizer: data race (pid=222)
+  Write of size 4 at 0x55aa by thread T1:
+    #0 0x4020 in shared_inc /src/race.c:18:5
+    #1 0x4024 in worker_entry /src/race.c:40:9
+)";
+    const char* with_secondary = R"(
+WARNING: ThreadSanitizer: data race (pid=222)
+  Write of size 4 at 0x55aa by thread T1:
+    #0 0x4020 in shared_inc /src/race.c:18:5
+    #1 0x4024 in worker_entry /src/race.c:40:9
+
+  Previous write of size 4 at 0x55aa by main thread:
+    #0 0x4010 in init_state /src/race.c:10:3
+    #1 0x4014 in main /src/race.c:55:5
+)";
+    auto r1 = parse_sanitizer_output(primary_only, 66);
+    auto r2 = parse_sanitizer_output(with_secondary, 66);
+    MF_EXPECT(r1.crashed && r2.crashed);
+    MF_EXPECT_EQ(r1.frames.size(), size_t{2});
+    MF_EXPECT_EQ(r2.frames.size(), size_t{2});
+    MF_EXPECT_EQ(r1.stack_hash, r2.stack_hash);
+}
+
+MF_TEST(minimize_crash_input_ddmin_fallback_for_standalone_binary) {
+    namespace fs = std::filesystem;
+    if (!fs::exists("/bin/sh")) {
+        return;
+    }
+    const fs::path tmp_dir = fs::temp_directory_path() / "mutforge_test_ddmin";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+
+    const fs::path script = tmp_dir / "target.sh";
+    {
+        std::ofstream ofs(script);
+        ofs << "#!/bin/sh\n"
+            << "if [ -f \"$1\" ] && grep -q \"BOOM\" \"$1\" 2>/dev/null; then\n"
+            << "  kill -ABRT $$\n"
+            << "fi\n"
+            << "exit 0\n";
+    }
+    fs::permissions(script, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
+                    fs::perm_options::replace);
+
+    const fs::path poc = tmp_dir / "crash.bin";
+    {
+        std::ofstream ofs(poc, std::ios::binary);
+        ofs << "aaaaaaaabbbbbbbbBOOMccccccccdddddddd1234";
+    }
+    const fs::path out = tmp_dir / "min.bin";
+    MF_EXPECT(minimize_crash_input(script.string(), poc.string(), out.string(), 20));
+    MF_EXPECT(fs::exists(out));
+    MF_EXPECT(!fs::exists(out.string() + ".ddmin.tmp"));
+
+    std::ifstream ifs(out, std::ios::binary);
+    std::string min_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    MF_EXPECT_EQ(min_bytes, std::string("BOOM"));
+
+    auto rep = prove_crash(script.string(), out.string(), 5);
+    MF_EXPECT(rep.crashed);
+    MF_EXPECT_EQ(rep.error_kind, std::string("SIGABRT"));
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() { return mutforge::test::run_all(); }

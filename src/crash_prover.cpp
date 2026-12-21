@@ -1,12 +1,15 @@
 #include <mutforge/crash_prover.hpp>
 #include <mutforge/process.hpp>
 
+#include <algorithm>
 #include <csignal>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 
 namespace mutforge {
 
@@ -124,6 +127,65 @@ CrashFrame parse_stack_frame(std::string_view after_in) {
     return cf;
 }
 
+bool is_ubsan_runtime_error_line(std::string_view line) noexcept {
+    const size_t pos = line.find(": runtime error:");
+    if (pos == std::string_view::npos || pos == 0) {
+        return false;
+    }
+    size_t i = pos;
+    auto strip_trailing_digits = [&]() -> bool {
+        const size_t end = i;
+        while (i > 0 && line[i - 1] >= '0' && line[i - 1] <= '9') {
+            --i;
+        }
+        return i < end;
+    };
+    if (!strip_trailing_digits() || i == 0 || line[i - 1] != ':') {
+        return false;
+    }
+    --i; // consume ':' before trailing number
+    // Optionally consume :<digits> when formatted as file:line:col: runtime error:
+    size_t saved = i;
+    if (strip_trailing_digits() && i > 0 && line[i - 1] == ':') {
+        --i;
+    } else {
+        i = saved;
+    }
+    if (i == 0) {
+        return false;
+    }
+    const char last = line[i - 1];
+    return last != ' ' && last != '\t';
+}
+
+double monotonic_seconds() noexcept {
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0.0;
+    }
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+}
+
+bool write_binary_file(const std::string& path, const std::vector<uint8_t>& data) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        return false;
+    }
+    if (!data.empty()) {
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    }
+    ofs.flush();
+    return ofs.good();
+}
+
+struct TempFileGuard {
+    std::string path;
+    ~TempFileGuard() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
 bool is_valid_c_identifier(std::string_view s) noexcept {
     if (s.empty()) {
         return false;
@@ -233,7 +295,12 @@ CrashReport parse_sanitizer_output(std::string_view log, int exit_code, int term
         if (!line.empty() && line.back() == '\r')
             line.pop_back();
         if (line.find("allocated by thread") != std::string::npos ||
-            line.find("freed by thread") != std::string::npos) {
+            line.find("freed by thread") != std::string::npos ||
+            line.find("Previous write of size") != std::string::npos ||
+            line.find("Previous read of size") != std::string::npos ||
+            line.find("Previous atomic write of size") != std::string::npos ||
+            line.find("Previous atomic read of size") != std::string::npos ||
+            line.find("Location is ") != std::string::npos || line.find("Mutex M") != std::string::npos) {
             secondary_stack = true;
         }
 
@@ -276,7 +343,7 @@ CrashReport parse_sanitizer_output(std::string_view log, int exit_code, int term
                 report.error_kind = trim(line.substr(pos + 10));
             }
             excerpt_lines.push_back(line);
-        } else if (line.find("runtime error:") != std::string::npos) {
+        } else if (is_ubsan_runtime_error_line(line)) {
             has_sanitizer_error = true;
             if (report.sanitizer.empty())
                 report.sanitizer = "UndefinedBehaviorSanitizer";
@@ -287,6 +354,17 @@ CrashReport parse_sanitizer_output(std::string_view log, int exit_code, int term
             excerpt_lines.push_back(line);
         } else if (line.find("SUMMARY:") != std::string::npos) {
             report.summary_line = trim(line);
+            const size_t ubsan_pos = line.find("UndefinedBehaviorSanitizer:");
+            if (ubsan_pos != std::string::npos) {
+                has_sanitizer_error = true;
+                if (report.sanitizer.empty())
+                    report.sanitizer = "UndefinedBehaviorSanitizer";
+                if (report.error_kind.empty()) {
+                    std::string rest = trim(line.substr(ubsan_pos + 27));
+                    const size_t sp = rest.find(' ');
+                    report.error_kind = (sp == std::string::npos) ? rest : rest.substr(0, sp);
+                }
+            }
             excerpt_lines.push_back(line);
         } else {
             const std::string t = trim(line);
@@ -367,15 +445,83 @@ CrashReport prove_crash(const std::string& binary_path, const std::string& input
 
 bool minimize_crash_input(const std::string& binary_path, const std::string& input_path, const std::string& out_path,
                           int timeout_sec, const std::string& working_directory) {
+    if (!std::filesystem::exists(binary_path) || !std::filesystem::exists(input_path)) {
+        return false;
+    }
     const std::string abs_bin = std::filesystem::absolute(binary_path).lexically_normal().string();
     const std::string abs_in = std::filesystem::absolute(input_path).lexically_normal().string();
     const std::string abs_out = std::filesystem::absolute(out_path).lexically_normal().string();
-    auto proc =
-        run_process({abs_bin, "-minimize_crash=1", "-max_total_time=" + std::to_string(std::max(3, timeout_sec - 2)),
-                     "-exact_artifact_path=" + abs_out, abs_in},
-                    {{"ASAN_OPTIONS", "detect_leaks=0:symbolize=0:abort_on_error=0"}}, timeout_sec, true, true, {},
-                    working_directory);
-    if (proc.launch_failed) {
+    std::error_code ec;
+    std::filesystem::remove(abs_out, ec);
+
+    const int budget_sec = std::max(3, timeout_sec - 2);
+    auto proc = run_process({abs_bin, "-minimize_crash=1", "-max_total_time=" + std::to_string(budget_sec),
+                             "-exact_artifact_path=" + abs_out, abs_in},
+                            {{"ASAN_OPTIONS", "detect_leaks=0:symbolize=0:abort_on_error=0"}}, timeout_sec, true, true,
+                            {}, working_directory);
+    if (!proc.launch_failed && std::filesystem::exists(abs_out) && std::filesystem::file_size(abs_out) > 0) {
+        return true;
+    }
+    std::filesystem::remove(abs_out, ec);
+
+    // Fallback: time-budgeted delta-debugging (ddmin) for standalone / AFL++ targets.
+    const double deadline = monotonic_seconds() + static_cast<double>(budget_sec);
+    const int per_run_timeout = std::clamp(timeout_sec / 4, 2, 10);
+    const CrashReport baseline = prove_crash(abs_bin, abs_in, per_run_timeout, working_directory);
+    if (!baseline.crashed) {
+        return false;
+    }
+
+    std::ifstream ifs(abs_in, std::ios::binary);
+    if (!ifs) {
+        return false;
+    }
+    std::vector<uint8_t> cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (cur.empty()) {
+        return false;
+    }
+
+    TempFileGuard tmp_guard{abs_out + ".ddmin.tmp"};
+    auto same_crash = [&](const std::vector<uint8_t>& cand) -> bool {
+        if (!write_binary_file(tmp_guard.path, cand)) {
+            return false;
+        }
+        const CrashReport r = prove_crash(abs_bin, tmp_guard.path, per_run_timeout, working_directory);
+        return r.crashed && r.outcome == baseline.outcome && r.sanitizer == baseline.sanitizer &&
+               r.error_kind == baseline.error_kind &&
+               (!baseline.deduplicated || (r.deduplicated && r.stack_hash == baseline.stack_hash));
+    };
+
+    size_t n = 2;
+    while (cur.size() > 1 && monotonic_seconds() < deadline) {
+        const size_t chunk_len = (cur.size() + n - 1) / n;
+        bool reduced = false;
+        for (size_t i = 0; i < n && monotonic_seconds() < deadline; ++i) {
+            const size_t start = i * chunk_len;
+            if (start >= cur.size()) {
+                break;
+            }
+            const size_t end = std::min(cur.size(), start + chunk_len);
+            std::vector<uint8_t> cand;
+            cand.reserve(cur.size() - (end - start));
+            cand.insert(cand.end(), cur.begin(), cur.begin() + static_cast<std::ptrdiff_t>(start));
+            cand.insert(cand.end(), cur.begin() + static_cast<std::ptrdiff_t>(end), cur.end());
+            if (!cand.empty() && same_crash(cand)) {
+                cur = std::move(cand);
+                n = std::max<size_t>(2, n - 1);
+                reduced = true;
+                break;
+            }
+        }
+        if (!reduced) {
+            if (n >= cur.size()) {
+                break;
+            }
+            n = std::min(cur.size(), n * 2);
+        }
+    }
+
+    if (!write_binary_file(abs_out, cur)) {
         return false;
     }
     return std::filesystem::exists(abs_out) && std::filesystem::file_size(abs_out) > 0;
