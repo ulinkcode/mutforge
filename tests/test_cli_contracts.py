@@ -388,6 +388,32 @@ def main() -> int:
         assert "find_package(mutforge 0.5 REQUIRED)" in Path(init_json["cmake_path"]).read_text(encoding="utf-8")
         assert run_cli([mutforge, "validate", init_json["spec_path"]], caller).returncode == 0
 
+        # Round 3: `mutforge init --symbol` rejects invalid C identifiers, and `mutforge draft` warns on
+        # zero-width bitfields and unnamed/anonymous nested fields.
+        bad_sym = run_cli(
+            [mutforge, "init", "--name", "myproto2", "-o", str(tmp / "bad_sym_proj"), "--symbol", "bad;ident"],
+            caller,
+        )
+        assert bad_sym.returncode == 2, bad_sym.stderr
+        zbf_c = tmp / "zbf_anon.c"
+        zbf_c.write_text(
+            "#include <stdint.h>\n"
+            "struct ZbfAnon {\n"
+            "  uint8_t a:3;\n"
+            "  unsigned int : 0;\n"
+            "  struct { uint16_t nested; };\n"
+            "  uint8_t tail;\n"
+            "};\n",
+            encoding="utf-8",
+        )
+        zbf_run = run_cli([mutforge, "draft", str(zbf_c), "--struct", "ZbfAnon"], caller)
+        assert zbf_run.returncode == 0, zbf_run.stderr + zbf_run.stdout
+        zbf_spec = json.loads(zbf_run.stdout)
+        zbf_names = [f["name"] for f in zbf_spec["fields"]]
+        assert "bitfield_0" in zbf_names and "tail" in zbf_names, zbf_names
+        assert "zero-width bitfield" in zbf_run.stderr, zbf_run.stderr
+        assert "unnamed/anonymous field" in zbf_run.stderr, zbf_run.stderr
+
         # v0.5.0: `mutforge fuzz --engine aflpp` orchestration + fail-closed handshake check (via stub afl-fuzz).
         stub_afl = tmp / "fake_afl_fuzz.py"
         stub_afl.write_text(

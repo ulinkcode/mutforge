@@ -343,9 +343,29 @@ int cmd_draft(const std::vector<std::string>& args) {
             max_align = std::max(max_align, width_bytes);
             continue;
         }
+        if (f.is_bitfield && f.bit_width == 0) {
+            const std::string& base_ty = !f.desugared_type.empty() ? f.desugared_type : f.type;
+            size_t align_bytes = scalar_type_bytes(base_ty);
+            if (align_bytes == 0) {
+                align_bytes = 4;
+            }
+            if (!chosen->is_packed && align_bytes > 1 && (host_offset % align_bytes) != 0) {
+                host_offset += align_bytes - (host_offset % align_bytes);
+            }
+            max_align = std::max(max_align, align_bytes);
+            notes.push_back("WARNING: struct '" + chosen->name + "' contains zero-width bitfield alignment barrier ('" +
+                            base_ty + " : 0') — verify wire byte boundary");
+            ++fi;
+            continue;
+        }
 
         ++fi;
-        if (f.name.empty() || !used_names.insert(f.name).second) {
+        if (f.name.empty()) {
+            notes.push_back("WARNING: struct '" + chosen->name + "' contains unnamed/anonymous field ('" + f.type +
+                            "') — skipped; manually model nested fields");
+            continue;
+        }
+        if (!used_names.insert(f.name).second) {
             continue;
         }
         size_t fsize = 0;

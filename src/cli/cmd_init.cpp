@@ -215,6 +215,9 @@ int cmd_init(const std::vector<std::string>& args) {
     if (symbol_name.empty()) {
         symbol_name = proto_name + "_parse";
     }
+    if (!is_safe_ident(symbol_name)) {
+        throw CliUsageError("--symbol must be a valid C identifier ([A-Za-z_][A-Za-z0-9_]*)");
+    }
 
     const fs::path dir(out_dir);
     const fs::path spec_path = dir / (proto_name + ".spec.json");
