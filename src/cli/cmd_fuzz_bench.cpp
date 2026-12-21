@@ -18,18 +18,21 @@ void print_fuzz_help() {
         << "Usage:\n"
         << "  mutforge fuzz <fuzzer_bin> [options]\n"
         << "  mutforge fuzz --resume --out <run_dir> [--time <sec>]\n\n"
-        << "Run a fail-closed LibFuzzer campaign in an isolated run directory.\n\n"
+        << "Run a fail-closed LibFuzzer or AFL++ campaign in an isolated run directory.\n\n"
         << "Options:\n"
+        << "  --engine <name>           Fuzzing engine: libfuzzer (default) or aflpp\n"
         << "  --spec <spec.json>        FrameSpec for MutForge structure-aware mutator\n"
         << "  --time <sec>              Fuzzing time budget in seconds (1..86400, default: 15)\n"
         << "  --corpus <dir>            Copy initial seeds from an existing corpus directory\n"
-        << "  --auto-seed <N>           Explicitly generate N initial seeds from --spec (0..100000, default: 0)\n"
-        << "  --dict <file>             Pass LibFuzzer dictionary (-dict=<file>)\n"
+        << "  --auto-seed <N>           Explicitly generate N initial seeds from --spec (0..100000, default: 0; aflpp+spec: 8)\n"
+        << "  --dict <file>             Pass dictionary (-dict=<file> or AFL++ -x <file> / MUTFORGE_DICT)\n"
         << "  --jobs <N>                Pass LibFuzzer -jobs=<N>\n"
         << "  --workers <N>             Pass LibFuzzer -workers=<N>\n"
         << "  --rss-limit-mb <MB>       Pass LibFuzzer -rss_limit_mb=<MB>\n"
         << "  --timeout-per-input <sec> Pass LibFuzzer -timeout=<sec>\n"
         << "  --fuzzer-arg <flag>       Pass an extra raw LibFuzzer flag (repeatable)\n"
+        << "  --afl-only                Set AFL_CUSTOM_MUTATOR_ONLY=1 when --engine aflpp\n"
+        << "  --target-arg <arg>        Target argument for --engine aflpp (repeatable, default: @@)\n"
         << "  --target-cwd <dir>        Run the target with this cwd (default: caller cwd; multi-job: job_logs/)\n"
         << "  -o, --out <dir>           Output directory (default: ./mutforge_runs/fuzz_<timestamp>_<pid>)\n"
         << "  --resume                  Resume existing run in --out (restores & verifies run.json identity)\n"
@@ -72,6 +75,7 @@ int cmd_fuzz(const std::vector<std::string>& args) {
     }
 
     CampaignOptions opt;
+    opt.engine.clear(); // empty lets --resume inherit recorded engine from run.json
     std::string out_dir;
     size_t start_idx = 0;
     if (!args.empty() && !args[0].empty() && args[0][0] != '-') {
@@ -80,7 +84,12 @@ int cmd_fuzz(const std::vector<std::string>& args) {
     }
 
     for (size_t i = start_idx; i < args.size(); ++i) {
-        if (args[i] == "--spec") {
+        if (args[i] == "--engine") {
+            opt.engine = to_lower_copy(require_value(args, i, "--engine"));
+            if (opt.engine != "libfuzzer" && opt.engine != "aflpp") {
+                throw CliUsageError("--engine must be 'libfuzzer' or 'aflpp'");
+            }
+        } else if (args[i] == "--spec") {
             opt.spec_path = require_value(args, i, "--spec");
         } else if (args[i] == "--time") {
             opt.duration_sec = static_cast<int>(parse_int_strict(require_value(args, i, "--time"), "--time", 1, 86400));
@@ -111,6 +120,10 @@ int cmd_fuzz(const std::vector<std::string>& args) {
             opt.extra_fuzzer_args.push_back("-timeout=" + std::to_string(to));
         } else if (args[i] == "--fuzzer-arg") {
             opt.extra_fuzzer_args.push_back(require_value(args, i, "--fuzzer-arg"));
+        } else if (args[i] == "--afl-only") {
+            opt.afl_only = true;
+        } else if (args[i] == "--target-arg") {
+            opt.target_args.push_back(require_value(args, i, "--target-arg"));
         } else if (args[i] == "--target-cwd") {
             opt.target_cwd = require_value(args, i, "--target-cwd");
         } else if (args[i] == "--resume") {
@@ -136,6 +149,7 @@ int cmd_fuzz(const std::vector<std::string>& args) {
     auto st = run_campaign(opt);
 
     Json report = Json::object();
+    report["engine"] = st.engine;
     report["ok"] = st.ok;
     report["stop_reason"] = st.stop_reason;
     if (!opt.spec_path.empty() || st.runtime_verified) {
@@ -154,6 +168,9 @@ int cmd_fuzz(const std::vector<std::string>& args) {
     report["elapsed_sec"] = st.elapsed_sec;
     report["total_runs"] = st.total_runs;
     report["execs_per_sec"] = st.execs_per_sec;
+    if (st.bitmap_cvg_percent >= 0.0) {
+        report["bitmap_cvg_percent"] = st.bitmap_cvg_percent;
+    }
     report["crash_files"] = st.crash_files;
     report["new_crash_files"] = st.new_crash_files;
     report["unique_crashes"] = st.unique_crashes;

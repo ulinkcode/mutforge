@@ -1,59 +1,16 @@
+#include "handshake_internal.hpp"
 #include <mutforge/checksum.hpp>
 #include <mutforge/json.hpp>
 #include <mutforge/mutator.hpp>
 
-#include <unistd.h>
-
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <memory>
 #include <string>
 
 extern "C" size_t LLVMFuzzerMutate(uint8_t* Data, size_t Size, size_t MaxSize);
 
 namespace {
-
-void write_handshake_if_requested(const std::string& spec_name, const std::string& spec_sha256) {
-    const char* hs_path = std::getenv("MUTFORGE_HANDSHAKE_FILE");
-    if (!hs_path || !*hs_path) {
-        return;
-    }
-    const char* nonce = std::getenv("MUTFORGE_HANDSHAKE_NONCE");
-    const long pid = static_cast<long>(getpid());
-
-    mutforge::Json obj = mutforge::Json::object();
-    obj["ready"] = true;
-    obj["hash_algorithm"] = "sha256";
-    obj["nonce"] = nonce ? std::string(nonce) : std::string();
-    obj["spec_sha256"] = spec_sha256;
-    obj["spec_name"] = spec_name;
-    obj["pid"] = static_cast<int64_t>(pid);
-
-    // Per-PID staging filename prevents concurrent -jobs/-workers processes from racing on a shared .tmp file.
-    const std::string tmp_path = std::string(hs_path) + ".tmp." + std::to_string(pid);
-    {
-        std::ofstream ofs(tmp_path, std::ios::trunc);
-        if (!ofs) {
-            std::fprintf(stderr, "[mutforge_rt] fatal: failed to write MUTFORGE_HANDSHAKE_FILE '%s'\n", hs_path);
-            std::fflush(stderr);
-            std::_Exit(2);
-        }
-        ofs << obj.dump() << "\n";
-        ofs.flush();
-        if (!ofs) {
-            std::fprintf(stderr, "[mutforge_rt] fatal: failed to flush MUTFORGE_HANDSHAKE_FILE '%s'\n", hs_path);
-            std::fflush(stderr);
-            std::_Exit(2);
-        }
-    }
-    if (std::rename(tmp_path.c_str(), hs_path) != 0) {
-        std::remove(tmp_path.c_str());
-        std::fprintf(stderr, "[mutforge_rt] fatal: failed to commit MUTFORGE_HANDSHAKE_FILE '%s'\n", hs_path);
-        std::fflush(stderr);
-        std::_Exit(2);
-    }
-}
 
 const mutforge::StructureMutator* get_mutator() {
     static std::unique_ptr<mutforge::StructureMutator> instance = []() -> std::unique_ptr<mutforge::StructureMutator> {
@@ -67,7 +24,7 @@ const mutforge::StructureMutator* get_mutator() {
             const std::string spec_name = spec.name;
             auto mut =
                 std::make_unique<mutforge::StructureMutator>(std::move(spec), mutforge::mutator_config_from_env());
-            write_handshake_if_requested(spec_name, spec_sha256);
+            (void)mutforge::internal::write_handshake_if_requested(spec_name, spec_sha256, "[mutforge_rt]", true);
             return mut;
         } catch (const std::exception& e) {
             // Fail closed: never silently degrade to raw byte mutation when MUTFORGE_SPEC is explicitly configured.

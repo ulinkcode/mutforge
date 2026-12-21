@@ -4,8 +4,11 @@
 #include <mutforge/mutator.hpp>
 #include <mutforge/process.hpp>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -265,12 +268,317 @@ bool preflight_runtime_handshake(const std::string& bin_path, const std::string&
     return false;
 }
 
+std::optional<std::string> locate_afl_mutator_lib() {
+    if (const char* env_lib = std::getenv("MUTFORGE_AFL_LIB"); env_lib && *env_lib) {
+        if (fs::exists(env_lib) && fs::is_regular_file(env_lib)) {
+            return fs::absolute(env_lib).lexically_normal().string();
+        }
+        return std::nullopt;
+    }
+    char exe_buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        exe_buf[n] = '\0';
+        const fs::path exe_dir = fs::path(exe_buf).parent_path();
+        const fs::path candidates[] = {
+            exe_dir / "libmutforge_afl.so",
+            exe_dir / "../lib/libmutforge_afl.so",
+            exe_dir / "libmutforge_afl.dylib",
+            exe_dir / "../lib/libmutforge_afl.dylib",
+        };
+        for (const auto& c : candidates) {
+            if (fs::exists(c) && fs::is_regular_file(c)) {
+                return fs::absolute(c).lexically_normal().string();
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<uint64_t> parse_kv_uint(std::string_view text, std::string_view key) {
+    size_t line_start = 0;
+    while (line_start < text.size()) {
+        size_t line_end = text.find('\n', line_start);
+        if (line_end == std::string_view::npos) {
+            line_end = text.size();
+        }
+        std::string_view line = text.substr(line_start, line_end - line_start);
+        line_start = line_end + 1;
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos) {
+            continue;
+        }
+        if (trim_copy(line.substr(0, colon)) != key) {
+            continue;
+        }
+        const std::string val = trim_copy(line.substr(colon + 1));
+        uint64_t out = 0;
+        size_t digits = 0;
+        while (digits < val.size() && val[digits] >= '0' && val[digits] <= '9') {
+            out = out * 10 + static_cast<uint64_t>(val[digits] - '0');
+            ++digits;
+        }
+        if (digits > 0) {
+            return out;
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+std::optional<double> parse_kv_double(std::string_view text, std::string_view key) {
+    size_t line_start = 0;
+    while (line_start < text.size()) {
+        size_t line_end = text.find('\n', line_start);
+        if (line_end == std::string_view::npos) {
+            line_end = text.size();
+        }
+        std::string_view line = text.substr(line_start, line_end - line_start);
+        line_start = line_end + 1;
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos) {
+            continue;
+        }
+        if (trim_copy(line.substr(0, colon)) != key) {
+            continue;
+        }
+        const std::string val = trim_copy(line.substr(colon + 1));
+        try {
+            return std::stod(val);
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+CampaignStats run_aflpp_campaign(const CampaignOptions& opt, ResolvedCampaign& rc) {
+    CampaignStats stats;
+    stats.engine = "aflpp";
+    stats.run_dir = opt.work_dir.string();
+    stats.time_budget_sec = opt.duration_sec;
+
+    const fs::path abs_work_dir = fs::absolute(opt.work_dir).lexically_normal();
+    const fs::path corpus_dir = opt.work_dir / "corpus";
+    const fs::path artifact_dir = opt.work_dir / "artifacts";
+    const fs::path afl_out_dir = opt.work_dir / "afl_out";
+    const fs::path handshake_file = opt.work_dir / ".mutforge_rt_handshake";
+    const fs::path manifest_path = opt.work_dir / "run.json";
+    const fs::path abs_corpus_dir = abs_work_dir / "corpus";
+    const fs::path abs_afl_out_dir = abs_work_dir / "afl_out";
+    const fs::path abs_handshake_file = abs_work_dir / ".mutforge_rt_handshake";
+
+    std::string afl_lib_path;
+    if (!rc.abs_spec.empty() && rc.loaded_spec) {
+        auto found = locate_afl_mutator_lib();
+        if (!found) {
+            stats.ok = false;
+            stats.stop_reason = "runtime_not_loaded";
+            stats.error = "could not locate libmutforge_afl.so for --engine aflpp --spec (set MUTFORGE_AFL_LIB)";
+            return stats;
+        }
+        afl_lib_path = *found;
+    }
+
+    fs::create_directories(corpus_dir);
+    fs::create_directories(artifact_dir);
+    fs::create_directories(afl_out_dir);
+
+    seed_fresh_corpus(opt, rc, corpus_dir);
+    for (const auto& entry : fs::directory_iterator(corpus_dir)) {
+        if (entry.is_regular_file()) {
+            ++stats.initial_seeds;
+        }
+    }
+    if (!opt.resume && stats.initial_seeds == 0) {
+        stats.ok = false;
+        stats.stop_reason = "empty_corpus";
+        stats.error = "AFL++ requires a non-empty initial corpus; pass --corpus <dir> or --spec <spec.json>";
+        return stats;
+    }
+
+    const std::string corpus_sha256_at_start = hash_directory_sha256(corpus_dir);
+    std::unordered_set<std::string> prior_artifacts;
+    for (const auto& entry : fs::directory_iterator(artifact_dir)) {
+        if (entry.is_regular_file()) {
+            prior_artifacts.insert(entry.path().filename().string());
+        }
+    }
+
+    if (!opt.resume) {
+        rc.manifest = build_run_manifest(opt, rc, corpus_sha256_at_start);
+        write_text_file(manifest_path.string(), rc.manifest.dump(2) + "\n");
+    }
+    stats.manifest_path = manifest_path.string();
+
+    {
+        std::error_code ec;
+        fs::remove(handshake_file, ec);
+    }
+
+    const std::string afl_bin = read_env_or("MUTFORGE_AFL_FUZZ", "afl-fuzz");
+    const std::string campaign_nonce = generate_nonce_hex();
+
+    std::vector<std::pair<std::string, std::string>> env = {
+        {"AFL_SKIP_CPUFREQ", "1"},
+        {"AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES", "1"},
+        {"AFL_NO_UI", "1"},
+        {"AFL_NO_AFFINITY", "1"},
+        {"ASAN_OPTIONS", "detect_leaks=0:symbolize=1:abort_on_error=0"},
+        {"UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1"},
+    };
+    if (opt.resume) {
+        env.emplace_back("AFL_AUTORESUME", "1");
+    }
+    if (!rc.abs_spec.empty()) {
+        env.emplace_back("AFL_CUSTOM_MUTATOR_LIBRARY", afl_lib_path);
+        env.emplace_back("MUTFORGE_SPEC", rc.abs_spec);
+        env.emplace_back("MUTFORGE_HANDSHAKE_FILE", abs_handshake_file.string());
+        env.emplace_back("MUTFORGE_HANDSHAKE_NONCE", campaign_nonce);
+        if (!rc.abs_dict.empty()) {
+            env.emplace_back("MUTFORGE_DICT", rc.abs_dict);
+        }
+        if (opt.afl_only) {
+            env.emplace_back("AFL_CUSTOM_MUTATOR_ONLY", "1");
+        }
+    }
+
+    std::vector<std::string> argv = {
+        afl_bin,
+        "-V",
+        std::to_string(opt.duration_sec),
+        "-i",
+        opt.resume ? std::string("-") : abs_corpus_dir.string(),
+        "-o",
+        abs_afl_out_dir.string(),
+    };
+    if (!rc.abs_dict.empty()) {
+        argv.push_back("-x");
+        argv.push_back(rc.abs_dict);
+    }
+    argv.push_back("--");
+    argv.push_back(rc.abs_binary);
+    if (opt.target_args.empty()) {
+        argv.push_back("@@");
+    } else {
+        for (const auto& a : opt.target_args) {
+            argv.push_back(a);
+        }
+    }
+
+    const int hard_timeout_sec = opt.duration_sec + 30;
+    stats.hard_timeout_sec = hard_timeout_sec;
+
+    const std::string run_started_utc = current_utc_iso8601();
+    std::cerr << "[mutforge] running AFL++ (" << afl_bin << ") on " << rc.abs_binary
+              << " (budget=" << opt.duration_sec << "s, initial_seeds=" << stats.initial_seeds
+              << ", out=" << opt.work_dir.string() << ")...\n";
+
+    const double t0 = monotonic_sec();
+    auto proc = run_process(argv, env, hard_timeout_sec, true, true, {}, rc.target_cwd_abs);
+    const double t1 = monotonic_sec();
+
+    stats.elapsed_sec = t1 - t0;
+    stats.exit_code = proc.exit_code;
+    stats.term_signal = proc.term_signal;
+    write_text_file((opt.work_dir / "fuzzer.log").string(), proc.output);
+
+    // Parse <afl_out>/default/fuzzer_stats if produced.
+    const fs::path stats_path = afl_out_dir / "default" / "fuzzer_stats";
+    bool has_afl_stats = false;
+    if (fs::exists(stats_path)) {
+        std::ifstream ifs(stats_path);
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const std::string text = oss.str();
+        if (auto execs = parse_kv_uint(text, "execs_done")) {
+            stats.total_runs = *execs;
+            has_afl_stats = true;
+        }
+        if (auto eps = parse_kv_double(text, "execs_per_sec")) {
+            stats.execs_per_sec = static_cast<uint64_t>(*eps);
+        }
+        if (auto cvg = parse_kv_double(text, "bitmap_cvg")) {
+            stats.bitmap_cvg_percent = *cvg;
+        }
+    }
+
+    // Mirror AFL++ crash artifacts into managed artifacts/ directory for unified triage.
+    const fs::path afl_crashes_dir = afl_out_dir / "default" / "crashes";
+    if (fs::exists(afl_crashes_dir) && fs::is_directory(afl_crashes_dir)) {
+        for (const auto& entry : fs::directory_iterator(afl_crashes_dir)) {
+            if (!entry.is_regular_file()) {
+                continue;
+            }
+            const std::string fname = entry.path().filename().string();
+            if (fname == "README.txt") {
+                continue;
+            }
+            std::error_code ec;
+            fs::copy_file(entry.path(), artifact_dir / fname, fs::copy_options::overwrite_existing, ec);
+        }
+    }
+
+    std::vector<fs::path> artifact_paths;
+    triage_campaign_artifacts(rc, artifact_dir, prior_artifacts, stats, artifact_paths);
+
+    if (!rc.abs_spec.empty() && rc.loaded_spec) {
+        stats.runtime_verified =
+            verify_handshake_json(handshake_file, campaign_nonce, rc.spec_sha256, rc.loaded_spec->name);
+    }
+
+    if (proc.launch_failed) {
+        stats.ok = false;
+        stats.stop_reason = "launch_error";
+        stats.error = proc.launch_error.empty() ? ("failed to execute afl-fuzz: " + afl_bin) : proc.launch_error;
+    } else if (!rc.abs_spec.empty() && !stats.runtime_verified) {
+        stats.ok = false;
+        stats.stop_reason = "runtime_not_loaded";
+        stats.error = "MUTFORGE_SPEC was provided for --engine aflpp, but libmutforge_afl did not emit a valid "
+                      "runtime handshake (nonce/spec_sha256 mismatch)";
+    } else if (proc.timed_out) {
+        stats.ok = false;
+        stats.stop_reason = "hard_timeout";
+        stats.error = "afl-fuzz exceeded hard timeout (" + std::to_string(hard_timeout_sec) + "s)";
+    } else if (stats.unique_crashes > 0 || stats.undeduplicated_crashes > 0) {
+        stats.ok = true;
+        stats.stop_reason = "crash_found";
+    } else if (has_afl_stats && proc.exit_code == 0 && proc.term_signal == 0) {
+        stats.ok = true;
+        stats.stop_reason = "time_budget";
+    } else if (!has_afl_stats) {
+        stats.ok = false;
+        stats.stop_reason = "no_fuzzer_stats";
+        stats.error = "afl-fuzz did not produce default/fuzzer_stats (exit=" + std::to_string(proc.exit_code) +
+                      ", signal=" + std::to_string(proc.term_signal) + ")";
+        const std::string tail = extract_last_nonempty_line(proc.output);
+        if (!tail.empty()) {
+            stats.error += "; last output: " + tail;
+        }
+    } else {
+        stats.ok = false;
+        stats.stop_reason = proc.term_signal != 0 ? "signal" : "nonzero_exit";
+        stats.error = "afl-fuzz ended unexpectedly (exit=" + std::to_string(proc.exit_code) +
+                      ", signal=" + std::to_string(proc.term_signal) + ")";
+    }
+
+    append_run_record(rc.manifest, manifest_path, opt, rc, stats, run_started_utc, corpus_sha256_at_start);
+    std::cerr << "[mutforge] AFL++ finished in " << std::fixed << std::setprecision(2) << stats.elapsed_sec
+              << "s (execs=" << stats.total_runs << ", stop_reason=" << stats.stop_reason
+              << ", unique_crashes=" << stats.unique_crashes << ")\n";
+    return stats;
+}
+
 CampaignStats run_campaign(const CampaignOptions& opt) {
     CampaignStats stats;
     stats.run_dir = opt.work_dir.string();
     stats.time_budget_sec = opt.duration_sec;
 
     ResolvedCampaign rc = resolve_and_validate_campaign(opt);
+    stats.engine = rc.engine;
+    if (rc.engine == "aflpp") {
+        return run_aflpp_campaign(opt, rc);
+    }
 
     const fs::path abs_work_dir = fs::absolute(opt.work_dir).lexically_normal();
     const fs::path corpus_dir = opt.work_dir / "corpus";

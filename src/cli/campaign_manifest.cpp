@@ -133,7 +133,8 @@ void clear_profraw_files(const fs::path& work_dir) {
 }
 
 void clear_managed_campaign_outputs(const fs::path& work_dir) {
-    const fs::path managed_dirs[] = {work_dir / "corpus", work_dir / "artifacts", work_dir / "job_logs"};
+    const fs::path managed_dirs[] = {work_dir / "corpus", work_dir / "artifacts", work_dir / "job_logs",
+                                     work_dir / "afl_out"};
     for (const auto& d : managed_dirs) {
         if (fs::exists(d)) {
             fs::remove_all(d);
@@ -189,6 +190,12 @@ ResolvedCampaign resolve_and_validate_campaign(const CampaignOptions& opt) {
         }
 
         // Restore omitted parameters from run.json so `mutforge fuzz --resume --out <dir> --time 60` just works.
+        const std::string rec_engine = json_str_or(prev, "engine", "libfuzzer");
+        rc.engine = opt.engine.empty() ? rec_engine : opt.engine;
+        if (rc.engine != rec_engine) {
+            throw std::runtime_error("--resume mismatch: engine changed (recorded '" + rec_engine + "', current '" +
+                                     rc.engine + "')");
+        }
         const std::string eff_bin = !opt.bin_path.empty() ? opt.bin_path : json_str_or(prev, "binary_path_abs");
         const std::string eff_spec = !opt.spec_path.empty() ? opt.spec_path : json_str_or(prev, "spec_path_abs");
         const std::string eff_dict = !norm.dict_path.empty() ? norm.dict_path : json_str_or(prev, "dict_path_abs");
@@ -299,6 +306,10 @@ ResolvedCampaign resolve_and_validate_campaign(const CampaignOptions& opt) {
     }
 
     // Fresh run (not --resume).
+    rc.engine = opt.engine.empty() ? "libfuzzer" : opt.engine;
+    if (rc.engine != "libfuzzer" && rc.engine != "aflpp") {
+        throw CliUsageError("--engine must be 'libfuzzer' or 'aflpp'");
+    }
     ensure_executable_file(opt.bin_path, "fuzzer binary");
     rc.abs_binary = fs::absolute(opt.bin_path).lexically_normal().string();
     rc.bin_sha256 = sha256_file_hex(rc.abs_binary);
@@ -324,6 +335,9 @@ ResolvedCampaign resolve_and_validate_campaign(const CampaignOptions& opt) {
     rc.effective_jobs = norm.jobs;
     rc.configured_workers = norm.workers;
     rc.auto_seed_count = opt.auto_seed_count;
+    if (rc.engine == "aflpp" && rc.loaded_spec && rc.abs_input_corpus.empty() && !opt.auto_seed_explicit) {
+        rc.auto_seed_count = 8; // AFL++ requires a non-empty initial corpus directory.
+    }
     rc.canonical_extra_args = std::move(norm.remaining_sorted);
 
     if (!opt.target_cwd.empty()) {
@@ -354,6 +368,7 @@ Json build_run_manifest(const CampaignOptions& opt, const ResolvedCampaign& rc,
                         const std::string& initial_corpus_sha256) {
     Json j = Json::object();
     j["schema_version"] = 4;
+    j["engine"] = rc.engine;
     j["hash_algorithm"] = "sha256";
     j["created_utc"] = current_utc_iso8601();
     j["binary_path"] = opt.bin_path;

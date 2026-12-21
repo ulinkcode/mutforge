@@ -13,6 +13,7 @@
 namespace mutforge::cli {
 
 struct CampaignOptions {
+    std::string engine = "libfuzzer"; // "libfuzzer" or "aflpp"
     std::string bin_path;
     std::string spec_path;
     std::string dict_path;
@@ -21,6 +22,8 @@ struct CampaignOptions {
     int workers = 0; // 0 means LibFuzzer auto worker selection
     bool jobs_explicit = false;
     bool workers_explicit = false;
+    bool afl_only = false;
+    std::vector<std::string> target_args; // AFL++ target args (default: {"@@"})
     fs::path work_dir;
     std::string target_cwd;
     std::string path_filter;
@@ -33,6 +36,7 @@ struct CampaignOptions {
 };
 
 struct ResolvedCampaign {
+    std::string engine = "libfuzzer";
     std::string abs_binary;
     std::string abs_spec;
     std::string abs_dict;
@@ -53,6 +57,7 @@ struct ResolvedCampaign {
 };
 
 struct CampaignStats {
+    std::string engine = "libfuzzer";
     bool ok = false;
     bool runtime_verified = false;
     std::string stop_reason;
@@ -67,6 +72,7 @@ struct CampaignStats {
     double elapsed_sec = 0.0;
     uint64_t total_runs = 0;
     uint64_t execs_per_sec = 0;
+    double bitmap_cvg_percent = -1.0; // AFL++ bitmap coverage when reported
     size_t new_crash_files = 0;
     size_t crash_files = 0;
     size_t unique_crashes = 0;
