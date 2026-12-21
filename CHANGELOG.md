@@ -1,12 +1,12 @@
 # Changelog
 
-## 0.4.0 (Unreleased)
+## 0.4.0 (Preview)
 
 - Reused parser/serializer/mutation workspaces, removed switch child copies, cached length/discriminator references, added compact switch dispatch, and accelerated CRC32-IEEE/CRC16-Modbus while preserving golden mutation trajectories.
 - Added release `mutforge_mutator_microbench` coverage for `modbus_rtu`, `png`, and `demo_proto`; five-round medians improved 2.00x–2.20x with unchanged golden hashes and lower/equal RSS.
 - Re-ran the three 5-minute libmodbus evidence: all runs coverage-complete, MutForge median branches 28.19% vs Plain 21.51% (+6.68 pp, 3/3 wins). Median throughput was 70,659 exec/s, about 19% above v0.3 but below the 120,000 exec/s v0.4 target; the 60-minute long-run gate remains closed.
 
-## 0.3.0 (Unreleased)
+## 0.3.0 (Preview)
 
 ### Added
 - `switch` conditional tagged-union primitive (up to nesting depth 4) plus `crc16_modbus` and `adler32` checksums.
