@@ -45,4 +45,4 @@ clang++ -std=c++20 $FUZZ_FLAGS $COAP_INC "$SCRIPT_DIR/fuzz_coap.cpp" "$COAP_LIB"
   --spec "$REPO_ROOT/examples/coap.spec.json" \
   --filter "coap_pdu.c" \
   --time "$DURATION" \
-  --out "$WORK_DIR/bench_out"
+  --out "$WORK_DIR/bench_$(date +%Y%m%d_%H%M%S)"

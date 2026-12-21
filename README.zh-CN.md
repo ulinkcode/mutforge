@@ -4,23 +4,31 @@
 
 [English](README.md) | 简体中文
 
-C++20 结构感知变异器、覆盖率卡点分支分析器与 ASan 崩溃验真工具，支持 LibFuzzer、AFL++ 与 stdio MCP。
+面向 LibFuzzer 的 C++20 结构感知变异器、覆盖率卡点分支分析器与崩溃验真工具（附带 AFL++ C ABI 共享库原型与 stdio MCP 封装）。
 
 ## 简介
 
-MutForge 通过声明式 JSON 描述二进制协议帧结构（`const_bytes`、`uint`、`bitfield`、`bytes`、`length_of`、`checksum`、`tlv_list`、`chunk_list`、`switch`），在 C++20 变异热路径中自动维护长度、位域与校验和（`crc32_ieee`、`crc16_modbus`、`adler32`、`sum16`、`inet_csum16`、`xor8`）。
+MutForge 通过声明式 JSON（[FrameSpec 参考文档](docs/framespec.md)）描述二进制协议帧结构（`const_bytes`、`uint`、`bitfield`、`bytes`、`length_of`、`checksum`、`tlv_list`、`chunk_list`、`switch`），在 C++20 变异热路径中自动维护长度、位域与校验和（`crc32_ieee`、`crc16_modbus`、`adler32`、`sum16`、`inet_csum16`、`xor8`）。
 
 包含组件：
-- `mutforge_fuzzer_rt` — 静态库，提供 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`
-- `libmutforge_afl.so` — AFL++ 自定义变异共享库（`afl_custom_init` / `afl_custom_fuzz` / `afl_custom_post_process` / `afl_custom_deinit`）
-- `mutforge` CLI — `extract`（Clang AST + `compile_commands.json`）、`validate`、`seed`、`fuzz`、`frontier`（`llvm-cov`）、`prove`（ASan/UBSan 归类、`-minimize_crash=1`、导出独立 C 复现器）、`verify-patch`、`bench`
-- `mcp/mutforge_mcp.py` — 仅依赖 Python 标准库的 stdio MCP 封装
+- `mutforge_fuzzer_rt` — 静态库，导出 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`（配置了 `MUTFORGE_SPEC` 但加载失败时在进程启动即 fail-closed 退出，不静默降级）
+- `libmutforge_afl.so` — AFL++ 自定义变异 C ABI 原型（`afl_custom_init` / `afl_custom_fuzz` / `afl_custom_post_process` / `afl_custom_deinit`；当前通过 `tests/test_afl_bridge.cpp` 做 `dlopen` ABI 单测，CI 未运行端到端 `afl-fuzz`）
+- `mutforge` CLI — `extract`（Clang AST 摘要 IR）、`draft`（按 C/C++ 结构体生成可编辑 FrameSpec 草稿）、`validate`（严格 schema 校验 + 自回环 + `--sample` 真实样本校验）、`seed`、`fuzz`（fail-closed、独立时间戳目录）、`frontier`（`llvm-cov`）、`prove`（仅认可 ASan/UBSan 或致命信号崩溃、`-minimize_crash=1`、导出 C 复现 harness）、`verify-patch`、`bench`（同初始语料、同时间预算公平对比）
+- `mcp/mutforge_mcp.py` — 仅依赖 Python 标准库的 stdio MCP 服务（封装 7 个 CLI 工具）
 
-无第三方 C++/Python 依赖。实现细节见 [docs/architecture.md](docs/architecture.md)。
+无第三方 C++/Python 依赖。协议语法与架构见 [docs/framespec.md](docs/framespec.md)、[docs/framespec.schema.json](docs/framespec.schema.json) 和 [docs/architecture.md](docs/architecture.md)。
+
+## 平台支持
+
+| 平台 | 支持状态 | 说明 |
+| :--- | :--- | :--- |
+| Linux x86_64 | 支持 | Clang 14+ 支持 LibFuzzer / `extract` / `draft`；GCC 11+ 支持核心 CLI 与单测 |
+| Windows WSL2 (Linux) | 支持 | 若内核 ASLR 与 ASan 冲突，运行命令前加 `setarch x86_64 -R` |
+| 原生 Windows (MSVC/MinGW) | 不支持 | 进程管理与 AFL 桥接依赖 POSIX `fork`、进程组与 `dlopen` |
 
 ## 构建
 
-需要 CMake 3.20+、Ninja 与 Clang（用于 LibFuzzer 示例靶标及 `extract`）。核心 CLI、单元测试与 `libmutforge_afl.so` 也支持 GCC 11+（`-DMUTFORGE_BUILD_DEMO_FUZZERS=OFF`）。
+需要 CMake 3.20+、Ninja 与 Clang（用于 LibFuzzer 示例靶标、`extract` 及 `draft`）。核心 CLI、单元测试与 `libmutforge_afl.so` 也支持 GCC 11+（`-DMUTFORGE_BUILD_DEMO_FUZZERS=OFF`）。
 
 ```bash
 CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
@@ -38,6 +46,21 @@ cmake --install build --prefix /usr/local
 
 ## 使用
 
+### 编写 FrameSpec
+
+可先从 C/C++ 源码提取 AST 摘要或生成结构体草稿，再补充魔数、长度绑定与校验和（详见 [docs/framespec.md](docs/framespec.md)）：
+
+```bash
+# 提取 Clang AST 摘要（仅输出函数/结构体/枚举 IR）
+./build/mutforge extract targets/demo_proto/demo_proto.c --symbol demo_proto_parse
+
+# 按 C 结构体生成可编辑 FrameSpec 草稿
+./build/mutforge draft targets/demo_proto/demo_proto.c --struct DemoFrameHeader -o my.spec.json
+
+# 严格校验（拒绝未知键与越界数值）并校验真实抓包样本
+./build/mutforge validate targets/demo_proto/demo_proto.spec.json --sample sample_packet.bin
+```
+
 ### LibFuzzer
 
 通过 `find_package(mutforge)` 或 `add_subdirectory` 链接 `mutforge::fuzzer_rt`，无需修改 `LLVMFuzzerTestOneInput`：
@@ -51,7 +74,7 @@ target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
 MUTFORGE_SPEC=examples/png.spec.json ./my_fuzzer corpus/
 ```
 
-### AFL++
+### AFL++（C ABI 原型）
 
 ```bash
 AFL_CUSTOM_MUTATOR_LIBRARY=./build/libmutforge_afl.so \
@@ -61,25 +84,26 @@ afl-fuzz -i in/ -o out/ -- ./my_target @@
 
 ### CLI 基本流程（`demo_proto`）
 
-```bash
-./build/mutforge extract targets/demo_proto/demo_proto.c --symbol demo_proto_parse
-./build/mutforge validate targets/demo_proto/demo_proto.spec.json
+所有子命令均支持 `mutforge <command> --help`。`fuzz` 与 `bench` 默认在 `./mutforge_runs/` 下创建带时间戳的独立运行目录；若复用已有产物目录，必须显式传入 `--resume` 或 `--overwrite`。
 
+```bash
 ./build/mutforge bench \
   --plain ./build/demo_fuzzer_plain \
   --mutforge ./build/demo_fuzzer_mutforge \
   --spec targets/demo_proto/demo_proto.spec.json \
-  --filter demo_proto.c --time 15
+  --filter demo_proto.c --time 15 --out ./bench_demo
 
 ./build/mutforge frontier \
   --binary ./build/demo_fuzzer_plain \
-  --profdata mutforge_bench/plain/campaign.profdata \
+  --profdata ./bench_demo/plain/campaign.profdata \
   --filter demo_proto.c --top 5
 
-CRASH=$(ls mutforge_bench/mutforge/artifacts/* | head -n 1)
+CRASH=$(find ./bench_demo/mutforge/artifacts -type f | head -n 1)
+# 导出 C 复现 harness 草稿（需与目标解析器实现一起编译链接）
 ./build/mutforge prove --binary ./build/demo_fuzzer_mutforge --crash "$CRASH" \
   --minimize min_poc.bin --emit-repro repro.c --target-fn demo_proto_parse
 
+# 要求 --before 触发 sanitizer/信号崩溃，且 --after 退出码为 0
 ./build/mutforge verify-patch \
   --before ./build/demo_fuzzer_plain \
   --after ./build/demo_fuzzer_patched \
@@ -102,45 +126,47 @@ CRASH=$(ls mutforge_bench/mutforge/artifacts/* | head -n 1)
 }
 ```
 
-提供工具：`mutforge_extract_ir`、`mutforge_validate_spec`、`mutforge_run_fuzz`、`mutforge_stuck_branches`、`mutforge_prove_crash`、`mutforge_verify_patch`。
+提供工具：`mutforge_extract_ir`、`mutforge_draft_spec`、`mutforge_validate_spec`、`mutforge_run_fuzz`、`mutforge_stuck_branches`、`mutforge_prove_crash`、`mutforge_verify_patch`。
 
 ## 实测数据
 
-环境：Linux x86_64，Clang 14（`-fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping`），空初始语料库。
+环境：Linux x86_64（WSL2），Clang 14（`-fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping`）。对比双方均从 **0 个初始种子**（完全空目录）出发，时间预算相同。
 
 ### `randy408/libspng` v0.7.4（`spng.c`，`SPNG_CRC_ERROR`，30s）
 
 协议描述：[examples/png.spec.json](examples/png.spec.json)，复现：`./benchmarks/libspng/run_bench.sh ./build 30`。
 
-| 引擎 | 耗时 (s) | 执行次数 | 分支覆盖率 | 行覆盖率 |
-| :--- | ---: | ---: | ---: | ---: |
-| Plain LibFuzzer | 29.8 | 8,412,851 | 227/3,164 (7.2%) | 385/4,392 (8.8%) |
-| MutForge | 31.0 | 1,863,821 | 832/3,164 (26.3%) | 1,288/4,392 (29.3%) |
+| 引擎 | 耗时 (s) | 停止原因 | 执行次数 | 分支覆盖率 | 行覆盖率 |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| Plain LibFuzzer | 31.0 | `time_budget` | 8,472,041 | 656/3,164 (20.7%) | 1,048/4,392 (23.9%) |
+| MutForge | 31.0 | `time_budget` | 1,724,600 | 913/3,164 (28.9%) | 1,364/4,392 (31.1%) |
 
 ### `stephane/libmodbus` v3.1.11（`modbus.c`，RTU `check_integrity` + `modbus_reply`，20s）
 
 协议描述：[examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json)（`switch` 按功能码分发 + `crc16_modbus`），复现：`./benchmarks/libmodbus/run_bench.sh ./build 20`。
 
-| 引擎 | 耗时 (s) | 执行次数 | 分支覆盖率 | 行覆盖率 |
-| :--- | ---: | ---: | ---: | ---: |
-| Plain LibFuzzer | 21.0 | 10,605,758 | 88/674 (13.1%) | 264/1,537 (17.2%) |
-| MutForge | 21.0 | 1,155,801 | 188/674 (27.9%) | 530/1,537 (34.5%) |
+| 引擎 | 耗时 (s) | 停止原因 | 执行次数 | 分支覆盖率 | 行覆盖率 |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| Plain LibFuzzer | 21.0 | `time_budget` | 8,589,711 | 91/674 (13.5%) | 271/1,545 (17.5%) |
+| MutForge | 18.9 | `time_budget` | 1,094,180 | 188/674 (27.9%) | 526/1,545 (34.0%) |
 
-### `targets/demo_proto`（魔数 + 长度 + CRC32 + 有状态 TLV，15s）
+### `targets/demo_proto`（魔数 + 长度 + CRC32 + 有状态 TLV，15s 预算）
 
-| 引擎 | 耗时 (s) | 执行次数 | 分支覆盖率 | 行覆盖率 | 唯一崩溃 |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| Plain LibFuzzer | 16.0 | 15,327,041 | 27/74 (36.5%) | 42/105 (40.0%) | 0 |
-| MutForge | 2.6 | 269,049 | 65/74 (87.8%) | 95/105 (90.5%) | 1 |
+注：LibFuzzer 触发首个崩溃后会提前终止，因此 MutForge 在 `0.9s` 即因 `crash_found` 停止，而 Plain LibFuzzer 跑满 15s 仍未触发崩溃。
+
+| 引擎 | 耗时 (s) | 停止原因 | 执行次数 | 分支覆盖率 | 行覆盖率 | 唯一崩溃 |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: |
+| Plain LibFuzzer | 16.0 | `time_budget` | 11,959,481 | 27/74 (36.5%) | 40/103 (38.8%) | 0 |
+| MutForge | 0.9 | `crash_found` | 77,266 | 69/74 (93.2%) | 95/103 (92.2%) | 1 |
 
 ### `obgm/libcoap` v4.3.5（`coap_pdu.c`，UDP，无校验和，20s）
 
 协议描述：[examples/coap.spec.json](examples/coap.spec.json)，复现：`./benchmarks/libcoap/run_bench.sh ./build 20`。
 
-| 引擎 | 耗时 (s) | 执行次数 | 分支覆盖率 | 行覆盖率 |
-| :--- | ---: | ---: | ---: | ---: |
-| Plain LibFuzzer | 21.0 | 1,381,057 | 292/742 (39.4%) | 483/1,191 (40.6%) |
-| MutForge | 21.1 | 1,294,720 | 276/742 (37.2%) | 475/1,191 (39.9%) |
+| 引擎 | 耗时 (s) | 停止原因 | 执行次数 | 分支覆盖率 | 行覆盖率 |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| Plain LibFuzzer | 21.0 | `time_budget` | 1,289,831 | 291/742 (39.2%) | 482/1,191 (40.5%) |
+| MutForge | 21.1 | `time_budget` | 1,239,868 | 276/742 (37.2%) | 475/1,191 (39.9%) |
 
 对于 CoAP UDP 这类无校验和、仅 2-bit 版本判断的协议头，字节级 LibFuzzer 本身就容易穿透，两者覆盖率接近；结构感知变异的收益主要体现在含校验和、长度绑定与多块帧头的协议解析器上。
 
@@ -150,11 +176,11 @@ CRASH=$(ls mutforge_bench/mutforge/artifacts/* | head -n 1)
 - [examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json) — Modbus RTU（功能码 `switch` + 小端 `crc16_modbus`）
 - [examples/uds.spec.json](examples/uds.spec.json) — ISO 14229 UDS（车联网诊断服务 `switch`）
 - [examples/icmp.spec.json](examples/icmp.spec.json) — ICMPv4（自覆盖 `inet_csum16` + 类型 `switch`）
-- [examples/dns.spec.json](examples/dns.spec.json) — RFC 1035 DNS（16-bit `bitfield` 标志位）
-- [examples/zlib.spec.json](examples/zlib.spec.json) — RFC 1950 zlib 流（`adler32`）
 - [examples/coap.spec.json](examples/coap.spec.json) — RFC 7252 CoAP UDP（`bitfield` 与 `tkl` 长度绑定）
-- [examples/someip.spec.json](examples/someip.spec.json) — AUTOSAR SOME/IP 报文头
+- [examples/someip.spec.json](examples/someip.spec.json) — AUTOSAR SOME/IP 报文头骨架
 - [examples/doip.spec.json](examples/doip.spec.json) — ISO 13400 DoIP 帧
+- [examples/dns.spec.json](examples/dns.spec.json) — RFC 1035 DNS **协议头骨架**（12 字节头与 16-bit `bitfield` 标志位；域名与 RR section 保留为不透明 `bytes`）
+- [examples/zlib.spec.json](examples/zlib.spec.json) — RFC 1950 zlib **封装骨架**（头部与 `adler32`；deflate 比特流保留为不透明 `bytes`）
 
 ## 协议
 

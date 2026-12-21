@@ -1,0 +1,195 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ulinkcode/mutforge/blob/main/docs/framespec.schema.json",
+  "title": "MutForge FrameSpec",
+  "type": "object",
+  "required": ["fields"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": { "type": "string", "minLength": 1 },
+    "description": { "type": "string" },
+    "max_frame_size": { "type": "integer", "minimum": 1 },
+    "fields": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/field" }
+    }
+  },
+  "$defs": {
+    "endian": { "type": "string", "enum": ["be", "big", "le", "little"] },
+    "width": { "type": "integer", "enum": [1, 2, 4, 8] },
+    "checksum_algo": {
+      "type": "string",
+      "enum": ["crc32_ieee", "crc32", "crc16_modbus", "adler32", "sum16", "inet_csum16", "xor8"]
+    },
+    "bit_part": {
+      "type": "object",
+      "required": ["name", "bits"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "bits": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "const": { "type": "integer", "minimum": 0 },
+        "min": { "type": "integer", "minimum": 0 },
+        "max": { "type": "integer", "minimum": 0 },
+        "enum": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "length_of": { "type": "string", "minLength": 1 },
+        "bias": { "type": "integer" }
+      }
+    },
+    "switch_case": {
+      "type": "object",
+      "required": ["when", "fields"],
+      "additionalProperties": false,
+      "properties": {
+        "description": { "type": "string" },
+        "when": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 0 } }
+          ]
+        },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/field" }
+        }
+      }
+    },
+    "field": {
+      "type": "object",
+      "required": ["name", "type"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "type": {
+          "type": "string",
+          "enum": ["const_bytes", "uint", "u8", "u16", "u32", "u64", "bitfield", "bytes", "length_of", "checksum", "tlv_list", "chunk_list", "switch"]
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "const_bytes" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "hex": { "type": "string" },
+              "ascii": { "type": "string" }
+            },
+            "oneOf": [{ "required": ["hex"] }, { "required": ["ascii"] }]
+          }
+        },
+        {
+          "if": { "properties": { "type": { "enum": ["uint", "u8", "u16", "u32", "u64"] } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "width": { "$ref": "#/$defs/width" },
+              "endian": { "$ref": "#/$defs/endian" },
+              "min": { "type": "integer", "minimum": 0 },
+              "max": { "type": "integer", "minimum": 0 },
+              "enum": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "bitfield" } } },
+          "then": {
+            "required": ["width", "parts"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "width": { "$ref": "#/$defs/width" },
+              "endian": { "$ref": "#/$defs/endian" },
+              "parts": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/bit_part" } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "bytes" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "min_len": { "type": "integer", "minimum": 0 },
+              "max_len": { "type": "integer", "minimum": 0 },
+              "length_field": { "type": "string" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "length_of" } } },
+          "then": {
+            "required": ["width"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "width": { "$ref": "#/$defs/width" },
+              "endian": { "$ref": "#/$defs/endian" },
+              "target": {
+                "oneOf": [
+                  { "type": "string" },
+                  { "type": "array", "items": { "type": "string" } }
+                ]
+              },
+              "bias": { "type": "integer" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "checksum" } } },
+          "then": {
+            "required": ["algo"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "algo": { "$ref": "#/$defs/checksum_algo" },
+              "endian": { "$ref": "#/$defs/endian" },
+              "from": { "type": "string" },
+              "to": { "type": "string" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "enum": ["tlv_list", "chunk_list"] } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "tag_width": { "$ref": "#/$defs/width" },
+              "len_width": { "$ref": "#/$defs/width" },
+              "endian": { "$ref": "#/$defs/endian" },
+              "tags": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+              "tags_ascii": { "type": "array", "items": { "type": "string" } },
+              "min_items": { "type": "integer", "minimum": 0 },
+              "max_items": { "type": "integer", "minimum": 0 },
+              "min_val_len": { "type": "integer", "minimum": 0 },
+              "max_val_len": { "type": "integer", "minimum": 0 },
+              "length_field": { "type": "string" },
+              "layout": { "type": "string", "enum": ["tlv", "tlvc", "ltv", "ltvc"] },
+              "checksum": { "$ref": "#/$defs/checksum_algo" },
+              "checksum_scope": { "type": "string", "enum": ["tag_and_value", "value", "header_and_value", "all"] }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "switch" } } },
+          "then": {
+            "required": ["discriminator", "cases"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "discriminator": { "type": "string" },
+              "length_field": { "type": "string" },
+              "cases": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/switch_case" } },
+              "default": { "type": "array", "items": { "$ref": "#/$defs/field" } }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

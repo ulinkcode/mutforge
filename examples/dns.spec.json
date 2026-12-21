@@ -1,5 +1,6 @@
 {
-  "name": "rfc1035_dns_message",
+  "name": "rfc1035_dns_header_skeleton",
+  "description": "Partial header skeleton for RFC 1035 DNS: models the 12-byte header (txid, 16-bit bitfield flags, section counts) while keeping DNS question/answer sections (labels, compression pointers, RR records) as opaque bytes.",
   "max_frame_size": 512,
   "fields": [
     { "name": "txid", "type": "u16", "endian": "be" },

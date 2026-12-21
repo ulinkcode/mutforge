@@ -34,4 +34,4 @@ clang++ -std=c++20 $COMMON_FLAGS "$SCRIPT_DIR/fuzz_spng.cpp" "$WORK_DIR/spng.o" 
   --spec "$REPO_ROOT/examples/png.spec.json" \
   --filter "spng.c" \
   --time "$DURATION" \
-  --out "$WORK_DIR/bench_out"
+  --out "$WORK_DIR/bench_$(date +%Y%m%d_%H%M%S)"

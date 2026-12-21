@@ -1,5 +1,6 @@
 {
-  "name": "rfc1950_zlib_stream",
+  "name": "rfc1950_zlib_envelope",
+  "description": "Partial envelope spec for RFC 1950 zlib: models CMF/FLG header and trailing Adler-32 checksum over opaque deflate_blocks bytes (does not model RFC 1951 deflate bitstream syntax).",
   "max_frame_size": 1024,
   "fields": [
     { "name": "cmf_flg", "type": "const_bytes", "hex": "789c" },

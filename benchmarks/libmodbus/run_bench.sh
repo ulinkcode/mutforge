@@ -67,4 +67,4 @@ clang++ -std=c++20 $FFLAGS "$SCRIPT_DIR/fuzz_modbus.cpp" "$WORK_DIR/modbus.o" "$
   --spec "$REPO_ROOT/examples/modbus_rtu.spec.json" \
   --filter "modbus.c" \
   --time "$DURATION" \
-  --out "$WORK_DIR/bench_out"
+  --out "$WORK_DIR/bench_$(date +%Y%m%d_%H%M%S)"
