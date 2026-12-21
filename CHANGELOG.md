@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (Unreleased)
+## 0.3.0 (Preview)
 
 ### Added
 - `switch` conditional tagged-union primitive (up to nesting depth 4) plus `crc16_modbus` and `adler32` checksums.
