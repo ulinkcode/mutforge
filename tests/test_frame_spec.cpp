@@ -112,6 +112,48 @@ MF_TEST(rejects_invalid_specs) {
     expect_throw(R"({"name":"bad13","max_frame_size":0,"fields":[{"name":"x","type":"u8"}]})");
     // const_bytes with both hex and ascii
     expect_throw(R"({"name":"bad14","fields":[{"name":"m","type":"const_bytes","hex":"4142","ascii":"AB"}]})");
+    // Minimum encoded size (8 bytes) exceeds max_frame_size (4 bytes)
+    expect_throw(
+        R"({"name":"bad15","max_frame_size":4,"fields":[{"name":"a","type":"const_bytes","ascii":"ABCD"},{"name":"b","type":"u32"}]})");
+}
+
+MF_TEST(strict_sample_validation_rejects_bad_crc_enum_and_tags) {
+    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/targets/demo_proto/demo_proto.spec.json";
+    auto spec = FrameSpec::load_file(spec_path);
+
+    FrameInstance inst;
+    inst.values.resize(spec.fields.size());
+    inst.values[1].uint_val = 1; // version
+    inst.values[2].uint_val = 3; // msg_type = DIAG (in enum [1,2,3])
+    inst.values[3].uint_val = 2; // flags
+    inst.values[4].uint_val = 0; // reserved
+    inst.values[6].tlv_val = {{0x10, {0xAA, 0xBB}}};
+
+    auto ser = serialize_frame(spec, inst, true);
+    std::string reason;
+    MF_EXPECT(validate_sample_strict(spec, ser.bytes, &reason));
+
+    // Flip trailing CRC32 byte -> MUST fail strict validation even though parse_frame succeeds.
+    auto bad_crc = ser.bytes;
+    bad_crc.back() ^= 0xFF;
+    FrameInstance permissive;
+    MF_EXPECT(parse_frame(spec, bad_crc, permissive));
+    MF_EXPECT(!validate_sample_strict(spec, bad_crc, &reason));
+    MF_EXPECT(reason.find("crc32") != std::string::npos);
+
+    // Out-of-enum msg_type (99) with repaired CRC32 -> MUST still fail strict validation.
+    FrameInstance bad_enum_inst = inst;
+    bad_enum_inst.values[2].uint_val = 99;
+    auto bad_enum = serialize_frame(spec, bad_enum_inst, true);
+    MF_EXPECT(!validate_sample_strict(spec, bad_enum.bytes, &reason));
+    MF_EXPECT(reason.find("enum") != std::string::npos);
+
+    // Disallowed TLV tag (0x99) with repaired CRC32 -> MUST fail strict validation.
+    FrameInstance bad_tag_inst = inst;
+    bad_tag_inst.values[6].tlv_val = {{0x99, {0x01}}};
+    auto bad_tag = serialize_frame(spec, bad_tag_inst, true);
+    MF_EXPECT(!validate_sample_strict(spec, bad_tag.bytes, &reason));
+    MF_EXPECT(reason.find("tag") != std::string::npos);
 }
 
 MF_TEST(rejects_unknown_keys_with_typo_suggestions) {

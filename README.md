@@ -11,10 +11,10 @@ C++20 structure-aware mutator, coverage frontier analyzer, and crash prover for 
 MutForge loads a declarative JSON [FrameSpec](docs/framespec.md) (`const_bytes`, `uint`, `bitfield`, `bytes`, `length_of`, `checksum`, `tlv_list`, `chunk_list`, `switch`) and repairs lengths, bitfields, and checksums (`crc32_ieee`, `crc16_modbus`, `adler32`, `sum16`, `inet_csum16`, `xor8`) in native C++20 on every mutation.
 
 Components:
-- `mutforge_fuzzer_rt` — static library exporting `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver` (fails closed at startup if `MUTFORGE_SPEC` cannot be loaded)
+- `mutforge_fuzzer_rt` — static library exporting `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver` (fails closed at startup if `MUTFORGE_SPEC` cannot be loaded, and writes a runtime handshake marker verified by `fuzz --spec` and `bench`)
 - `libmutforge_afl.so` — AFL++ custom mutator C ABI prototype (`afl_custom_init`, `afl_custom_fuzz`, `afl_custom_post_process`, `afl_custom_deinit`; verified via `dlopen` ABI tests in `tests/test_afl_bridge.cpp`, end-to-end `afl-fuzz` is not run in CI)
-- `mutforge` CLI — `extract` (Clang AST IR), `draft` (scaffold FrameSpec from a C/C++ struct), `validate` (strict schema + self-roundtrip + `--sample`), `seed`, `fuzz` (fail-closed, isolated run dirs), `frontier` (`llvm-cov`), `prove` (ASan/UBSan or fatal-signal triage, `-minimize_crash=1`, C reproducer harness), `verify-patch`, `bench` (identical initial corpus and time budget)
-- `mcp/mutforge_mcp.py` — stdlib-only stdio MCP server wrapping 7 CLI workflows
+- `mutforge` CLI — `extract` (Clang AST IR), `draft` (scaffold FrameSpec from a C/C++ struct with packed/padding/bitfield layout warnings), `validate` (strict schema + min-size + self-roundtrip + strict `--sample` verification), `seed` (validates every generated seed), `fuzz` (fail-closed, runtime handshake check, isolated run dirs), `frontier` (`llvm-cov`), `prove` (ASan/UBSan or fatal-signal triage, `-minimize_crash=1`, C reproducer harness), `verify-patch`, `bench` (identical initial corpus, runtime handshake + required coverage gate)
+- `mcp/mutforge_mcp.py` — stdlib-only stdio MCP server wrapping 7 CLI workflows, with streaming `notifications/progress` and `notifications/cancelled` support
 
 No external C++ or Python dependencies. See [docs/framespec.md](docs/framespec.md), [docs/framespec.schema.json](docs/framespec.schema.json), and [docs/architecture.md](docs/architecture.md).
 
@@ -73,6 +73,8 @@ target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
 ```bash
 MUTFORGE_SPEC=examples/png.spec.json ./my_fuzzer corpus/
 ```
+
+By default, the mutator intentionally injects a small rate of malformed frames to exercise parser error-handling paths: `MUTFORGE_BAD_LENGTH_PCT=3` (3% bad `length_of`), `MUTFORGE_BAD_CHECKSUM_PCT=3` (3% bad checksum), and `MUTFORGE_RAW_FALLBACK_PCT=5` (5% raw `LLVMFuzzerMutate` fallback). Set any of these environment variables to `0` if you want strictly valid repaired frames only.
 
 ### AFL++ (C ABI prototype)
 

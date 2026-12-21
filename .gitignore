@@ -20,3 +20,4 @@ __pycache__/
 .venv/
 mutforge_bench/
 mutforge_out/
+mutforge_runs/

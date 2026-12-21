@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -739,7 +740,74 @@ std::optional<LengthSourceRef> FrameSpec::find_length_source(std::string_view na
     return std::nullopt;
 }
 
-FrameSpec FrameSpec::from_json(const Json& j) { return parse_frame_spec_impl(j, 0, false); }
+FrameSpec FrameSpec::from_json(const Json& j) {
+    auto spec = parse_frame_spec_impl(j, 0, false);
+    const size_t min_sz = min_encoded_size(spec);
+    if (min_sz > spec.max_frame_size) {
+        throw std::runtime_error("FrameSpec '" + spec.name + "' minimum encoded size (" + std::to_string(min_sz) +
+                                 " bytes) exceeds max_frame_size (" + std::to_string(spec.max_frame_size) + " bytes)");
+    }
+    return spec;
+}
+
+size_t min_encoded_size(const FrameSpec& spec) noexcept {
+    auto sat_add = [](size_t a, size_t b) noexcept -> size_t {
+        constexpr size_t kMax = std::numeric_limits<size_t>::max();
+        return (b > kMax - a) ? kMax : (a + b);
+    };
+    auto sat_mul = [](size_t a, size_t b) noexcept -> size_t {
+        constexpr size_t kMax = std::numeric_limits<size_t>::max();
+        if (a == 0 || b == 0)
+            return 0;
+        return (a > kMax / b) ? kMax : (a * b);
+    };
+
+    size_t total = 0;
+    for (const auto& f : spec.fields) {
+        size_t fmin = 0;
+        switch (f.kind) {
+        case FieldKind::ConstBytes:
+            fmin = f.const_bytes.size();
+            break;
+        case FieldKind::UInt:
+        case FieldKind::LengthOf:
+        case FieldKind::Checksum:
+        case FieldKind::BitField:
+            fmin = f.width;
+            break;
+        case FieldKind::Bytes:
+            fmin = f.min_len;
+            break;
+        case FieldKind::TlvList: {
+            const size_t item_min = sat_add(sat_add(f.tag_width, f.len_width), f.min_val_len);
+            fmin = sat_mul(f.min_items, item_min);
+            break;
+        }
+        case FieldKind::ChunkList: {
+            const size_t csum_w = f.chunk_has_checksum ? checksum_width(f.chunk_checksum_kind) : 0;
+            const size_t item_min = sat_add(sat_add(sat_add(f.tag_width, f.len_width), csum_w), f.min_val_len);
+            fmin = sat_mul(f.min_items, item_min);
+            break;
+        }
+        case FieldKind::Switch: {
+            if (f.switch_default) {
+                fmin = min_encoded_size(*f.switch_default);
+                for (const auto& sc : f.switch_cases) {
+                    if (sc.branch_spec) {
+                        fmin = std::min(fmin, min_encoded_size(*sc.branch_spec));
+                    }
+                }
+            } else {
+                // Without a default branch, an unmatched discriminator may produce 0 bytes.
+                fmin = 0;
+            }
+            break;
+        }
+        }
+        total = sat_add(total, fmin);
+    }
+    return total;
+}
 
 FrameSpec FrameSpec::load_file(const std::string& path) {
     std::ifstream ifs(path);
@@ -1193,6 +1261,177 @@ SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst
     }
 
     return res;
+}
+
+namespace {
+
+bool check_instance_constraints(const FrameSpec& spec, const FrameInstance& inst, std::string& reason) {
+    if (inst.values.size() != spec.fields.size()) {
+        reason = "internal field value count mismatch";
+        return false;
+    }
+    for (size_t i = 0; i < spec.fields.size(); ++i) {
+        const auto& f = spec.fields[i];
+        const auto& val = inst.values[i];
+        switch (f.kind) {
+        case FieldKind::ConstBytes:
+            if (val.bytes_val != f.const_bytes) {
+                reason = "field '" + f.name + "' does not match const_bytes";
+                return false;
+            }
+            break;
+        case FieldKind::UInt:
+            if (val.uint_val < f.min_val || val.uint_val > f.max_val) {
+                reason = "field '" + f.name + "' value " + std::to_string(val.uint_val) + " outside [" +
+                         std::to_string(f.min_val) + ", " + std::to_string(f.max_val) + "]";
+                return false;
+            }
+            if (!f.enum_values.empty() &&
+                std::find(f.enum_values.begin(), f.enum_values.end(), val.uint_val) == f.enum_values.end()) {
+                reason = "field '" + f.name + "' value " + std::to_string(val.uint_val) + " not in allowed enum";
+                return false;
+            }
+            break;
+        case FieldKind::BitField:
+            if (val.bit_parts.size() != f.bit_parts.size()) {
+                reason = "bitfield '" + f.name + "' part count mismatch";
+                return false;
+            }
+            for (size_t p = 0; p < f.bit_parts.size(); ++p) {
+                const auto& bp = f.bit_parts[p];
+                const uint64_t pv = val.bit_parts[p];
+                if (bp.has_const && pv != bp.const_val) {
+                    reason = "bitfield part '" + bp.name + "' value " + std::to_string(pv) + " != const " +
+                             std::to_string(bp.const_val);
+                    return false;
+                }
+                if (pv < bp.min_val || pv > bp.max_val) {
+                    reason = "bitfield part '" + bp.name + "' value " + std::to_string(pv) + " outside [" +
+                             std::to_string(bp.min_val) + ", " + std::to_string(bp.max_val) + "]";
+                    return false;
+                }
+                if (!bp.enum_values.empty() &&
+                    std::find(bp.enum_values.begin(), bp.enum_values.end(), pv) == bp.enum_values.end()) {
+                    reason = "bitfield part '" + bp.name + "' value " + std::to_string(pv) + " not in allowed enum";
+                    return false;
+                }
+            }
+            break;
+        case FieldKind::Bytes:
+            if (val.bytes_val.size() < f.min_len || val.bytes_val.size() > f.max_len) {
+                reason = "bytes field '" + f.name + "' length " + std::to_string(val.bytes_val.size()) + " outside [" +
+                         std::to_string(f.min_len) + ", " + std::to_string(f.max_len) + "]";
+                return false;
+            }
+            break;
+        case FieldKind::LengthOf:
+        case FieldKind::Checksum:
+            break;
+        case FieldKind::TlvList:
+        case FieldKind::ChunkList:
+            if (val.tlv_val.size() < f.min_items || val.tlv_val.size() > f.max_items) {
+                reason = "list field '" + f.name + "' item count " + std::to_string(val.tlv_val.size()) + " outside [" +
+                         std::to_string(f.min_items) + ", " + std::to_string(f.max_items) + "]";
+                return false;
+            }
+            for (size_t idx = 0; idx < val.tlv_val.size(); ++idx) {
+                const auto& item = val.tlv_val[idx];
+                if (!f.allowed_tags.empty() &&
+                    std::find(f.allowed_tags.begin(), f.allowed_tags.end(), item.tag) == f.allowed_tags.end()) {
+                    reason = "list field '" + f.name + "' item #" + std::to_string(idx) + " tag " +
+                             std::to_string(item.tag) + " not in allowed tags";
+                    return false;
+                }
+                if (item.value.size() < f.min_val_len || item.value.size() > f.max_val_len) {
+                    reason = "list field '" + f.name + "' item #" + std::to_string(idx) + " value length " +
+                             std::to_string(item.value.size()) + " outside [" + std::to_string(f.min_val_len) + ", " +
+                             std::to_string(f.max_val_len) + "]";
+                    return false;
+                }
+            }
+            break;
+        case FieldKind::Switch: {
+            uint64_t disc_val = 0;
+            int64_t unused_bias = 0;
+            if (!read_scalar_source(spec, inst, i, f.switch_discriminator, disc_val, unused_bias)) {
+                reason = "switch '" + f.name + "' cannot read discriminator '" + f.switch_discriminator + "'";
+                return false;
+            }
+            const auto [case_idx, branch_spec] = resolve_switch_branch(f, disc_val);
+            if (branch_spec) {
+                if (val.switch_case_idx != case_idx || val.switch_values.size() != branch_spec->fields.size()) {
+                    reason = "switch '" + f.name + "' branch state mismatch";
+                    return false;
+                }
+                FrameInstance sub_inst;
+                sub_inst.values = val.switch_values;
+                if (!check_instance_constraints(*branch_spec, sub_inst, reason)) {
+                    return false;
+                }
+            }
+            break;
+        }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool validate_sample_strict(const FrameSpec& spec, std::span<const uint8_t> input, std::string* reason_out) {
+    auto fail = [&](std::string msg) {
+        if (reason_out)
+            *reason_out = std::move(msg);
+        return false;
+    };
+
+    if (input.size() > spec.max_frame_size) {
+        return fail("sample size (" + std::to_string(input.size()) + " bytes) exceeds max_frame_size (" +
+                    std::to_string(spec.max_frame_size) + " bytes)");
+    }
+
+    FrameInstance parsed;
+    if (!parse_frame(spec, input, parsed)) {
+        return fail("wire parse failed (truncated, bad const_bytes/bitfield const, or invalid length/TLV framing)");
+    }
+
+    std::string constraint_err;
+    if (!check_instance_constraints(spec, parsed, constraint_err)) {
+        return fail(std::move(constraint_err));
+    }
+
+    // Re-serialize with full auto-repair and require exact byte-for-byte identity.
+    // This verifies every length_of, bitfield length_of sub-part, top-level checksum, and per-chunk checksum.
+    auto repaired = serialize_frame(spec, parsed, true);
+    if (repaired.bytes.size() != input.size() ||
+        !std::equal(repaired.bytes.begin(), repaired.bytes.end(), input.begin())) {
+        size_t diff_off = 0;
+        const size_t min_len = std::min(repaired.bytes.size(), input.size());
+        while (diff_off < min_len && repaired.bytes[diff_off] == input[diff_off]) {
+            ++diff_off;
+        }
+        std::string field_hint = "unknown";
+        for (size_t i = 0; i < spec.fields.size() && i < repaired.field_spans.size(); ++i) {
+            const auto [off, sz] = repaired.field_spans[i];
+            if (diff_off >= off && diff_off < off + sz) {
+                field_hint = spec.fields[i].name;
+                break;
+            }
+        }
+        std::ostringstream oss;
+        oss << "re-serialized bytes differ from sample at byte offset " << diff_off << " (field '" << field_hint << "'";
+        if (diff_off < repaired.bytes.size() && diff_off < input.size()) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), ": expected 0x%02x, got 0x%02x", repaired.bytes[diff_off], input[diff_off]);
+            oss << buf;
+        }
+        oss << ") — checksum, length_of, or chunk checksum mismatch";
+        return fail(oss.str());
+    }
+
+    if (reason_out)
+        reason_out->clear();
+    return true;
 }
 
 } // namespace mutforge

@@ -53,14 +53,23 @@ Conditional tagged-union dispatched on an earlier scalar or `bitfield` part (`di
 
 ## Validating Against Real Samples
 
-Self-roundtrip checks only verify internal consistency. Always validate a new spec against real captured frames when available:
+Self-roundtrip checks only verify internal consistency. Always validate a new spec against real captured frames when available — `--sample` runs strict validation (checking every `min`/`max`/`enum`/`tags`/length constraint and requiring exact byte-for-byte equality with auto-repaired `length_of` and checksums):
 
 ```bash
 ./build/mutforge validate my_proto.spec.json --sample capture1.bin --sample capture2.bin
 ```
 
-To bootstrap a skeleton from C/C++ source structs:
+To bootstrap a skeleton from C/C++ source structs (note: `draft` inspects Clang `packed` attributes and bitfield widths and warns about C host alignment padding, bitfield ABI order, pointers, and nested structs):
 
 ```bash
 ./build/mutforge draft path/to/parser.c --struct MyHeader -o my_proto.spec.json
 ```
+
+## Runtime Mutator Environment Controls
+
+| Variable | Default | Description |
+| :--- | ---: | :--- |
+| `MUTFORGE_SPEC` | *(required)* | Path to FrameSpec JSON (fails closed with exit code `2` at process startup if invalid) |
+| `MUTFORGE_BAD_LENGTH_PCT` | `3` | Percentage (`0..100`) of mutations that intentionally corrupt a `length_of` field to test error paths |
+| `MUTFORGE_BAD_CHECKSUM_PCT` | `3` | Percentage (`0..100`) of mutations that intentionally corrupt a checksum field |
+| `MUTFORGE_RAW_FALLBACK_PCT` | `5` | Percentage (`0..100`) of mutations delegated directly to raw `LLVMFuzzerMutate` |

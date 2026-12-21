@@ -23,14 +23,15 @@ enum class CrashOutcome {
 };
 
 struct CrashReport {
-    bool crashed = false; // true ONLY for SanitizerCrash or SignalCrash
+    bool crashed = false;      // true ONLY for SanitizerCrash or SignalCrash
+    bool deduplicated = false; // true ONLY when stack_hash was computed from >= 1 non-runtime stack frame
     CrashOutcome outcome = CrashOutcome::CleanExit;
     int exit_code = 0;
     int term_signal = 0;
     std::string sanitizer;  // AddressSanitizer / UndefinedBehaviorSanitizer / signal
     std::string error_kind; // heap-buffer-overflow, SIGSEGV, etc.
     std::string summary_line;
-    std::string stack_hash; // deterministic 64-bit hex hash of top normalized frames (fn + file:line)
+    std::string stack_hash; // deterministic 64-bit hex hash of top normalized frames (empty if deduplicated==false)
     std::vector<CrashFrame> frames;
     std::string raw_excerpt;
 

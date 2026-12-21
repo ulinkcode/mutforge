@@ -39,9 +39,24 @@ def main() -> int:
     def rpc(req: dict) -> dict:
         proc.stdin.write(json.dumps(req) + "\n")
         proc.stdin.flush()
-        line = proc.stdout.readline()
-        assert line, f"EOF waiting for response to {req}"
-        return json.loads(line)
+        while True:
+            line = proc.stdout.readline()
+            assert line, f"EOF waiting for response to {req}"
+            msg = json.loads(line)
+            if "id" in msg:
+                return msg
+
+    def rpc_with_progress(req: dict) -> tuple[dict, list[dict]]:
+        proc.stdin.write(json.dumps(req) + "\n")
+        proc.stdin.flush()
+        notes: list[dict] = []
+        while True:
+            line = proc.stdout.readline()
+            assert line, f"EOF waiting for response to {req}"
+            msg = json.loads(line)
+            if "id" in msg:
+                return msg, notes
+            notes.append(msg)
 
     checks = 0
 
@@ -132,12 +147,13 @@ def main() -> int:
             tmp_path = Path(tmp)
             fuzz_dir = tmp_path / "fuzz"
 
-            # 5. tools/call -> mutforge_run_fuzz
-            r5 = rpc({
+            # 5. tools/call -> mutforge_run_fuzz (with streaming progressToken)
+            r5, progress_notes = rpc_with_progress({
                 "jsonrpc": "2.0",
                 "id": 5,
                 "method": "tools/call",
                 "params": {
+                    "_meta": {"progressToken": "fuzz-tok-1"},
                     "name": "mutforge_run_fuzz",
                     "arguments": {
                         "binary": str(fuzzer_mf),
@@ -149,7 +165,11 @@ def main() -> int:
                 },
             })
             assert not r5["result"]["isError"], r5
+            assert len(progress_notes) >= 1, "expected streaming notifications/progress events"
+            assert progress_notes[0]["method"] == "notifications/progress"
+            assert progress_notes[0]["params"]["progressToken"] == "fuzz-tok-1"
             payload5 = json.loads(r5["result"]["content"][0]["text"])
+            assert payload5["runtime_verified"] is True, payload5
             assert payload5["unique_crashes"] >= 1, payload5
             crash_path = payload5["first_crash"]
             assert crash_path and Path(crash_path).is_file()

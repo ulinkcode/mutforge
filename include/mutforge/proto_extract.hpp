@@ -26,6 +26,8 @@ struct FieldIR {
     std::string name;
     std::string type;
     std::string desugared_type;
+    bool is_bitfield = false;
+    size_t bit_width = 0;
 };
 
 struct StructIR {
@@ -33,6 +35,7 @@ struct StructIR {
     std::string tag; // struct / union / class
     std::string file;
     uint64_t line = 0;
+    bool is_packed = false;
     std::vector<FieldIR> fields;
 };
 

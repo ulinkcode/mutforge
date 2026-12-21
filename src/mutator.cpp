@@ -52,19 +52,19 @@ uint64_t bit_mask_m(size_t bits) noexcept {
     return (uint64_t{1} << bits) - 1;
 }
 
-uint64_t random_bit_part(const BitPartSpec& bp, Rng& rng) noexcept {
+uint64_t random_bit_part(const BitPartSpec& bp, Rng& rng, bool strict_valid = false) noexcept {
     if (bp.has_const) {
         return bp.const_val;
     }
-    if (!bp.enum_values.empty() && rng.uniform(10) < 8) {
+    if (!bp.enum_values.empty() && (strict_valid || rng.uniform(10) < 8)) {
         return bp.enum_values[static_cast<size_t>(rng.uniform(bp.enum_values.size()))];
     }
     const uint64_t mask = bit_mask_m(bp.bits);
     return rng.range(bp.min_val & mask, bp.max_val & mask);
 }
 
-uint64_t random_uint_for_field(const FieldSpec& f, Rng& rng) noexcept {
-    if (!f.enum_values.empty() && rng.uniform(10) < 8) {
+uint64_t random_uint_for_field(const FieldSpec& f, Rng& rng, bool strict_valid = false) noexcept {
+    if (!f.enum_values.empty() && (strict_valid || rng.uniform(10) < 8)) {
         return f.enum_values[static_cast<size_t>(rng.uniform(f.enum_values.size()))];
     }
     const uint64_t mask = width_mask(f.width);
@@ -122,9 +122,9 @@ void mutate_bytes_vec(std::vector<uint8_t>& buf, size_t min_len, size_t max_len,
     }
 }
 
-TlvItem generate_tlv_item(const FieldSpec& f, Rng& rng) {
+TlvItem generate_tlv_item(const FieldSpec& f, Rng& rng, bool strict_valid = false) {
     TlvItem item;
-    if (!f.allowed_tags.empty() && rng.uniform(10) < 9) {
+    if (!f.allowed_tags.empty() && (strict_valid || rng.uniform(10) < 9)) {
         item.tag = f.allowed_tags[static_cast<size_t>(rng.uniform(f.allowed_tags.size()))];
     } else {
         item.tag = rng.next() & width_mask(f.tag_width);
@@ -217,7 +217,7 @@ bool set_discriminator_val(const FrameSpec& spec, FrameInstance& inst, size_t sw
     return true;
 }
 
-FrameInstance generate_instance(const FrameSpec& spec, Rng& rng);
+FrameInstance generate_instance(const FrameSpec& spec, Rng& rng, bool strict_valid = false);
 
 void sync_switch_fields(const FrameSpec& spec, FrameInstance& inst, Rng& rng) {
     for (size_t i = 0; i < spec.fields.size(); ++i) {
@@ -246,7 +246,7 @@ void sync_switch_fields(const FrameSpec& spec, FrameInstance& inst, Rng& rng) {
     }
 }
 
-FrameInstance generate_instance(const FrameSpec& spec, Rng& rng) {
+FrameInstance generate_instance(const FrameSpec& spec, Rng& rng, bool strict_valid) {
     FrameInstance inst;
     inst.values.resize(spec.fields.size());
 
@@ -259,7 +259,7 @@ FrameInstance generate_instance(const FrameSpec& spec, Rng& rng) {
             val.bytes_val = f.const_bytes;
             break;
         case FieldKind::UInt:
-            val.uint_val = random_uint_for_field(f, rng);
+            val.uint_val = random_uint_for_field(f, rng, strict_valid);
             break;
         case FieldKind::LengthOf:
         case FieldKind::Checksum:
@@ -268,7 +268,7 @@ FrameInstance generate_instance(const FrameSpec& spec, Rng& rng) {
         case FieldKind::BitField: {
             val.bit_parts.resize(f.bit_parts.size());
             for (size_t p = 0; p < f.bit_parts.size(); ++p) {
-                val.bit_parts[p] = random_bit_part(f.bit_parts[p], rng);
+                val.bit_parts[p] = random_bit_part(f.bit_parts[p], rng, strict_valid);
             }
             break;
         }
@@ -287,7 +287,7 @@ FrameInstance generate_instance(const FrameSpec& spec, Rng& rng) {
             const size_t cnt = static_cast<size_t>(rng.range(f.min_items, cap));
             val.tlv_val.reserve(cnt);
             for (size_t k = 0; k < cnt; ++k) {
-                val.tlv_val.push_back(generate_tlv_item(f, rng));
+                val.tlv_val.push_back(generate_tlv_item(f, rng, strict_valid));
             }
             break;
         }
@@ -297,7 +297,7 @@ FrameInstance generate_instance(const FrameSpec& spec, Rng& rng) {
                 const auto [case_idx, branch_spec] = resolve_switch_branch(f, disc_val);
                 val.switch_case_idx = case_idx;
                 if (branch_spec) {
-                    val.switch_values = generate_instance(*branch_spec, rng).values;
+                    val.switch_values = generate_instance(*branch_spec, rng, strict_valid).values;
                 }
             }
             break;
@@ -493,11 +493,16 @@ StructureMutator::StructureMutator(FrameSpec spec, MutatorConfig cfg) : spec_(st
 
 FrameInstance StructureMutator::generate(uint64_t seed) const {
     Rng rng(seed);
-    return generate_instance(spec_, rng);
+    return generate_instance(spec_, rng, true);
 }
 
 std::vector<uint8_t> StructureMutator::generate_bytes(uint64_t seed, size_t max_size) const {
-    auto res = serialize_frame(spec_, generate(seed), true);
+    auto inst = generate(seed);
+    auto res = serialize_frame(spec_, inst, true);
+    if (res.bytes.size() > max_size) {
+        trim_variable_fields(spec_, inst);
+        res = serialize_frame(spec_, inst, true);
+    }
     if (res.bytes.size() > max_size) {
         res.bytes.resize(max_size);
     }

@@ -31,12 +31,10 @@ jobs:
       - name: Run C++20 unit tests
         run: setarch x86_64 -R ctest --test-dir build --output-on-failure
 
-      - name: Validate FrameSpecs and Python syntax
+      - name: Validate FrameSpecs, JSON Schema parity, and Python syntax
         run: |
-          python3 -m py_compile mcp/mutforge_mcp.py tests/test_mcp.py
-          for sp in targets/demo_proto/demo_proto.spec.json examples/*.spec.json; do
-            setarch x86_64 -R ./build/mutforge validate "$sp"
-          done
+          python3 -m py_compile mcp/mutforge_mcp.py tests/test_mcp.py tests/test_schema_parity.py
+          setarch x86_64 -R python3 tests/test_schema_parity.py build/mutforge
 
       - name: Self-fuzz MutForge JSON and FrameSpec parsers (3s smoke)
         run: setarch x86_64 -R ./build/fuzz_mutforge_parsers -max_total_time=3 -max_len=512
@@ -48,6 +46,8 @@ jobs:
         run: |
           ! setarch x86_64 -R ./build/mutforge fuzz /definitely/not/here --time 1 --out /tmp/mf_ci_missing
           ! setarch x86_64 -R ./build/mutforge fuzz /bin/true --time 1 --out /tmp/mf_ci_true
+          ! setarch x86_64 -R ./build/mutforge fuzz ./build/demo_fuzzer_plain --spec targets/demo_proto/demo_proto.spec.json --time 1 --out /tmp/mf_ci_plain_with_spec
+          ! setarch x86_64 -R ./build/mutforge fuzz ./build/demo_fuzzer_plain --resume --out /tmp/mf_ci_nonexistent_resume
           ! setarch x86_64 -R env MUTFORGE_SPEC=/definitely/bad.json ./build/demo_fuzzer_mutforge -runs=1
           printf "x" > /tmp/mf_ci_input.bin
           ! setarch x86_64 -R ./build/mutforge prove --binary /bin/false --crash /tmp/mf_ci_input.bin

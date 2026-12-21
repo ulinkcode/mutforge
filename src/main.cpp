@@ -160,7 +160,8 @@ void clear_managed_campaign_outputs(const fs::path& work_dir) {
             fs::remove_all(d);
     }
     const fs::path managed_files[] = {work_dir / "fuzzer.log", work_dir / "campaign.profraw",
-                                      work_dir / "campaign.profdata", work_dir / "replay.profraw"};
+                                      work_dir / "campaign.profdata", work_dir / "replay.profraw",
+                                      work_dir / ".mutforge_rt_handshake"};
     for (const auto& f : managed_files) {
         std::error_code ec;
         fs::remove(f, ec);
@@ -309,12 +310,25 @@ size_t scalar_type_bytes(const std::string& t_in) {
     return 0;
 }
 
-DraftFieldMapping map_ir_field(const FieldIR& f, const std::string& endian) {
+DraftFieldMapping map_ir_field(const FieldIR& f, const std::string& endian, size_t& out_size, size_t& out_align) {
     DraftFieldMapping m;
     Json obj = Json::object();
     obj["name"] = f.name;
     const std::string& type_for_size = !f.desugared_type.empty() ? f.desugared_type : f.type;
     const std::string lname = to_lower_copy(f.name);
+    out_size = 0;
+    out_align = 1;
+
+    if (type_for_size.find('*') != std::string::npos) {
+        obj["type"] = "u64";
+        obj["endian"] = endian;
+        out_size = 8;
+        out_align = 8;
+        m.note = "WARNING: field '" + f.name + "' is a pointer (" + f.type +
+                 ") — pointers are not wire data; replace with inline length_of/bytes";
+        m.field_json = std::move(obj);
+        return m;
+    }
 
     if (auto arr = parse_fixed_array_type(type_for_size)) {
         const size_t elem_sz = scalar_type_bytes(arr->first);
@@ -322,10 +336,12 @@ DraftFieldMapping map_ir_field(const FieldIR& f, const std::string& endian) {
         obj["type"] = "bytes";
         obj["min_len"] = total_bytes;
         obj["max_len"] = total_bytes;
+        out_size = total_bytes;
+        out_align = elem_sz > 0 ? elem_sz : 1;
         if (lname.find("magic") != std::string::npos || lname.find("sig") != std::string::npos) {
             m.note = "field '" + f.name + "' looks like a magic/signature: consider replacing with const_bytes";
         } else if (elem_sz == 0) {
-            m.note = "field '" + f.name + "' (" + f.type + ") approximated as fixed bytes";
+            m.note = "WARNING: field '" + f.name + "' (" + f.type + ") has non-scalar element type; verify wire layout";
         }
         m.field_json = std::move(obj);
         return m;
@@ -336,20 +352,31 @@ DraftFieldMapping map_ir_field(const FieldIR& f, const std::string& endian) {
         sz = scalar_type_bytes(f.type);
     if (sz == 1) {
         obj["type"] = "u8";
+        out_size = 1;
+        out_align = 1;
     } else if (sz == 2) {
         obj["type"] = "u16";
         obj["endian"] = endian;
+        out_size = 2;
+        out_align = 2;
     } else if (sz == 4) {
         obj["type"] = "u32";
         obj["endian"] = endian;
+        out_size = 4;
+        out_align = 4;
     } else if (sz == 8) {
         obj["type"] = "u64";
         obj["endian"] = endian;
+        out_size = 8;
+        out_align = 8;
     } else {
         obj["type"] = "bytes";
         obj["min_len"] = 4;
         obj["max_len"] = 4;
-        m.note = "field '" + f.name + "' has non-scalar type '" + f.type + "' -> placeholder 4-byte field";
+        out_size = 4;
+        out_align = 4;
+        m.note = "WARNING: field '" + f.name + "' has nested/non-scalar type '" + f.type +
+                 "' -> placeholder 4-byte field (manually expand nested struct/union)";
     }
 
     if (m.note.empty()) {
@@ -438,21 +465,112 @@ int cmd_draft(const std::vector<std::string>& args) {
 
     Json spec = Json::object();
     spec["name"] = chosen->name.empty() ? "draft_protocol" : to_lower_copy(chosen->name);
-    spec["description"] = "Draft FrameSpec scaffolded from struct " + chosen->name + " in " + src +
-                          " (review endianness, magic constants, length_of, and checksums)";
+    spec["description"] =
+        "Draft FrameSpec scaffolded from " + std::string(chosen->is_packed ? "packed " : "UNPACKED ") + chosen->tag +
+        " " + chosen->name + " in " + src +
+        " (wire-order skeleton; verify host padding, bitfield bit order, endianness, magic, length_of, checksums)";
     spec["max_frame_size"] = 4096;
 
     Json fields = Json::array();
     std::vector<std::string> notes;
     std::unordered_set<std::string> used_names;
-    for (const auto& f : chosen->fields) {
+    size_t host_offset = 0;
+    size_t max_align = 1;
+    size_t bf_group_idx = 0;
+
+    if (chosen->tag == "union") {
+        notes.push_back("WARNING: '" + chosen->name +
+                        "' is a C union, not a sequential struct — model alternatives with `switch` instead");
+    }
+
+    for (size_t fi = 0; fi < chosen->fields.size();) {
+        const auto& f = chosen->fields[fi];
+        if (f.is_bitfield && f.bit_width > 0) {
+            size_t total_bits = 0;
+            Json parts = Json::array();
+            while (fi < chosen->fields.size() && chosen->fields[fi].is_bitfield && chosen->fields[fi].bit_width > 0) {
+                const auto& bf = chosen->fields[fi];
+                if (total_bits + bf.bit_width > 64)
+                    break;
+                std::string pname = bf.name.empty() ? ("pad_bits_" + std::to_string(fi)) : bf.name;
+                while (!used_names.insert(pname).second) {
+                    pname += "_" + std::to_string(fi);
+                }
+                Json pj = Json::object();
+                pj["name"] = pname;
+                pj["bits"] = bf.bit_width;
+                parts.as_array().push_back(std::move(pj));
+                total_bits += bf.bit_width;
+                ++fi;
+                if (total_bits == 8 || total_bits == 16 || total_bits == 32 || total_bits == 64) {
+                    break;
+                }
+            }
+            size_t width_bytes = 1;
+            if (total_bits <= 8)
+                width_bytes = 1;
+            else if (total_bits <= 16)
+                width_bytes = 2;
+            else if (total_bits <= 32)
+                width_bytes = 4;
+            else
+                width_bytes = 8;
+            if (total_bits < width_bytes * 8) {
+                Json pad = Json::object();
+                std::string pad_name = "bf_pad_" + std::to_string(bf_group_idx);
+                used_names.insert(pad_name);
+                pad["name"] = pad_name;
+                pad["bits"] = width_bytes * 8 - total_bits;
+                parts.as_array().push_back(std::move(pad));
+            }
+            std::string grp_name = "bitfield_" + std::to_string(bf_group_idx++);
+            while (!used_names.insert(grp_name).second) {
+                grp_name += "_x";
+            }
+            Json bfj = Json::object();
+            bfj["name"] = grp_name;
+            bfj["type"] = "bitfield";
+            bfj["width"] = width_bytes;
+            if (width_bytes > 1)
+                bfj["endian"] = endian;
+            bfj["parts"] = std::move(parts);
+            fields.as_array().push_back(std::move(bfj));
+            notes.push_back("WARNING: grouped C bitfields into '" + grp_name + "' (" + std::to_string(width_bytes) +
+                            "B) — C bitfield MSB/LSB order is compiler/ABI-dependent; verify against wire captures");
+            host_offset += width_bytes;
+            max_align = std::max(max_align, width_bytes);
+            continue;
+        }
+
+        ++fi;
         if (f.name.empty() || !used_names.insert(f.name).second)
             continue;
-        auto mapped = map_ir_field(f, endian);
+        size_t fsize = 0;
+        size_t falign = 1;
+        auto mapped = map_ir_field(f, endian, fsize, falign);
+        if (!chosen->is_packed && falign > 1 && (host_offset % falign) != 0) {
+            const size_t pad = falign - (host_offset % falign);
+            notes.push_back("WARNING: unpacked struct '" + chosen->name + "' has " + std::to_string(pad) +
+                            "-byte C host alignment padding before '" + f.name + "' (wire spec omits host padding)");
+            host_offset += pad;
+        }
+        host_offset += fsize;
+        max_align = std::max(max_align, falign);
         fields.as_array().push_back(std::move(mapped.field_json));
         if (!mapped.note.empty())
             notes.push_back(std::move(mapped.note));
     }
+    if (!chosen->is_packed && max_align > 1 && (host_offset % max_align) != 0) {
+        const size_t tail_pad = max_align - (host_offset % max_align);
+        notes.push_back("WARNING: unpacked struct '" + chosen->name + "' has " + std::to_string(tail_pad) +
+                        "-byte trailing C host padding (sizeof != packed wire size)");
+    }
+    if (!chosen->is_packed) {
+        notes.insert(notes.begin(),
+                     "WARNING: struct '" + chosen->name +
+                         "' is NOT marked packed — draft assumes contiguous wire fields, NOT C in-memory layout");
+    }
+
     if (append_payload && used_names.find("payload") == used_names.end()) {
         Json payload = Json::object();
         payload["name"] = "payload";
@@ -519,16 +637,10 @@ int cmd_validate(const std::vector<std::string>& args) {
     std::string self_err;
     for (uint64_t s = 1; s <= 16; ++s) {
         auto bytes = mut.generate_bytes(s, spec.max_frame_size);
-        FrameInstance parsed;
-        if (!parse_frame(spec, bytes, parsed)) {
+        std::string reason;
+        if (!validate_sample_strict(spec, bytes, &reason)) {
             self_roundtrip_ok = false;
-            self_err = "FAILED round-trip parse on generated seed #" + std::to_string(s);
-            break;
-        }
-        auto reser = serialize_frame(spec, parsed, true);
-        if (reser.bytes != bytes) {
-            self_roundtrip_ok = false;
-            self_err = "FAILED round-trip serialization invariants on seed #" + std::to_string(s);
+            self_err = "FAILED strict self-roundtrip on generated seed #" + std::to_string(s) + ": " + reason;
             break;
         }
     }
@@ -538,14 +650,8 @@ int cmd_validate(const std::vector<std::string>& args) {
     Json sample_arr = Json::array();
     for (const auto& sp : sample_paths) {
         auto raw = read_bytes_file(sp);
-        FrameInstance parsed;
-        const bool ok = parse_frame(spec, raw, parsed);
-        bool reser_ok = false;
-        if (ok) {
-            auto reser = serialize_frame(spec, parsed, true);
-            reser_ok = !reser.bytes.empty() || raw.empty();
-        }
-        const bool pass = ok && reser_ok;
+        std::string reason;
+        const bool pass = validate_sample_strict(spec, raw, &reason);
         if (pass)
             ++samples_passed;
         else
@@ -553,8 +659,11 @@ int cmd_validate(const std::vector<std::string>& args) {
         Json sr = Json::object();
         sr["path"] = sp;
         sr["bytes"] = raw.size();
-        sr["parsed"] = ok;
+        sr["strict_valid"] = pass;
         sr["ok"] = pass;
+        if (!pass && !reason.empty()) {
+            sr["error"] = reason;
+        }
         sample_arr.as_array().push_back(std::move(sr));
     }
 
@@ -620,14 +729,23 @@ int cmd_seed(const std::vector<std::string>& args) {
 
     auto spec = FrameSpec::load_file(spec_path);
     StructureMutator mut(spec);
-    fs::create_directories(out_dir);
+    std::vector<std::vector<uint8_t>> generated;
+    generated.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         auto bytes = mut.generate_bytes(0x1000ULL + i, spec.max_frame_size);
+        std::string reason;
+        if (!validate_sample_strict(spec, bytes, &reason)) {
+            throw std::runtime_error("generated seed #" + std::to_string(i) + " failed strict validation: " + reason);
+        }
+        generated.push_back(std::move(bytes));
+    }
+    fs::create_directories(out_dir);
+    for (size_t i = 0; i < generated.size(); ++i) {
         char fname[64];
         std::snprintf(fname, sizeof(fname), "seed_%05zu.bin", i);
-        write_bytes_file(fs::path(out_dir) / fname, bytes);
+        write_bytes_file(fs::path(out_dir) / fname, generated[i]);
     }
-    std::cout << "Generated " << count << " structured seeds in " << out_dir << "\n";
+    std::cout << "Generated " << count << " strictly validated structured seeds in " << out_dir << "\n";
     return 0;
 }
 
@@ -649,8 +767,9 @@ struct CampaignOptions {
 
 struct CampaignStats {
     bool ok = false;
-    std::string stop_reason; // time_budget, crash_found, launch_error, runtime_error, hard_timeout, no_fuzzer_stats,
-                             // nonzero_exit, signal
+    bool runtime_verified = false;
+    std::string stop_reason; // time_budget, crash_found, launch_error, runtime_error, runtime_not_loaded,
+                             // hard_timeout, no_fuzzer_stats, nonzero_exit, signal
     std::string error;
     std::string run_dir;
     int time_budget_sec = 0;
@@ -662,6 +781,8 @@ struct CampaignStats {
     uint64_t execs_per_sec = 0;
     size_t crash_files = 0;
     size_t unique_crashes = 0;
+    size_t undeduplicated_crashes = 0;
+    bool dedup_complete = true;
     std::string first_crash;
     bool coverage_ok = false;
     std::string coverage_error;
@@ -717,8 +838,17 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
 
     const fs::path corpus_dir = opt.work_dir / "corpus";
     const fs::path artifact_dir = opt.work_dir / "artifacts";
+    const fs::path handshake_file = opt.work_dir / ".mutforge_rt_handshake";
 
-    if (!opt.resume && (dir_has_entries(corpus_dir) || dir_has_entries(artifact_dir))) {
+    if (opt.resume) {
+        const bool has_prior_run = fs::exists(opt.work_dir) && fs::is_directory(opt.work_dir) &&
+                                   (fs::exists(corpus_dir) || fs::exists(opt.work_dir / "fuzzer.log"));
+        if (!has_prior_run) {
+            throw std::runtime_error(
+                "--resume requires an existing MutForge run directory with corpus/ or fuzzer.log: " +
+                opt.work_dir.string());
+        }
+    } else if (dir_has_entries(corpus_dir) || dir_has_entries(artifact_dir)) {
         if (opt.overwrite) {
             clear_managed_campaign_outputs(opt.work_dir);
         } else {
@@ -730,6 +860,10 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
 
     fs::create_directories(corpus_dir);
     fs::create_directories(artifact_dir);
+    {
+        std::error_code ec;
+        fs::remove(handshake_file, ec);
+    }
 
     if (!opt.seed_corpus.empty()) {
         for (const auto& entry : fs::directory_iterator(opt.seed_corpus)) {
@@ -745,9 +879,14 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
         }
         StructureMutator mut(*loaded_spec);
         for (size_t i = 0; i < opt.auto_seed_count; ++i) {
+            auto bytes = mut.generate_bytes(100 + i, loaded_spec->max_frame_size);
+            std::string reason;
+            if (!validate_sample_strict(*loaded_spec, bytes, &reason)) {
+                throw std::runtime_error("auto-seed #" + std::to_string(i) + " failed strict validation: " + reason);
+            }
             char fname[32];
             std::snprintf(fname, sizeof(fname), "init_%04zu.bin", i);
-            write_bytes_file(corpus_dir / fname, mut.generate_bytes(100 + i, loaded_spec->max_frame_size));
+            write_bytes_file(corpus_dir / fname, bytes);
         }
     }
 
@@ -767,6 +906,7 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
     };
     if (!opt.spec_path.empty()) {
         env.emplace_back("MUTFORGE_SPEC", opt.spec_path);
+        env.emplace_back("MUTFORGE_HANDSHAKE_FILE", handshake_file.string());
     }
 
     std::cerr << "[mutforge] running " << opt.bin_path << " (budget=" << opt.duration_sec
@@ -829,14 +969,33 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
             continue;
         ++stats.crash_files;
         auto cr = prove_crash(opt.bin_path, entry.path().string(), 10);
-        if (cr.crashed && !cr.stack_hash.empty()) {
+        if (cr.crashed) {
             if (stats.first_crash.empty()) {
                 stats.first_crash = entry.path().string();
             }
-            seen_hashes.insert(cr.stack_hash);
+            if (cr.deduplicated && !cr.stack_hash.empty()) {
+                seen_hashes.insert(cr.stack_hash);
+            } else {
+                ++stats.undeduplicated_crashes;
+            }
         }
     }
     stats.unique_crashes = seen_hashes.size();
+    stats.dedup_complete = (stats.undeduplicated_crashes == 0);
+
+    // Verify mutforge_fuzzer_rt handshake whenever --spec was requested.
+    if (!opt.spec_path.empty() && loaded_spec) {
+        if (fs::exists(handshake_file)) {
+            std::ifstream hfs(handshake_file);
+            std::string marker;
+            std::string hs_spec_name;
+            std::getline(hfs, marker);
+            std::getline(hfs, hs_spec_name);
+            if (marker == "mutforge_rt_ready" && hs_spec_name == loaded_spec->name) {
+                stats.runtime_verified = true;
+            }
+        }
+    }
 
     // Fail-closed outcome classification.
     const bool has_rt_fatal = fuzzer_log.find("[mutforge_rt] fatal:") != std::string::npos;
@@ -848,11 +1007,17 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
         stats.ok = false;
         stats.stop_reason = "runtime_error";
         stats.error = "MutForge runtime aborted: " + extract_last_nonempty_line(fuzzer_log);
+    } else if (!opt.spec_path.empty() && !stats.runtime_verified) {
+        stats.ok = false;
+        stats.stop_reason = "runtime_not_loaded";
+        stats.error = "MUTFORGE_SPEC was provided, but '" + opt.bin_path +
+                      "' never loaded mutforge_fuzzer_rt (did you pass a plain LibFuzzer binary or forget to link "
+                      "mutforge::fuzzer_rt?)";
     } else if (proc.timed_out) {
         stats.ok = false;
         stats.stop_reason = "hard_timeout";
         stats.error = "fuzzer process exceeded hard timeout (" + std::to_string(opt.duration_sec + 15) + "s)";
-    } else if (stats.unique_crashes > 0) {
+    } else if (stats.unique_crashes > 0 || stats.undeduplicated_crashes > 0) {
         stats.ok = true;
         stats.stop_reason = "crash_found";
     } else if (parsed_runs.has_value() && proc.exit_code == 0 && proc.term_signal == 0) {
@@ -992,6 +1157,8 @@ int cmd_fuzz(const std::vector<std::string>& args) {
     Json report = Json::object();
     report["ok"] = st.ok;
     report["stop_reason"] = st.stop_reason;
+    if (!opt.spec_path.empty())
+        report["runtime_verified"] = st.runtime_verified;
     if (!st.error.empty())
         report["error"] = st.error;
     report["run_dir"] = st.run_dir;
@@ -1002,6 +1169,8 @@ int cmd_fuzz(const std::vector<std::string>& args) {
     report["execs_per_sec"] = st.execs_per_sec;
     report["crash_files"] = st.crash_files;
     report["unique_crashes"] = st.unique_crashes;
+    report["undeduplicated_crashes"] = st.undeduplicated_crashes;
+    report["dedup_complete"] = st.dedup_complete;
     report["first_crash"] = st.first_crash;
     report["coverage_ok"] = st.coverage_ok;
     if (!st.coverage_error.empty())
@@ -1277,6 +1446,23 @@ int cmd_bench(const std::vector<std::string>& args) {
         std::cerr << "bench failed on mutforge engine (" << mf_st.stop_reason << "): " << mf_st.error << "\n";
         return 1;
     }
+    if (!plain_st.coverage_ok || !mf_st.coverage_ok) {
+        if (!plain_st.coverage_ok) {
+            std::cerr << "bench coverage failed on plain engine: " << plain_st.coverage_error << "\n";
+        }
+        if (!mf_st.coverage_ok) {
+            std::cerr << "bench coverage failed on mutforge engine: " << mf_st.coverage_error << "\n";
+        }
+        std::cerr << "bench aborted: source coverage is required for A/B comparison (ensure llvm-profdata/llvm-cov "
+                     "are in PATH and targets were built with -fprofile-instr-generate -fcoverage-mapping)\n";
+        return 1;
+    }
+
+    auto fmt_crashes = [](const CampaignStats& s) -> std::string {
+        if (s.undeduplicated_crashes == 0)
+            return std::to_string(s.unique_crashes);
+        return std::to_string(s.unique_crashes) + " (+" + std::to_string(s.undeduplicated_crashes) + " undedup)";
+    };
 
     auto pct = [](uint64_t cov, uint64_t tot) -> double {
         return tot == 0 ? 0.0 : (100.0 * static_cast<double>(cov) / static_cast<double>(tot));
@@ -1294,13 +1480,13 @@ int cmd_bench(const std::vector<std::string>& args) {
               << pct(plain_st.frontier.summary.branches_covered, plain_st.frontier.summary.branches_total) << "%) | "
               << plain_st.frontier.summary.lines_covered << "/" << plain_st.frontier.summary.lines_total << " ("
               << pct(plain_st.frontier.summary.lines_covered, plain_st.frontier.summary.lines_total) << "%) | "
-              << plain_st.unique_crashes << " |\n";
+              << fmt_crashes(plain_st) << " |\n";
     std::cout << "| **MutForge** | " << mf_st.elapsed_sec << " | " << mf_st.stop_reason << " | " << mf_st.total_runs
               << " | " << mf_st.frontier.summary.branches_covered << "/" << mf_st.frontier.summary.branches_total
               << " (" << pct(mf_st.frontier.summary.branches_covered, mf_st.frontier.summary.branches_total) << "%) | "
               << mf_st.frontier.summary.lines_covered << "/" << mf_st.frontier.summary.lines_total << " ("
               << pct(mf_st.frontier.summary.lines_covered, mf_st.frontier.summary.lines_total) << "%) | "
-              << mf_st.unique_crashes << " |\n\n";
+              << fmt_crashes(mf_st) << " |\n\n";
     return 0;
 }
 

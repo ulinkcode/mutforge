@@ -2,11 +2,27 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <memory>
 
 extern "C" size_t LLVMFuzzerMutate(uint8_t* Data, size_t Size, size_t MaxSize);
 
 namespace {
+
+void write_handshake_if_requested(const std::string& spec_name) {
+    const char* hs_path = std::getenv("MUTFORGE_HANDSHAKE_FILE");
+    if (!hs_path || !*hs_path) {
+        return;
+    }
+    std::ofstream ofs(hs_path, std::ios::trunc);
+    if (!ofs) {
+        std::fprintf(stderr, "[mutforge_rt] fatal: failed to write MUTFORGE_HANDSHAKE_FILE '%s'\n", hs_path);
+        std::fflush(stderr);
+        std::_Exit(2);
+    }
+    ofs << "mutforge_rt_ready\n" << spec_name << "\n";
+    ofs.flush();
+}
 
 const mutforge::StructureMutator* get_mutator() {
     static std::unique_ptr<mutforge::StructureMutator> instance = []() -> std::unique_ptr<mutforge::StructureMutator> {
@@ -16,7 +32,11 @@ const mutforge::StructureMutator* get_mutator() {
         }
         try {
             auto spec = mutforge::FrameSpec::load_file(spec_path);
-            return std::make_unique<mutforge::StructureMutator>(std::move(spec), mutforge::mutator_config_from_env());
+            const std::string spec_name = spec.name;
+            auto mut =
+                std::make_unique<mutforge::StructureMutator>(std::move(spec), mutforge::mutator_config_from_env());
+            write_handshake_if_requested(spec_name);
+            return mut;
         } catch (const std::exception& e) {
             // Fail closed: never silently degrade to raw byte mutation when MUTFORGE_SPEC is explicitly configured.
             std::fprintf(stderr, "[mutforge_rt] fatal: failed to load MUTFORGE_SPEC '%s': %s\n", spec_path, e.what());

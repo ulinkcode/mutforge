@@ -178,6 +178,7 @@ std::string_view patch_status_name(PatchStatus s) noexcept {
 Json CrashReport::to_json() const {
     Json root = Json::object();
     root["crashed"] = crashed;
+    root["deduplicated"] = deduplicated;
     root["outcome"] = std::string(crash_outcome_name(outcome));
     root["exit_code"] = exit_code;
     root["term_signal"] = term_signal;
@@ -309,7 +310,15 @@ CrashReport parse_sanitizer_output(std::string_view log, int exit_code, int term
             if (++counted >= 4)
                 break;
         }
-        report.stack_hash = hex64(fnv1a_64(sig));
+        // Only assign a deduplication stack_hash when at least one non-runtime frame is available;
+        // stackless signal crashes must not be collapsed into a single synthetic hash.
+        if (counted > 0) {
+            report.deduplicated = true;
+            report.stack_hash = hex64(fnv1a_64(sig));
+        } else {
+            report.deduplicated = false;
+            report.stack_hash.clear();
+        }
     }
 
     for (size_t i = 0; i < excerpt_lines.size(); ++i) {

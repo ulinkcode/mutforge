@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Zero-dependency stdio MCP server exposing the native MutForge C++20 engine."""
+"""Zero-dependency stdio MCP server exposing the native MutForge C++20 engine.
+
+Supports streaming progress notifications (`notifications/progress` when `_meta.progressToken` is supplied)
+and cooperative cancellation (`notifications/cancelled`) for long-running commands like `mutforge_run_fuzz`.
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
+import time
+from collections import deque
 from typing import Any
 
 SERVER_INFO = {"name": "mutforge-mcp", "version": "0.3.0"}
@@ -16,7 +23,7 @@ PROTOCOL_VERSION = "2024-11-05"
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "mutforge_extract_ir",
-        "description": "Extract compact Protocol IR (functions, structs, enums) from C/C++ source using Clang AST.",
+        "description": "Extract compact Protocol IR (functions, structs, packed/bitfield metadata, enums) from C/C++ source using Clang AST.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -34,7 +41,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mutforge_draft_spec",
-        "description": "Scaffold an editable FrameSpec skeleton from a C/C++ struct extracted via Clang AST.",
+        "description": "Scaffold an editable FrameSpec skeleton from a C/C++ struct extracted via Clang AST (emits layout/padding/bitfield warnings).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -53,7 +60,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mutforge_validate_spec",
-        "description": "Strictly validate a FrameSpec JSON (rejects unknown keys and out-of-range values), verify 16 self-roundtrip seeds, and optionally parse real binary sample files.",
+        "description": "Strictly validate a FrameSpec JSON (rejects unknown keys, out-of-range values, and impossible min sizes), verify 16 self-roundtrip seeds, and strictly validate optional binary sample files (checking all constraints, lengths, checksums, and exact round-trip equality).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -61,7 +68,7 @@ TOOLS: list[dict[str, Any]] = [
                 "samples": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional real binary capture files to validate against the spec",
+                    "description": "Optional real binary capture files to strictly validate against the spec",
                 },
             },
             "required": ["spec_path"],
@@ -69,7 +76,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mutforge_run_fuzz",
-        "description": "Run a fail-closed LibFuzzer campaign in an isolated run directory and return coverage + crash summary.",
+        "description": "Run a fail-closed LibFuzzer campaign in an isolated run directory (verifying mutforge_fuzzer_rt handshake when spec_path is set) and stream stderr progress notifications.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -101,14 +108,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mutforge_prove_crash",
-        "description": "Reproduce a crash under ASan/UBSan, compute normalized stack hash, optionally minimize PoC and emit C reproducer.",
+        "description": "Reproduce a crash under ASan/UBSan or fatal signal, compute normalized file:line stack hash, optionally minimize PoC and emit C reproducer harness.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "binary": {"type": "string", "description": "Path to sanitizer-instrumented target binary"},
                 "crash_input": {"type": "string", "description": "Path to crashing input file"},
                 "minimize_out": {"type": "string", "description": "Optional output path for minimized PoC"},
-                "emit_repro_c": {"type": "string", "description": "Optional output path for standalone C reproducer"},
+                "emit_repro_c": {"type": "string", "description": "Optional output path for C reproducer harness"},
                 "target_fn": {
                     "type": "string",
                     "description": "Optional C entry function name for emitted reproducer (default LLVMFuzzerTestOneInput)",
@@ -119,7 +126,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mutforge_verify_patch",
-        "description": "Verify that a PoC crashes the unpatched binary and exits cleanly on the patched binary.",
+        "description": "Verify that a PoC triggers a real crash on the unpatched binary and exits cleanly (0) on the patched binary.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -132,6 +139,23 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+PENDING_MESSAGES: deque[dict[str, Any]] = deque()
+
+
+def send_json(obj: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def send_progress(token: Any, step: int, message: str) -> None:
+    if token is None:
+        return
+    send_json({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {"progressToken": token, "progress": step, "message": message},
+    })
+
 
 def resolve_mutforge_bin() -> str:
     env_bin = os.environ.get("MUTFORGE_BIN")
@@ -143,19 +167,127 @@ def resolve_mutforge_bin() -> str:
     raise FileNotFoundError("mutforge binary not found; set MUTFORGE_BIN or add mutforge to PATH")
 
 
-def run_cli(args: list[str], timeout: int = 120) -> tuple[int, str, str]:
+def run_cli_streaming(
+    args: list[str],
+    timeout: int = 120,
+    req_id: Any = None,
+    progress_token: Any = None,
+) -> tuple[int, str, str, bool]:
+    """Run CLI with streaming stderr progress notifications and cooperative MCP cancellation."""
     binary = resolve_mutforge_bin()
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         [binary, *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
     )
-    return proc.returncode, proc.stdout, proc.stderr
+    assert proc.stdout is not None and proc.stderr is not None
+
+    out_fd = proc.stdout.fileno()
+    err_fd = proc.stderr.fileno()
+    os.set_blocking(out_fd, False)
+    os.set_blocking(err_fd, False)
+
+    stdin_fd: int | None = None
+    try:
+        stdin_fd = sys.stdin.fileno()
+        os.set_blocking(stdin_fd, False)
+    except Exception:  # noqa: BLE001
+        stdin_fd = None
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stderr_line_buf = b""
+    stdin_buf = b""
+    progress_step = 0
+    cancelled = False
+    deadline = time.monotonic() + timeout
+    open_fds = {out_fd, err_fd}
+
+    while open_fds:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            try:
+                os.killpg(proc.pid, 9)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise subprocess.TimeoutExpired([binary, *args], timeout)
+
+        watch = list(open_fds)
+        if stdin_fd is not None:
+            watch.append(stdin_fd)
+        ready, _, _ = select.select(watch, [], [], min(0.25, remaining))
+
+        for fd in ready:
+            if fd == out_fd:
+                chunk = os.read(out_fd, 65536)
+                if not chunk:
+                    open_fds.discard(out_fd)
+                else:
+                    stdout_chunks.append(chunk)
+            elif fd == err_fd:
+                chunk = os.read(err_fd, 65536)
+                if not chunk:
+                    open_fds.discard(err_fd)
+                else:
+                    stderr_chunks.append(chunk)
+                    stderr_line_buf += chunk
+                    while b"\n" in stderr_line_buf:
+                        line, stderr_line_buf = stderr_line_buf.split(b"\n", 1)
+                        text_line = line.decode("utf-8", errors="replace").strip()
+                        if text_line and progress_token is not None:
+                            progress_step += 1
+                            send_progress(progress_token, progress_step, text_line)
+            elif stdin_fd is not None and fd == stdin_fd:
+                chunk = os.read(stdin_fd, 65536)
+                if not chunk:
+                    stdin_fd = None
+                else:
+                    stdin_buf += chunk
+                    while b"\n" in stdin_buf:
+                        raw_line, stdin_buf = stdin_buf.split(b"\n", 1)
+                        s = raw_line.decode("utf-8", errors="replace").strip()
+                        if not s:
+                            continue
+                        try:
+                            incoming = json.loads(s)
+                        except json.JSONDecodeError:
+                            continue
+                        if (
+                            incoming.get("method") == "notifications/cancelled"
+                            and req_id is not None
+                            and incoming.get("params", {}).get("requestId") == req_id
+                        ):
+                            cancelled = True
+                            try:
+                                os.killpg(proc.pid, 15)
+                            except ProcessLookupError:
+                                pass
+                        else:
+                            PENDING_MESSAGES.append(incoming)
+
+    rc = proc.wait()
+    if stdin_fd is not None:
+        try:
+            os.set_blocking(stdin_fd, True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    return (
+        rc,
+        b"".join(stdout_chunks).decode("utf-8", errors="replace"),
+        b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+        cancelled,
+    )
 
 
-def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+def dispatch_tool(
+    name: str,
+    args: dict[str, Any],
+    req_id: Any = None,
+    progress_token: Any = None,
+) -> dict[str, Any]:
     cli_args: list[str]
     timeout = 120
 
@@ -225,7 +357,10 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     else:
         return {"isError": True, "content": [{"type": "text", "text": f"Unknown tool: {name}"}]}
 
-    rc, out, err = run_cli(cli_args, timeout=timeout)
+    rc, out, err, cancelled = run_cli_streaming(cli_args, timeout=timeout, req_id=req_id, progress_token=progress_token)
+    if cancelled:
+        return {"isError": True, "content": [{"type": "text", "text": "Request cancelled by client"}]}
+
     text = out.strip() if out.strip() else err.strip()
     strict_rc_tools = {
         "mutforge_extract_ir",
@@ -245,7 +380,7 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     method = msg.get("method")
     req_id = msg.get("id")
 
-    if method == "notifications/initialized":
+    if method in ("notifications/initialized", "notifications/cancelled"):
         return None
     if method == "initialize":
         return {
@@ -260,9 +395,16 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
-        params = msg.get("params", {})
+        params = msg.get("params", {}) or {}
+        meta = params.get("_meta", {}) or {}
+        progress_token = meta.get("progressToken")
         try:
-            result = dispatch_tool(params.get("name", ""), params.get("arguments", {}) or {})
+            result = dispatch_tool(
+                params.get("name", ""),
+                params.get("arguments", {}) or {},
+                req_id=req_id,
+                progress_token=progress_token,
+            )
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
         except Exception as exc:  # noqa: BLE001
             return {
@@ -280,21 +422,25 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def main() -> int:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as exc:
-            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
-            continue
+    while True:
+        if PENDING_MESSAGES:
+            msg = PENDING_MESSAGES.popleft()
+        else:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                send_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
+                continue
+
         resp = handle_message(msg)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            send_json(resp)
     return 0
 
 

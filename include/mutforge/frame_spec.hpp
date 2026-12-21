@@ -158,7 +158,16 @@ struct SerializeResult {
 // Returns {case_idx, branch_spec_ptr} where case_idx is >=0 (case), -1 (default), or -2 (none).
 [[nodiscard]] std::pair<int, const FrameSpec*> resolve_switch_branch(const FieldSpec& f, uint64_t disc_val) noexcept;
 
+[[nodiscard]] size_t min_encoded_size(const FrameSpec& spec) noexcept;
+
+// Permissive wire parser used inside the mutator hot path (does not reject out-of-range values or bad checksums).
 [[nodiscard]] bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameInstance& out);
+
+// Strict sample validator: verifies wire parsing, all field min/max/enum/tag/length constraints, and exact round-trip
+// equality against auto-repaired length_of and checksum values.
+[[nodiscard]] bool validate_sample_strict(const FrameSpec& spec, std::span<const uint8_t> input,
+                                          std::string* reason = nullptr);
+
 [[nodiscard]] SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst,
                                               bool auto_repair = true);
 

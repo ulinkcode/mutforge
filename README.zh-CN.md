@@ -11,10 +11,10 @@
 MutForge 通过声明式 JSON（[FrameSpec 参考文档](docs/framespec.md)）描述二进制协议帧结构（`const_bytes`、`uint`、`bitfield`、`bytes`、`length_of`、`checksum`、`tlv_list`、`chunk_list`、`switch`），在 C++20 变异热路径中自动维护长度、位域与校验和（`crc32_ieee`、`crc16_modbus`、`adler32`、`sum16`、`inet_csum16`、`xor8`）。
 
 包含组件：
-- `mutforge_fuzzer_rt` — 静态库，导出 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`（配置了 `MUTFORGE_SPEC` 但加载失败时在进程启动即 fail-closed 退出，不静默降级）
+- `mutforge_fuzzer_rt` — 静态库，导出 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`（`MUTFORGE_SPEC` 加载失败时进程启动即 fail-closed 退出，并写入供 `fuzz --spec` / `bench` 校验的运行时握手标记）
 - `libmutforge_afl.so` — AFL++ 自定义变异 C ABI 原型（`afl_custom_init` / `afl_custom_fuzz` / `afl_custom_post_process` / `afl_custom_deinit`；当前通过 `tests/test_afl_bridge.cpp` 做 `dlopen` ABI 单测，CI 未运行端到端 `afl-fuzz`）
-- `mutforge` CLI — `extract`（Clang AST 摘要 IR）、`draft`（按 C/C++ 结构体生成可编辑 FrameSpec 草稿）、`validate`（严格 schema 校验 + 自回环 + `--sample` 真实样本校验）、`seed`、`fuzz`（fail-closed、独立时间戳目录）、`frontier`（`llvm-cov`）、`prove`（仅认可 ASan/UBSan 或致命信号崩溃、`-minimize_crash=1`、导出 C 复现 harness）、`verify-patch`、`bench`（同初始语料、同时间预算公平对比）
-- `mcp/mutforge_mcp.py` — 仅依赖 Python 标准库的 stdio MCP 服务（封装 7 个 CLI 工具）
+- `mutforge` CLI — `extract`（Clang AST 摘要 IR）、`draft`（按 C/C++ 结构体生成 FrameSpec 草稿并提示对齐填充/位域/指针风险）、`validate`（严格 schema + 最小帧长 + 自回环 + `--sample` 约束/长度/校验和逐字节验真）、`seed`（逐帧严格校验后再落盘）、`fuzz`（fail-closed、运行时握手校验、独立时间戳目录）、`frontier`（`llvm-cov`）、`prove`（仅认可 ASan/UBSan 或致命信号崩溃，无栈信号崩溃不强行合并去重、`-minimize_crash=1`、导出 C 复现 harness）、`verify-patch`、`bench`（同初始语料、同时间预算、强制要求覆盖率采集成功）
+- `mcp/mutforge_mcp.py` — 仅依赖 Python 标准库的 stdio MCP 服务（封装 7 个 CLI 工具，支持 `notifications/progress` 流式进度与 `notifications/cancelled` 取消）
 
 无第三方 C++/Python 依赖。协议语法与架构见 [docs/framespec.md](docs/framespec.md)、[docs/framespec.schema.json](docs/framespec.schema.json) 和 [docs/architecture.md](docs/architecture.md)。
 
@@ -73,6 +73,8 @@ target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
 ```bash
 MUTFORGE_SPEC=examples/png.spec.json ./my_fuzzer corpus/
 ```
+
+默认变异配置会主动注入少量异常帧以探索解析器的错误处理分支：`MUTFORGE_BAD_LENGTH_PCT=3`（3% 错误长度）、`MUTFORGE_BAD_CHECKSUM_PCT=3`（3% 错误校验和）、`MUTFORGE_RAW_FALLBACK_PCT=5`（5% 原始字节变异回退）。若需严格只生成完全修复后的合法帧，可将上述环境变量设为 `0`。
 
 ### AFL++（C ABI 原型）
 

@@ -152,12 +152,28 @@ void walk_ast(const Json& node, const std::string& target_file, const std::strin
             }
             if (const auto* inner = node.find("inner"); inner && inner->is_array()) {
                 for (const auto& child : inner->as_array()) {
-                    if (get_string_or(child, "kind") == "FieldDecl") {
+                    const std::string ckind = get_string_or(child, "kind");
+                    if (ckind == "PackedAttr" || ckind == "MaxFieldAlignmentAttr") {
+                        st.is_packed = true;
+                    } else if (ckind == "FieldDecl") {
                         FieldIR fld;
                         fld.name = get_string_or(child, "name");
                         if (const auto* fty = child.find("type"); fty && fty->is_object()) {
                             fld.type = get_string_or(*fty, "qualType");
                             fld.desugared_type = get_string_or(*fty, "desugaredQualType", fld.type);
+                        }
+                        if (const auto* bf = child.find("isBitfield"); bf && bf->is_bool() && bf->as_bool()) {
+                            fld.is_bitfield = true;
+                            const std::string bw_str = extract_const_expr_value(child);
+                            if (!bw_str.empty()) {
+                                try {
+                                    const long long bw = std::stoll(bw_str, nullptr, 0);
+                                    if (bw > 0 && bw <= 64) {
+                                        fld.bit_width = static_cast<size_t>(bw);
+                                    }
+                                } catch (...) {
+                                }
+                            }
                         }
                         st.fields.push_back(std::move(fld));
                     }
@@ -459,12 +475,17 @@ Json ProtocolIR::to_json() const {
         o["tag"] = st.tag;
         o["file"] = st.file;
         o["line"] = st.line;
+        o["packed"] = st.is_packed;
         Json farr = Json::array();
         for (const auto& f : st.fields) {
             Json fo = Json::object();
             fo["name"] = f.name;
             fo["type"] = f.type;
             fo["desugared_type"] = f.desugared_type;
+            if (f.is_bitfield) {
+                fo["is_bitfield"] = true;
+                fo["bit_width"] = f.bit_width;
+            }
             farr.as_array().push_back(std::move(fo));
         }
         o["fields"] = std::move(farr);

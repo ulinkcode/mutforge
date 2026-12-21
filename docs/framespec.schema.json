@@ -82,12 +82,64 @@
           }
         },
         {
-          "if": { "properties": { "type": { "enum": ["uint", "u8", "u16", "u32", "u64"] } } },
+          "if": { "properties": { "type": { "const": "uint" } } },
           "then": {
             "additionalProperties": false,
             "properties": {
               "name": {}, "type": {}, "description": {},
               "width": { "$ref": "#/$defs/width" },
+              "endian": { "$ref": "#/$defs/endian" },
+              "min": { "type": "integer", "minimum": 0 },
+              "max": { "type": "integer", "minimum": 0 },
+              "enum": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "u8" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "endian": { "$ref": "#/$defs/endian" },
+              "min": { "type": "integer", "minimum": 0, "maximum": 255 },
+              "max": { "type": "integer", "minimum": 0, "maximum": 255 },
+              "enum": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "u16" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "endian": { "$ref": "#/$defs/endian" },
+              "min": { "type": "integer", "minimum": 0, "maximum": 65535 },
+              "max": { "type": "integer", "minimum": 0, "maximum": 65535 },
+              "enum": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 65535 } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "u32" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "endian": { "$ref": "#/$defs/endian" },
+              "min": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+              "max": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+              "enum": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "u64" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
               "endian": { "$ref": "#/$defs/endian" },
               "min": { "type": "integer", "minimum": 0 },
               "max": { "type": "integer", "minimum": 0 },
@@ -154,7 +206,26 @@
           }
         },
         {
-          "if": { "properties": { "type": { "enum": ["tlv_list", "chunk_list"] } } },
+          "if": { "properties": { "type": { "const": "tlv_list" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "tag_width": { "$ref": "#/$defs/width" },
+              "len_width": { "$ref": "#/$defs/width" },
+              "endian": { "$ref": "#/$defs/endian" },
+              "tags": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+              "tags_ascii": { "type": "array", "items": { "type": "string" } },
+              "min_items": { "type": "integer", "minimum": 0 },
+              "max_items": { "type": "integer", "minimum": 0 },
+              "min_val_len": { "type": "integer", "minimum": 0 },
+              "max_val_len": { "type": "integer", "minimum": 0 },
+              "length_field": { "type": "string" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "chunk_list" } } },
           "then": {
             "additionalProperties": false,
             "properties": {

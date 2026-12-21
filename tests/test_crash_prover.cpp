@@ -35,6 +35,8 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/demo_proto.c:112:17 in dem
     auto r1 = parse_sanitizer_output(log1, 1);
     auto r2 = parse_sanitizer_output(log2, 1);
     MF_EXPECT(r1.crashed);
+    MF_EXPECT(r1.deduplicated);
+    MF_EXPECT(r2.deduplicated);
     MF_EXPECT_EQ(r1.sanitizer, std::string("AddressSanitizer"));
     MF_EXPECT_EQ(r1.error_kind, std::string("heap-buffer-overflow"));
     MF_EXPECT_EQ(r1.stack_hash, r2.stack_hash);
@@ -115,12 +117,13 @@ MF_TEST(nonzero_exit_timeout_and_launch_error_are_not_crashes) {
     MF_EXPECT_EQ(crash_outcome_name(le.outcome), std::string_view("launch_error"));
     MF_EXPECT(le.stack_hash.empty());
 
-    // Fatal POSIX signal (SIGSEGV = 11) IS a real crash.
+    // Fatal POSIX signal (SIGSEGV = 11) IS a real crash, but without stack frames it cannot be deduplicated.
     auto sig = parse_sanitizer_output("", 139, 11, false, false);
     MF_EXPECT(sig.crashed);
+    MF_EXPECT(!sig.deduplicated);
     MF_EXPECT_EQ(crash_outcome_name(sig.outcome), std::string_view("signal_crash"));
     MF_EXPECT_EQ(sig.error_kind, std::string("SIGSEGV"));
-    MF_EXPECT(!sig.stack_hash.empty());
+    MF_EXPECT(sig.stack_hash.empty());
 }
 
 MF_TEST(stack_hash_distinguishes_line_numbers_and_normalizes_paths) {
