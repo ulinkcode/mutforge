@@ -91,4 +91,32 @@ MF_TEST(mutator_config_env_overrides_clamp_safely) {
     unsetenv("MUTFORGE_RAW_FALLBACK_PCT");
 }
 
+MF_TEST(switch_mutator_explores_cases_and_preserves_crc16) {
+    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/examples/modbus_rtu.spec.json";
+    auto spec = FrameSpec::load_file(spec_path);
+    MutatorConfig cfg;
+    cfg.bad_length_percent = 0;
+    cfg.bad_checksum_percent = 0;
+    cfg.raw_fallback_percent = 0;
+    StructureMutator mut(spec, cfg);
+
+    std::vector<uint8_t> buf(256, 0);
+    size_t sz = 0;
+    bool saw_fc3 = false;
+    bool saw_fc16 = false;
+    for (uint32_t seed = 1; seed <= 200; ++seed) {
+        sz = mut.mutate(buf.data(), sz, buf.size(), seed);
+        MF_EXPECT(sz >= 4 && sz <= buf.size());
+        const uint16_t calc = crc16_modbus(std::span<const uint8_t>(buf.data(), sz - 2));
+        const uint64_t wire = read_uint(buf, sz - 2, 2, Endian::Little);
+        MF_EXPECT_EQ(wire, static_cast<uint64_t>(calc));
+        if (buf[1] == 3)
+            saw_fc3 = true;
+        if (buf[1] == 16)
+            saw_fc16 = true;
+    }
+    MF_EXPECT(saw_fc3);
+    MF_EXPECT(saw_fc16);
+}
+
 int main() { return mutforge::test::run_all(); }

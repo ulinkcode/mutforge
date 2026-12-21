@@ -8,8 +8,14 @@ MF_TEST(checksum_known_vectors) {
     const std::string s = "123456789";
     std::span<const uint8_t> sp(reinterpret_cast<const uint8_t*>(s.data()), s.size());
     MF_EXPECT_EQ(crc32_ieee(sp), uint32_t{0xCBF43926U});
+    MF_EXPECT_EQ(crc16_modbus(sp), uint16_t{0x4B37U});
+    MF_EXPECT_EQ(adler32(sp), uint32_t{0x091E01DEU});
     MF_EXPECT_EQ(xor8(sp), uint8_t{0x31});
     MF_EXPECT_EQ(sum16(sp), uint16_t{0x01DD});
+
+    const std::string wiki = "Wikipedia";
+    std::span<const uint8_t> wsp(reinterpret_cast<const uint8_t*>(wiki.data()), wiki.size());
+    MF_EXPECT_EQ(adler32(wsp), uint32_t{0x11E60398U});
 
     // RFC 1071 standard IPv4 header checksum example -> 0xB861
     const uint8_t ip_hdr[] = {
@@ -84,6 +90,74 @@ MF_TEST(rejects_invalid_specs) {
     // BitField bits sum mismatch
     expect_throw(
         R"({"name":"bad5","fields":[{"name":"bf","type":"bitfield","width":1,"parts":[{"name":"a","bits":3},{"name":"b","bits":3}]}]})");
+    // Switch duplicate `when` value
+    expect_throw(
+        R"({"name":"bad6","fields":[{"name":"op","type":"u8"},{"name":"p","type":"switch","discriminator":"op","cases":[{"when":[1],"fields":[]},{"when":[1],"fields":[]}]}]})");
+    // Switch unknown discriminator
+    expect_throw(
+        R"({"name":"bad7","fields":[{"name":"p","type":"switch","discriminator":"missing","cases":[{"when":[1],"fields":[]}]}]})");
+}
+
+MF_TEST(switch_modbus_rtu_roundtrip_and_crc16) {
+    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/examples/modbus_rtu.spec.json";
+    auto spec = FrameSpec::load_file(spec_path);
+
+    // Modbus RTU Read Holding Registers (fc=3): slave=0x01, fc=0x03, start=0x0000, qty=0x000A -> CRC16 LE 0xCDC5
+    const uint8_t raw[] = {0x01, 0x03, 0x00, 0x00, 0x00, 0x0A, 0xC5, 0xCD};
+    FrameInstance parsed;
+    MF_EXPECT(parse_frame(spec, raw, parsed));
+    MF_EXPECT_EQ(parsed.values[0].uint_val, uint64_t{1});
+    MF_EXPECT_EQ(parsed.values[1].uint_val, uint64_t{3});
+    MF_EXPECT_EQ(parsed.values[2].switch_case_idx, 0);
+    MF_EXPECT_EQ(parsed.values[2].switch_values.size(), size_t{2});
+    MF_EXPECT_EQ(parsed.values[2].switch_values[1].uint_val, uint64_t{10});
+
+    auto reser = serialize_frame(spec, parsed, true);
+    MF_EXPECT_EQ(reser.bytes.size(), sizeof(raw));
+    for (size_t i = 0; i < sizeof(raw); ++i) {
+        MF_EXPECT_EQ(reser.bytes[i], raw[i]);
+    }
+}
+
+MF_TEST(le_endian_negative_bias_and_tlvc_value_scope) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "le_bias_tlvc",
+      "fields": [
+        { "name": "len_minus_1", "type": "length_of", "width": 2, "endian": "le", "target": "body", "bias": -1 },
+        { "name": "body", "type": "bytes", "length_field": "len_minus_1", "min_len": 1, "max_len": 16 },
+        {
+          "name": "chunks",
+          "type": "chunk_list",
+          "layout": "tlvc",
+          "endian": "le",
+          "tag_width": 2,
+          "len_width": 2,
+          "checksum": "crc16_modbus",
+          "checksum_scope": "value",
+          "min_items": 1,
+          "max_items": 2,
+          "min_val_len": 1,
+          "max_val_len": 16
+        }
+      ]
+    })"));
+
+    FrameInstance inst;
+    inst.values.resize(spec.fields.size());
+    inst.values[1].bytes_val = {0x11, 0x22, 0x33, 0x44}; // len=4 -> wire len_minus_1=3 (LE: 03 00)
+    inst.values[2].tlv_val = {{0x1234, {0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39}}};
+
+    auto ser = serialize_frame(spec, inst, true);
+    MF_EXPECT_EQ(ser.bytes[0], uint8_t{3});
+    MF_EXPECT_EQ(ser.bytes[1], uint8_t{0});
+    // Trailing 2 bytes of chunk must equal crc16_modbus("123456789") = 0x4B37 in LE (0x37, 0x4B)
+    MF_EXPECT_EQ(ser.bytes[ser.bytes.size() - 2], uint8_t{0x37});
+    MF_EXPECT_EQ(ser.bytes[ser.bytes.size() - 1], uint8_t{0x4B});
+
+    FrameInstance parsed;
+    MF_EXPECT(parse_frame(spec, ser.bytes, parsed));
+    MF_EXPECT_EQ(parsed.values[1].bytes_val.size(), size_t{4});
+    MF_EXPECT_EQ(parsed.values[2].tlv_val[0].tag, uint64_t{0x1234});
 }
 
 MF_TEST(bitfield_pack_unpack_and_length_of_part) {

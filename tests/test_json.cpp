@@ -82,4 +82,28 @@ MF_TEST(uint64_max_roundtrip_and_bounds) {
     MF_EXPECT(threw);
 }
 
+MF_TEST(utf16_surrogate_pairs_and_depth_limit) {
+    // U+1F600 (😀) encoded as surrogate pair \uD83D\uDE00 -> UTF-8 F0 9F 98 80
+    auto j = Json::parse("{\"emoji\": \"\\uD83D\\uDE00\"}");
+    MF_EXPECT_EQ(j.at("emoji").as_string(), std::string("\xF0\x9F\x98\x80"));
+
+    bool threw = false;
+    try {
+        (void)Json::parse("\"\\uD83D\""); // unpaired high surrogate
+    } catch (const JsonError&) {
+        threw = true;
+    }
+    MF_EXPECT(threw);
+
+    std::string deep(300, '[');
+    deep.append(300, ']');
+    threw = false;
+    try {
+        (void)Json::parse(deep);
+    } catch (const JsonError&) {
+        threw = true;
+    }
+    MF_EXPECT(threw);
+}
+
 int main() { return mutforge::test::run_all(); }

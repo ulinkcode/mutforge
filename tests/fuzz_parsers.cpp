@@ -42,6 +42,34 @@ const mutforge::FrameSpec& bitfield_chunk_spec() {
     return spec;
 }
 
+const mutforge::FrameSpec& switch_crc16_spec() {
+    static const mutforge::FrameSpec spec = mutforge::FrameSpec::from_json(mutforge::Json::parse(R"({
+      "name": "self_fuzz_switch",
+      "fields": [
+        { "name": "id", "type": "u8" },
+        { "name": "op", "type": "u8" },
+        {
+          "name": "pdu",
+          "type": "switch",
+          "discriminator": "op",
+          "cases": [
+            { "when": [1, 2], "fields": [{ "name": "a", "type": "u16", "endian": "be" }] },
+            {
+              "when": [16],
+              "fields": [
+                { "name": "cnt", "type": "length_of", "width": 1, "target": "vals" },
+                { "name": "vals", "type": "bytes", "length_field": "cnt", "min_len": 0, "max_len": 32 }
+              ]
+            }
+          ],
+          "default": [{ "name": "raw", "type": "bytes", "min_len": 0, "max_len": 16 }]
+        },
+        { "name": "crc", "type": "checksum", "algo": "crc16_modbus", "endian": "le", "from": "id", "to": "pdu" }
+      ]
+    })"));
+    return spec;
+}
+
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
@@ -55,13 +83,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     } catch (const std::exception&) {
     }
 
-    // 2. Fuzz wire-level parse_frame + serialize_frame across TLV, bitfield, and chunk_list.
+    // 2. Fuzz wire-level parse_frame + serialize_frame across TLV, bitfield, chunk_list, and switch.
     mutforge::FrameInstance inst;
     if (mutforge::parse_frame(demo_tlv_spec(), {data, size}, inst)) {
         (void)mutforge::serialize_frame(demo_tlv_spec(), inst, true);
     }
     if (mutforge::parse_frame(bitfield_chunk_spec(), {data, size}, inst)) {
         (void)mutforge::serialize_frame(bitfield_chunk_spec(), inst, true);
+    }
+    if (mutforge::parse_frame(switch_crc16_spec(), {data, size}, inst)) {
+        (void)mutforge::serialize_frame(switch_crc16_spec(), inst, true);
     }
     return 0;
 }
