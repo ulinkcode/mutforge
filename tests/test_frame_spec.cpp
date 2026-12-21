@@ -96,6 +96,67 @@ MF_TEST(rejects_invalid_specs) {
     // Switch unknown discriminator
     expect_throw(
         R"({"name":"bad7","fields":[{"name":"p","type":"switch","discriminator":"missing","cases":[{"when":[1],"fields":[]}]}]})");
+    // Out-of-range u8 enum (256 must NOT silently wrap to 0)
+    expect_throw(R"({"name":"bad8","fields":[{"name":"x","type":"u8","enum":[256]}]})");
+    // Out-of-range u8 max
+    expect_throw(R"({"name":"bad9","fields":[{"name":"x","type":"u8","max":300}]})");
+    // Out-of-range 2-bit bitfield part const (max is 3)
+    expect_throw(
+        R"({"name":"bad10","fields":[{"name":"bf","type":"bitfield","width":1,"parts":[{"name":"a","bits":2,"const":4},{"name":"b","bits":6}]}]})");
+    // Out-of-range 1-byte tlv tag
+    expect_throw(R"({"name":"bad11","fields":[{"name":"t","type":"tlv_list","tag_width":1,"tags":[256]}]})");
+    // Out-of-range switch when value for u8 discriminator
+    expect_throw(
+        R"({"name":"bad12","fields":[{"name":"op","type":"u8"},{"name":"p","type":"switch","discriminator":"op","cases":[{"when":[256],"fields":[]}]}]})");
+    // Zero max_frame_size
+    expect_throw(R"({"name":"bad13","max_frame_size":0,"fields":[{"name":"x","type":"u8"}]})");
+    // const_bytes with both hex and ascii
+    expect_throw(R"({"name":"bad14","fields":[{"name":"m","type":"const_bytes","hex":"4142","ascii":"AB"}]})");
+}
+
+MF_TEST(rejects_unknown_keys_with_typo_suggestions) {
+    auto expect_error_contains = [](const char* json_str, const char* expected_substr) {
+        std::string msg;
+        try {
+            (void)FrameSpec::from_json(Json::parse(json_str));
+        } catch (const std::exception& e) {
+            msg = e.what();
+        }
+        MF_EXPECT(!msg.empty());
+        MF_EXPECT(msg.find(expected_substr) != std::string::npos);
+    };
+
+    // Root typo: max_frame_szie -> did you mean 'max_frame_size'?
+    expect_error_contains(R"({"name":"typo1","max_frame_szie":1024,"fields":[{"name":"x","type":"u8"}]})",
+                          "did you mean 'max_frame_size'");
+    // Field typo: endain -> did you mean 'endian'?
+    expect_error_contains(R"({"name":"typo2","fields":[{"name":"x","type":"u16","endain":"be"}]})",
+                          "did you mean 'endian'");
+    // Bitfield part unknown key
+    expect_error_contains(
+        R"({"name":"typo3","fields":[{"name":"bf","type":"bitfield","width":1,"parts":[{"name":"a","bits":8,"len_of":"x"}]}]})",
+        "unknown key 'len_of'");
+    // Switch case typo: whem -> did you mean 'when'?
+    expect_error_contains(
+        R"({"name":"typo4","fields":[{"name":"op","type":"u8"},{"name":"p","type":"switch","discriminator":"op","cases":[{"whem":[1],"fields":[]}]}]})",
+        "did you mean 'when'");
+}
+
+MF_TEST(fixed_size_bytes_coexists_with_trailing_variable_payload) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "fixed_plus_var_bytes",
+      "fields": [
+        { "name": "nonce", "type": "bytes", "min_len": 4, "max_len": 4 },
+        { "name": "kind", "type": "u8" },
+        { "name": "payload", "type": "bytes", "min_len": 0, "max_len": 32 }
+      ]
+    })"));
+    const uint8_t raw[] = {0xAA, 0xBB, 0xCC, 0xDD, 0x07, 0x01, 0x02, 0x03};
+    FrameInstance parsed;
+    MF_EXPECT(parse_frame(spec, raw, parsed));
+    MF_EXPECT_EQ(parsed.values[0].bytes_val.size(), size_t{4});
+    MF_EXPECT_EQ(parsed.values[1].uint_val, uint64_t{7});
+    MF_EXPECT_EQ(parsed.values[2].bytes_val.size(), size_t{3});
 }
 
 MF_TEST(switch_modbus_rtu_roundtrip_and_crc16) {

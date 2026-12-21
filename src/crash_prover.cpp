@@ -1,6 +1,7 @@
 #include <mutforge/crash_prover.hpp>
 #include <mutforge/process.hpp>
 
+#include <csignal>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -38,13 +39,69 @@ std::string trim(std::string_view s) {
 
 bool is_runtime_frame(std::string_view fn) noexcept {
     return fn == "main" || fn == "_start" || fn.find("__asan") != std::string_view::npos ||
-           fn.find("__ubsan") != std::string_view::npos || fn.find("__sanitizer") != std::string_view::npos ||
+           fn.find("__ubsan") != std::string_view::npos || fn.find("__msan") != std::string_view::npos ||
+           fn.find("__tsan") != std::string_view::npos || fn.find("__sanitizer") != std::string_view::npos ||
            fn.find("__libc_start") != std::string_view::npos || fn.find("fuzzer::") != std::string_view::npos;
+}
+
+bool is_fatal_crash_signal(int sig) noexcept {
+    switch (sig) {
+    case SIGSEGV:
+    case SIGABRT:
+    case SIGBUS:
+    case SIGFPE:
+    case SIGILL:
+    case SIGTRAP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::string fatal_signal_name(int sig) {
+    switch (sig) {
+    case SIGSEGV:
+        return "SIGSEGV";
+    case SIGABRT:
+        return "SIGABRT";
+    case SIGBUS:
+        return "SIGBUS";
+    case SIGFPE:
+        return "SIGFPE";
+    case SIGILL:
+        return "SIGILL";
+    case SIGTRAP:
+        return "SIGTRAP";
+    default:
+        return "SIG_" + std::to_string(sig);
+    }
+}
+
+// Normalize "/path/to/demo_proto.c:119:17" -> "demo_proto.c:119" (empty if only binary offset).
+std::string normalize_frame_location(std::string_view loc) {
+    if (loc.empty() || loc[0] == '(') {
+        return "";
+    }
+    const size_t colon1 = loc.find(':');
+    if (colon1 == std::string_view::npos) {
+        return "";
+    }
+    std::string_view file_part = loc.substr(0, colon1);
+    const size_t slash = file_part.find_last_of("/\\");
+    if (slash != std::string_view::npos) {
+        file_part = file_part.substr(slash + 1);
+    }
+    std::string_view rest = loc.substr(colon1 + 1);
+    const size_t colon2 = rest.find(':');
+    std::string_view line_part = (colon2 == std::string_view::npos) ? rest : rest.substr(0, colon2);
+    if (file_part.empty() || line_part.empty()) {
+        return "";
+    }
+    return std::string(file_part) + ":" + std::string(line_part);
 }
 
 CrashFrame parse_stack_frame(std::string_view after_in) {
     CrashFrame cf;
-    // ASan emits either "<fn> /path/file.c:12:3" or "<fn> (/path/bin+0x123) (BuildId: ...)".
     size_t mod_pos = after_in.find(" (/");
     if (mod_pos == std::string_view::npos) {
         mod_pos = after_in.find(" (<");
@@ -67,7 +124,42 @@ CrashFrame parse_stack_frame(std::string_view after_in) {
     return cf;
 }
 
+bool is_valid_c_identifier(std::string_view s) noexcept {
+    if (s.empty()) {
+        return false;
+    }
+    const auto is_start = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
+    const auto is_cont = [&](char c) { return is_start(c) || (c >= '0' && c <= '9'); };
+    if (!is_start(s[0])) {
+        return false;
+    }
+    for (size_t i = 1; i < s.size(); ++i) {
+        if (!is_cont(s[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
+
+std::string_view crash_outcome_name(CrashOutcome o) noexcept {
+    switch (o) {
+    case CrashOutcome::CleanExit:
+        return "clean_exit";
+    case CrashOutcome::SanitizerCrash:
+        return "sanitizer_crash";
+    case CrashOutcome::SignalCrash:
+        return "signal_crash";
+    case CrashOutcome::Timeout:
+        return "timeout";
+    case CrashOutcome::LaunchError:
+        return "launch_error";
+    case CrashOutcome::NonZeroExit:
+        return "nonzero_exit";
+    }
+    return "clean_exit";
+}
 
 std::string_view patch_status_name(PatchStatus s) noexcept {
     switch (s) {
@@ -77,6 +169,8 @@ std::string_view patch_status_name(PatchStatus s) noexcept {
         return "STILL_CRASHES";
     case PatchStatus::NoReproBefore:
         return "NO_REPRO";
+    case PatchStatus::AfterError:
+        return "AFTER_ERROR";
     }
     return "NO_REPRO";
 }
@@ -84,6 +178,9 @@ std::string_view patch_status_name(PatchStatus s) noexcept {
 Json CrashReport::to_json() const {
     Json root = Json::object();
     root["crashed"] = crashed;
+    root["outcome"] = std::string(crash_outcome_name(outcome));
+    root["exit_code"] = exit_code;
+    root["term_signal"] = term_signal;
     root["sanitizer"] = sanitizer;
     root["error_kind"] = error_kind;
     root["summary_line"] = summary_line;
@@ -108,13 +205,29 @@ Json PatchVerifyResult::to_json() const {
     return root;
 }
 
-CrashReport parse_sanitizer_output(std::string_view log, int exit_code) {
+CrashReport parse_sanitizer_output(std::string_view log, int exit_code, int term_signal, bool timed_out,
+                                   bool launch_failed) {
     CrashReport report;
+    report.exit_code = exit_code;
+    report.term_signal = term_signal;
+
+    if (launch_failed) {
+        report.outcome = CrashOutcome::LaunchError;
+        report.error_kind = "launch_failed";
+        return report;
+    }
+    if (timed_out) {
+        report.outcome = CrashOutcome::Timeout;
+        report.error_kind = "timeout";
+        return report;
+    }
+
     std::istringstream iss{std::string(log)};
     std::string line;
     std::vector<std::string> excerpt_lines;
 
     bool secondary_stack = false;
+    bool has_sanitizer_error = false;
     while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r')
             line.pop_back();
@@ -124,15 +237,24 @@ CrashReport parse_sanitizer_output(std::string_view log, int exit_code) {
         }
 
         if (line.find("ERROR: AddressSanitizer:") != std::string::npos) {
-            report.crashed = true;
+            has_sanitizer_error = true;
             report.sanitizer = "AddressSanitizer";
             const size_t pos = line.find("AddressSanitizer:");
             std::string rest = trim(line.substr(pos + 17));
             const size_t sp = rest.find(' ');
             report.error_kind = (sp == std::string::npos) ? rest : rest.substr(0, sp);
             excerpt_lines.push_back(line);
+        } else if (line.find("ERROR: libFuzzer:") != std::string::npos) {
+            has_sanitizer_error = true;
+            if (report.sanitizer.empty())
+                report.sanitizer = "libFuzzer";
+            if (report.error_kind.empty()) {
+                const size_t pos = line.find("libFuzzer:");
+                report.error_kind = trim(line.substr(pos + 10));
+            }
+            excerpt_lines.push_back(line);
         } else if (line.find("runtime error:") != std::string::npos) {
-            report.crashed = true;
+            has_sanitizer_error = true;
             if (report.sanitizer.empty())
                 report.sanitizer = "UndefinedBehaviorSanitizer";
             if (report.error_kind.empty()) {
@@ -144,7 +266,6 @@ CrashReport parse_sanitizer_output(std::string_view log, int exit_code) {
             report.summary_line = trim(line);
             excerpt_lines.push_back(line);
         } else {
-            // Stack frame lines: "    #0 0x... in func_name /path/file.c:42:5"
             const std::string t = trim(line);
             if (!secondary_stack && t.size() > 2 && t[0] == '#' && t[1] >= '0' && t[1] <= '9') {
                 if (excerpt_lines.size() < 16)
@@ -157,20 +278,34 @@ CrashReport parse_sanitizer_output(std::string_view log, int exit_code) {
         }
     }
 
-    if (!report.crashed && exit_code != 0) {
+    if (has_sanitizer_error) {
         report.crashed = true;
-        report.sanitizer = "exit_code";
+        report.outcome = CrashOutcome::SanitizerCrash;
+    } else if (is_fatal_crash_signal(term_signal)) {
+        report.crashed = true;
+        report.outcome = CrashOutcome::SignalCrash;
+        report.sanitizer = "signal";
+        report.error_kind = fatal_signal_name(term_signal);
+    } else if (exit_code != 0) {
+        report.crashed = false;
+        report.outcome = CrashOutcome::NonZeroExit;
         report.error_kind = "exit_" + std::to_string(exit_code);
+    } else {
+        report.crashed = false;
+        report.outcome = CrashOutcome::CleanExit;
     }
 
     if (report.crashed) {
-        // Compute deterministic stack hash from sanitizer + error_kind + top 4 non-runtime frames.
         std::string sig = report.sanitizer + "|" + report.error_kind;
         int counted = 0;
         for (const auto& f : report.frames) {
             if (is_runtime_frame(f.function))
                 continue;
             sig += "|" + f.function;
+            const std::string norm_loc = normalize_frame_location(f.location);
+            if (!norm_loc.empty()) {
+                sig += "@" + norm_loc;
+            }
             if (++counted >= 4)
                 break;
         }
@@ -186,11 +321,14 @@ CrashReport parse_sanitizer_output(std::string_view log, int exit_code) {
 }
 
 CrashReport prove_crash(const std::string& binary_path, const std::string& input_path, int timeout_sec) {
+    if (!std::filesystem::exists(binary_path)) {
+        return parse_sanitizer_output("", 127, 0, false, true);
+    }
     auto proc = run_process({binary_path, input_path},
                             {{"ASAN_OPTIONS", "detect_leaks=0:symbolize=1:abort_on_error=0"},
                              {"UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1"}},
                             timeout_sec, true, true);
-    return parse_sanitizer_output(proc.output, proc.exit_code);
+    return parse_sanitizer_output(proc.output, proc.exit_code, proc.term_signal, proc.timed_out, proc.launch_failed);
 }
 
 bool minimize_crash_input(const std::string& binary_path, const std::string& input_path, const std::string& out_path,
@@ -199,25 +337,10 @@ bool minimize_crash_input(const std::string& binary_path, const std::string& inp
                              "-max_total_time=" + std::to_string(std::max(3, timeout_sec - 2)),
                              "-exact_artifact_path=" + out_path, input_path},
                             {{"ASAN_OPTIONS", "detect_leaks=0:symbolize=0:abort_on_error=0"}}, timeout_sec, true, true);
-    (void)proc;
+    if (proc.launch_failed) {
+        return false;
+    }
     return std::filesystem::exists(out_path) && std::filesystem::file_size(out_path) > 0;
-}
-
-bool is_valid_c_identifier(std::string_view s) noexcept {
-    if (s.empty()) {
-        return false;
-    }
-    const auto is_start = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
-    const auto is_cont = [&](char c) { return is_start(c) || (c >= '0' && c <= '9'); };
-    if (!is_start(s[0])) {
-        return false;
-    }
-    for (size_t i = 1; i < s.size(); ++i) {
-        if (!is_cont(s[i])) {
-            return false;
-        }
-    }
-    return true;
 }
 
 void emit_c_reproducer(const std::string& poc_path, const std::string& out_c_path, const std::string& target_fn) {
@@ -235,7 +358,11 @@ void emit_c_reproducer(const std::string& poc_path, const std::string& out_c_pat
         throw std::runtime_error("cannot write C reproducer: " + out_c_path);
     }
 
-    ofs << "/* Auto-generated standalone crash reproducer by MutForge */\n"
+    const std::string repro_name = std::filesystem::path(out_c_path).filename().string();
+    ofs << "/* Auto-generated C reproducer harness by MutForge.\n"
+        << " * Link with your target implementation, e.g.:\n"
+        << " *   clang -fsanitize=address,undefined -g <target.c> " << repro_name << " -o repro && ./repro\n"
+        << " */\n"
         << "#include <stddef.h>\n"
         << "#include <stdint.h>\n\n"
         << "#ifdef __cplusplus\n"
@@ -273,7 +400,14 @@ PatchVerifyResult verify_patch(const std::string& before_bin, const std::string&
         return res;
     }
     res.after = prove_crash(after_bin, poc_path, timeout_sec);
-    res.status = res.after.crashed ? PatchStatus::StillCrashes : PatchStatus::Fixed;
+    if (res.after.crashed) {
+        res.status = PatchStatus::StillCrashes;
+    } else if (res.after.outcome == CrashOutcome::CleanExit) {
+        res.status = PatchStatus::Fixed;
+    } else {
+        // LaunchError, Timeout, or NonZeroExit on patched binary cannot be reported as FIXED.
+        res.status = PatchStatus::AfterError;
+    }
     return res;
 }
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -36,6 +37,61 @@ uint64_t bit_mask(size_t bits) noexcept {
     if (bits >= 64)
         return UINT64_MAX;
     return (uint64_t{1} << bits) - 1;
+}
+
+size_t edit_distance(std::string_view a, std::string_view b) {
+    const size_t n = a.size();
+    const size_t m = b.size();
+    std::vector<size_t> prev(m + 1), cur(m + 1);
+    for (size_t j = 0; j <= m; ++j)
+        prev[j] = j;
+    for (size_t i = 1; i <= n; ++i) {
+        cur[0] = i;
+        for (size_t j = 1; j <= m; ++j) {
+            const size_t cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+        }
+        std::swap(prev, cur);
+    }
+    return prev[m];
+}
+
+void check_allowed_keys(const Json& obj, std::initializer_list<std::string_view> allowed, const std::string& context) {
+    if (!obj.is_object()) {
+        throw std::runtime_error(context + " must be a JSON object");
+    }
+    for (const auto& [k, _] : obj.as_object()) {
+        bool ok = false;
+        for (auto a : allowed) {
+            if (k == a) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) {
+            std::string_view best;
+            size_t best_d = 3; // suggest only if edit distance <= 2
+            for (auto a : allowed) {
+                const size_t d = edit_distance(k, a);
+                if (d < best_d) {
+                    best_d = d;
+                    best = a;
+                }
+            }
+            std::string msg = "unknown key '" + k + "' in " + context;
+            if (!best.empty()) {
+                msg += " (did you mean '" + std::string(best) + "'?)";
+            }
+            throw std::runtime_error(msg);
+        }
+    }
+}
+
+void check_uint_capacity(uint64_t v, uint64_t max_cap, const std::string& what, const std::string& field) {
+    if (v > max_cap) {
+        throw std::runtime_error(what + " (" + std::to_string(v) + ") exceeds capacity (" + std::to_string(max_cap) +
+                                 ") on field: " + field);
+    }
 }
 
 std::vector<uint8_t> parse_hex_bytes(std::string_view hex) {
@@ -210,10 +266,14 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
     if (!j.is_object()) {
         throw std::runtime_error("FrameSpec root must be a JSON object");
     }
+    check_allowed_keys(j, {"$schema", "name", "description", "max_frame_size", "fields"}, "FrameSpec root");
     FrameSpec spec;
     spec.name = j.contains("name") ? j.at("name").as_string() : "unnamed_frame";
     if (const auto* mf = j.find("max_frame_size")) {
         spec.max_frame_size = static_cast<size_t>(mf->as_uint());
+        if (spec.max_frame_size == 0) {
+            throw std::runtime_error("max_frame_size must be > 0");
+        }
     }
     const auto& fields_arr = j.at("fields").as_array();
     if (!allow_empty_fields && fields_arr.empty()) {
@@ -222,18 +282,26 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
 
     std::unordered_set<std::string> seen_names;
     for (const auto& fj : fields_arr) {
+        if (!fj.is_object()) {
+            throw std::runtime_error("each entry in 'fields' must be a JSON object");
+        }
         FieldSpec f;
         f.name = fj.at("name").as_string();
         if (f.name.empty() || !seen_names.insert(f.name).second) {
             throw std::runtime_error("duplicate or empty field name: " + f.name);
         }
         const std::string& type = fj.at("type").as_string();
+        const std::string fctx = "field '" + f.name + "' (type '" + type + "')";
         if (const auto* e = fj.find("endian")) {
             f.endian = parse_endian(e->as_string());
         }
 
         if (type == "const_bytes") {
+            check_allowed_keys(fj, {"name", "type", "description", "hex", "ascii"}, fctx);
             f.kind = FieldKind::ConstBytes;
+            if (fj.contains("hex") && fj.contains("ascii")) {
+                throw std::runtime_error("const_bytes field cannot specify both 'hex' and 'ascii': " + f.name);
+            }
             if (const auto* hex = fj.find("hex")) {
                 f.const_bytes = parse_hex_bytes(hex->as_string());
             } else if (const auto* ascii = fj.find("ascii")) {
@@ -246,6 +314,11 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 throw std::runtime_error("const_bytes field cannot be empty: " + f.name);
             }
         } else if (type == "uint" || type == "u8" || type == "u16" || type == "u32" || type == "u64") {
+            if (type == "uint") {
+                check_allowed_keys(fj, {"name", "type", "description", "width", "endian", "min", "max", "enum"}, fctx);
+            } else {
+                check_allowed_keys(fj, {"name", "type", "description", "endian", "min", "max", "enum"}, fctx);
+            }
             f.kind = FieldKind::UInt;
             if (type == "u8")
                 f.width = 1;
@@ -257,20 +330,28 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 f.width = 8;
             else
                 f.width = parse_width(static_cast<size_t>(fj.at("width").as_uint()));
-            f.max_val = width_mask(f.width);
-            if (const auto* mn = fj.find("min"))
+            const uint64_t cap = width_mask(f.width);
+            f.max_val = cap;
+            if (const auto* mn = fj.find("min")) {
                 f.min_val = mn->as_uint();
-            if (const auto* mx = fj.find("max"))
-                f.max_val = std::min(mx->as_uint(), width_mask(f.width));
+                check_uint_capacity(f.min_val, cap, "min", f.name);
+            }
+            if (const auto* mx = fj.find("max")) {
+                f.max_val = mx->as_uint();
+                check_uint_capacity(f.max_val, cap, "max", f.name);
+            }
             if (f.min_val > f.max_val) {
                 throw std::runtime_error("uint field min > max: " + f.name);
             }
             if (const auto* ev = fj.find("enum")) {
                 for (const auto& item : ev->as_array()) {
-                    f.enum_values.push_back(item.as_uint() & width_mask(f.width));
+                    const uint64_t v = item.as_uint();
+                    check_uint_capacity(v, cap, "enum value", f.name);
+                    f.enum_values.push_back(v);
                 }
             }
         } else if (type == "bitfield") {
+            check_allowed_keys(fj, {"name", "type", "description", "width", "endian", "parts"}, fctx);
             f.kind = FieldKind::BitField;
             f.width = parse_width(static_cast<size_t>(fj.at("width").as_uint()));
             const auto& parts = fj.at("parts").as_array();
@@ -279,11 +360,17 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             }
             size_t total_bits = 0;
             for (const auto& pj : parts) {
+                if (!pj.is_object()) {
+                    throw std::runtime_error("bitfield part must be a JSON object on field: " + f.name);
+                }
                 BitPartSpec bp;
                 bp.name = pj.at("name").as_string();
                 if (bp.name.empty() || !seen_names.insert(bp.name).second) {
                     throw std::runtime_error("duplicate or empty bitfield part name: " + bp.name);
                 }
+                check_allowed_keys(pj,
+                                   {"name", "description", "bits", "const", "min", "max", "enum", "length_of", "bias"},
+                                   "bitfield part '" + bp.name + "'");
                 bp.bits = static_cast<size_t>(pj.at("bits").as_uint());
                 if (bp.bits == 0 || bp.bits > 64) {
                     throw std::runtime_error("bitfield part bits out of range (1..64): " + bp.name);
@@ -292,21 +379,31 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 const uint64_t pmask = bit_mask(bp.bits);
                 bp.max_val = pmask;
                 if (const auto* c = pj.find("const")) {
+                    const uint64_t cv = c->as_uint();
+                    check_uint_capacity(cv, pmask, "const", bp.name);
                     bp.has_const = true;
-                    bp.const_val = c->as_uint() & pmask;
-                    bp.min_val = bp.const_val;
-                    bp.max_val = bp.const_val;
+                    bp.const_val = cv;
+                    bp.min_val = cv;
+                    bp.max_val = cv;
                 }
-                if (const auto* mn = pj.find("min"))
-                    bp.min_val = mn->as_uint() & pmask;
-                if (const auto* mx = pj.find("max"))
-                    bp.max_val = std::min(mx->as_uint(), pmask);
+                if (const auto* mn = pj.find("min")) {
+                    const uint64_t mv = mn->as_uint();
+                    check_uint_capacity(mv, pmask, "min", bp.name);
+                    bp.min_val = mv;
+                }
+                if (const auto* mx = pj.find("max")) {
+                    const uint64_t mv = mx->as_uint();
+                    check_uint_capacity(mv, pmask, "max", bp.name);
+                    bp.max_val = mv;
+                }
                 if (bp.min_val > bp.max_val) {
                     throw std::runtime_error("bitfield part min > max: " + bp.name);
                 }
                 if (const auto* ev = pj.find("enum")) {
                     for (const auto& item : ev->as_array()) {
-                        bp.enum_values.push_back(item.as_uint() & pmask);
+                        const uint64_t v = item.as_uint();
+                        check_uint_capacity(v, pmask, "enum value", bp.name);
+                        bp.enum_values.push_back(v);
                     }
                 }
                 if (const auto* lo = pj.find("length_of")) {
@@ -322,6 +419,7 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                                          ") != width*8 (" + std::to_string(f.width * 8) + ")");
             }
         } else if (type == "bytes") {
+            check_allowed_keys(fj, {"name", "type", "description", "min_len", "max_len", "length_field"}, fctx);
             f.kind = FieldKind::Bytes;
             if (const auto* mn = fj.find("min_len"))
                 f.min_len = static_cast<size_t>(mn->as_uint());
@@ -334,6 +432,7 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 f.length_field = lf->as_string();
             }
         } else if (type == "length_of") {
+            check_allowed_keys(fj, {"name", "type", "description", "width", "endian", "target", "bias"}, fctx);
             f.kind = FieldKind::LengthOf;
             f.width = parse_width(static_cast<size_t>(fj.at("width").as_uint()));
             if (const auto* t = fj.find("target")) {
@@ -343,12 +442,15 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                     for (const auto& item : t->as_array()) {
                         f.targets.push_back(item.as_string());
                     }
+                } else {
+                    throw std::runtime_error("length_of 'target' must be string or array on field: " + f.name);
                 }
             }
             if (const auto* b = fj.find("bias")) {
                 f.length_bias = b->as_int();
             }
         } else if (type == "checksum") {
+            check_allowed_keys(fj, {"name", "type", "description", "algo", "endian", "from", "to"}, fctx);
             f.kind = FieldKind::Checksum;
             const std::string& algo = fj.at("algo").as_string();
             if (!parse_checksum_kind(algo, f.checksum_kind)) {
@@ -360,6 +462,19 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             if (const auto* rt = fj.find("to"))
                 f.range_to = rt->as_string();
         } else if (type == "tlv_list" || type == "chunk_list") {
+            if (type == "tlv_list") {
+                check_allowed_keys(fj,
+                                   {"name", "type", "description", "tag_width", "len_width", "endian", "tags",
+                                    "tags_ascii", "min_items", "max_items", "min_val_len", "max_val_len",
+                                    "length_field"},
+                                   fctx);
+            } else {
+                check_allowed_keys(fj,
+                                   {"name", "type", "description", "tag_width", "len_width", "endian", "tags",
+                                    "tags_ascii", "min_items", "max_items", "min_val_len", "max_val_len",
+                                    "length_field", "layout", "checksum", "checksum_scope"},
+                                   fctx);
+            }
             f.kind = (type == "tlv_list") ? FieldKind::TlvList : FieldKind::ChunkList;
             if (type == "chunk_list") {
                 f.tag_width = 4;
@@ -371,9 +486,12 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             if (const auto* lw = fj.find("len_width"))
                 f.len_width = parse_width(static_cast<size_t>(lw->as_uint()));
             f.tlv_endian = f.endian;
+            const uint64_t tag_cap = width_mask(f.tag_width);
             if (const auto* tags = fj.find("tags")) {
                 for (const auto& t : tags->as_array()) {
-                    f.allowed_tags.push_back(t.as_uint() & width_mask(f.tag_width));
+                    const uint64_t tv = t.as_uint();
+                    check_uint_capacity(tv, tag_cap, "tag", f.name);
+                    f.allowed_tags.push_back(tv);
                 }
             }
             if (const auto* tags_ascii = fj.find("tags_ascii")) {
@@ -414,6 +532,8 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 }
             }
         } else if (type == "switch") {
+            check_allowed_keys(fj, {"name", "type", "description", "discriminator", "length_field", "cases", "default"},
+                               fctx);
             f.kind = FieldKind::Switch;
             f.switch_discriminator = fj.at("discriminator").as_string();
             if (const auto* lf = fj.find("length_field")) {
@@ -426,6 +546,8 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             std::unordered_set<uint64_t> seen_when;
             size_t cidx = 0;
             for (const auto& cj : cases_arr) {
+                check_allowed_keys(cj, {"when", "fields", "description"},
+                                   "switch case #" + std::to_string(cidx) + " on field '" + f.name + "'");
                 SwitchCaseSpec sc;
                 const auto& wj = cj.at("when");
                 if (wj.is_array()) {
@@ -489,11 +611,20 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 throw std::runtime_error("switch discriminator '" + f.switch_discriminator +
                                          "' must refer to an earlier field");
             }
+            uint64_t disc_cap = UINT64_MAX;
             if (!ref->bit_part_idx.has_value()) {
-                const auto dk = spec.fields[ref->field_idx].kind;
-                if (dk != FieldKind::UInt && dk != FieldKind::LengthOf) {
+                const auto& df = spec.fields[ref->field_idx];
+                if (df.kind != FieldKind::UInt && df.kind != FieldKind::LengthOf) {
                     throw std::runtime_error("switch discriminator '" + f.switch_discriminator +
                                              "' must refer to a uint/length_of/bitfield part");
+                }
+                disc_cap = width_mask(df.width);
+            } else {
+                disc_cap = bit_mask(spec.fields[ref->field_idx].bit_parts[*ref->bit_part_idx].bits);
+            }
+            for (const auto& sc : f.switch_cases) {
+                for (uint64_t wv : sc.when) {
+                    check_uint_capacity(wv, disc_cap, "switch 'when' value", f.name);
                 }
             }
         }
@@ -690,6 +821,11 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
                 if (!resolve_length_bound(spec, out, i, f.length_field, input.size() - pos, len)) {
                     return false;
                 }
+            } else if (f.min_len == f.max_len) {
+                if (f.min_len > input.size() - pos) {
+                    return false;
+                }
+                len = f.min_len;
             } else {
                 const size_t tail = trailing_fixed_size(spec, i);
                 if (tail > input.size() - pos) {

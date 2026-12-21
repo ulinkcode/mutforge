@@ -53,8 +53,9 @@ def main() -> int:
     # 2. tools/list
     r2 = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
     tool_names = [t["name"] for t in r2["result"]["tools"]]
-    assert len(tool_names) == 6
+    assert len(tool_names) == 7
     assert "mutforge_extract_ir" in tool_names
+    assert "mutforge_draft_spec" in tool_names
     assert "mutforge_verify_patch" in tool_names
     checks += 1
 
@@ -67,6 +68,8 @@ def main() -> int:
     })
     assert not r3["result"]["isError"]
     payload3 = json.loads(r3["result"]["content"][0]["text"])
+    assert payload3["schema_valid"] is True
+    assert payload3["self_roundtrip_ok"] is True
     assert payload3["valid"] is True
     assert payload3["roundtrip_seeds_verified"] == 16
     checks += 1
@@ -86,6 +89,39 @@ def main() -> int:
     assert payload4["functions"][0]["name"] == "demo_proto_parse"
     assert payload4["functions"][0]["buffer_entry_heuristic"] is True
     checks += 1
+
+    # 4b. tools/call -> mutforge_draft_spec
+    r4b = rpc({
+        "jsonrpc": "2.0",
+        "id": 40,
+        "method": "tools/call",
+        "params": {
+            "name": "mutforge_draft_spec",
+            "arguments": {"source_file": str(demo_c), "struct_name": "DemoFrameHeader"},
+        },
+    })
+    assert not r4b["result"]["isError"], r4b
+    payload4b = json.loads(r4b["result"]["content"][0]["text"])
+    assert len(payload4b["fields"]) >= 5
+    checks += 1
+
+    # 4c. Soundness negative check: fuzzing /bin/true must fail closed
+    if Path("/bin/true").is_file():
+        with tempfile.TemporaryDirectory(prefix="mutforge_mcp_neg_") as neg_tmp:
+            r4c = rpc({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "mutforge_run_fuzz",
+                    "arguments": {"binary": "/bin/true", "time_sec": 1, "out_dir": str(Path(neg_tmp) / "run")},
+                },
+            })
+            assert r4c["result"]["isError"] is True, r4c
+            payload4c = json.loads(r4c["result"]["content"][0]["text"])
+            assert payload4c["ok"] is False
+            assert payload4c["stop_reason"] == "no_fuzzer_stats"
+            checks += 1
 
     # Full 6-tool loop when demo fuzzers are built alongside mutforge.
     fuzzer_mf = build_dir / "demo_fuzzer_mutforge"

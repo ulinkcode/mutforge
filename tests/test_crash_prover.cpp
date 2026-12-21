@@ -80,6 +80,7 @@ MF_TEST(emit_c_reproducer_writes_bytes_and_entrypoint) {
     const std::string code = ss.str();
     MF_EXPECT(code.find("0x4d, 0x46, 0x50, 0x31") != std::string::npos);
     MF_EXPECT(code.find("(void)demo_proto_parse(kPocBytes, 4);") != std::string::npos);
+    MF_EXPECT(code.find("clang -fsanitize=address") != std::string::npos);
 
     bool threw = false;
     try {
@@ -94,7 +95,77 @@ MF_TEST(emit_c_reproducer_writes_bytes_and_entrypoint) {
 MF_TEST(clean_run_reports_not_crashed) {
     auto r = parse_sanitizer_output("Executed 1 inputs in 0.001s", 0);
     MF_EXPECT(!r.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(r.outcome), std::string_view("clean_exit"));
     MF_EXPECT(r.stack_hash.empty());
+}
+
+MF_TEST(nonzero_exit_timeout_and_launch_error_are_not_crashes) {
+    auto nz = parse_sanitizer_output("usage: bad argument", 1, 0, false, false);
+    MF_EXPECT(!nz.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(nz.outcome), std::string_view("nonzero_exit"));
+    MF_EXPECT(nz.stack_hash.empty());
+
+    auto to = parse_sanitizer_output("", -1, 0, true, false);
+    MF_EXPECT(!to.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(to.outcome), std::string_view("timeout"));
+    MF_EXPECT(to.stack_hash.empty());
+
+    auto le = parse_sanitizer_output("", 127, 0, false, true);
+    MF_EXPECT(!le.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(le.outcome), std::string_view("launch_error"));
+    MF_EXPECT(le.stack_hash.empty());
+
+    // Fatal POSIX signal (SIGSEGV = 11) IS a real crash.
+    auto sig = parse_sanitizer_output("", 139, 11, false, false);
+    MF_EXPECT(sig.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(sig.outcome), std::string_view("signal_crash"));
+    MF_EXPECT_EQ(sig.error_kind, std::string("SIGSEGV"));
+    MF_EXPECT(!sig.stack_hash.empty());
+}
+
+MF_TEST(stack_hash_distinguishes_line_numbers_and_normalizes_paths) {
+    const char* log_dir_a = R"(
+==100==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020
+    #0 0x1001 in parse_pkt /home/alice/repo/src/parser.c:112:5
+    #1 0x1002 in LLVMFuzzerTestOneInput /home/alice/repo/fuzz.cpp:9:3
+)";
+    const char* log_dir_b = R"(
+==200==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6080
+    #0 0x2001 in parse_pkt /ci/workspace/src/parser.c:112:19
+    #1 0x2002 in LLVMFuzzerTestOneInput /ci/workspace/fuzz.cpp:9:11
+)";
+    const char* log_diff_line = R"(
+==300==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6080
+    #0 0x3001 in parse_pkt /ci/workspace/src/parser.c:245:5
+    #1 0x3002 in LLVMFuzzerTestOneInput /ci/workspace/fuzz.cpp:9:11
+)";
+    auto ra = parse_sanitizer_output(log_dir_a, 1);
+    auto rb = parse_sanitizer_output(log_dir_b, 1);
+    auto rc = parse_sanitizer_output(log_diff_line, 1);
+    MF_EXPECT(ra.crashed && rb.crashed && rc.crashed);
+    MF_EXPECT_EQ(ra.stack_hash, rb.stack_hash);
+    MF_EXPECT(ra.stack_hash != rc.stack_hash);
+}
+
+MF_TEST(bin_false_is_not_a_crash_and_not_fixed_by_bin_true) {
+    namespace fs = std::filesystem;
+    if (!fs::exists("/bin/false") || !fs::exists("/bin/true")) {
+        return;
+    }
+    const fs::path tmp_dir = fs::temp_directory_path() / "mutforge_test_false_true";
+    fs::create_directories(tmp_dir);
+    const fs::path poc = tmp_dir / "input.bin";
+    {
+        std::ofstream ofs(poc, std::ios::binary);
+        ofs << "ABCD";
+    }
+    auto cr = prove_crash("/bin/false", poc.string(), 5);
+    MF_EXPECT(!cr.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(cr.outcome), std::string_view("nonzero_exit"));
+
+    auto vp = verify_patch("/bin/false", "/bin/true", poc.string(), 5);
+    MF_EXPECT_EQ(patch_status_name(vp.status), std::string_view("NO_REPRO"));
+    fs::remove_all(tmp_dir);
 }
 
 int main() { return mutforge::test::run_all(); }

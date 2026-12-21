@@ -33,26 +33,52 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "mutforge_draft_spec",
+        "description": "Scaffold an editable FrameSpec skeleton from a C/C++ struct extracted via Clang AST.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_file": {"type": "string", "description": "Path to C/C++ source file"},
+                "struct_name": {"type": "string", "description": "Optional struct name (default: first non-empty struct)"},
+                "endian": {"type": "string", "description": "Default multi-byte endianness: be or le (default be)"},
+                "compile_db": {"type": "string", "description": "Optional path to compile_commands.json"},
+                "clang_args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional extra compiler flags (e.g. -I/path)",
+                },
+            },
+            "required": ["source_file"],
+        },
+    },
+    {
         "name": "mutforge_validate_spec",
-        "description": "Validate a declarative FrameSpec JSON and verify round-trip serialize/parse/CRC invariants.",
+        "description": "Strictly validate a FrameSpec JSON (rejects unknown keys and out-of-range values), verify 16 self-roundtrip seeds, and optionally parse real binary sample files.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "spec_path": {"type": "string", "description": "Path to FrameSpec JSON file"},
+                "samples": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional real binary capture files to validate against the spec",
+                },
             },
             "required": ["spec_path"],
         },
     },
     {
         "name": "mutforge_run_fuzz",
-        "description": "Run a LibFuzzer campaign with MutForge structure-aware mutator and return coverage + crash summary.",
+        "description": "Run a fail-closed LibFuzzer campaign in an isolated run directory and return coverage + crash summary.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "binary": {"type": "string", "description": "Path to LibFuzzer binary"},
                 "spec_path": {"type": "string", "description": "Optional FrameSpec JSON path"},
                 "time_sec": {"type": "integer", "description": "Campaign duration in seconds (default 15)"},
+                "corpus": {"type": "string", "description": "Optional initial seed corpus directory"},
                 "out_dir": {"type": "string", "description": "Working directory for corpus/artifacts/logs"},
+                "overwrite": {"type": "boolean", "description": "Clear managed corpus/artifacts in out_dir if present"},
                 "filter": {"type": "string", "description": "Optional filename filter for coverage summary"},
             },
             "required": ["binary"],
@@ -141,8 +167,20 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             cli_args += ["--compile-db", str(args["compile_db"])]
         for flag in args.get("clang_args", []):
             cli_args += ["--arg", str(flag)]
+    elif name == "mutforge_draft_spec":
+        cli_args = ["draft", args["source_file"]]
+        if args.get("struct_name"):
+            cli_args += ["--struct", str(args["struct_name"])]
+        if args.get("endian"):
+            cli_args += ["--endian", str(args["endian"])]
+        if args.get("compile_db"):
+            cli_args += ["--compile-db", str(args["compile_db"])]
+        for flag in args.get("clang_args", []):
+            cli_args += ["--arg", str(flag)]
     elif name == "mutforge_validate_spec":
         cli_args = ["validate", args["spec_path"]]
+        for sample in args.get("samples", []):
+            cli_args += ["--sample", str(sample)]
     elif name == "mutforge_run_fuzz":
         cli_args = ["fuzz", args["binary"]]
         if args.get("spec_path"):
@@ -150,8 +188,12 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         time_sec = int(args.get("time_sec", 15))
         cli_args += ["--time", str(time_sec)]
         timeout = max(60, time_sec + 45)
+        if args.get("corpus"):
+            cli_args += ["--corpus", str(args["corpus"])]
         if args.get("out_dir"):
             cli_args += ["--out", str(args["out_dir"])]
+        if args.get("overwrite"):
+            cli_args += ["--overwrite"]
         if args.get("filter"):
             cli_args += ["--filter", str(args["filter"])]
     elif name == "mutforge_stuck_branches":
@@ -185,8 +227,16 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
     rc, out, err = run_cli(cli_args, timeout=timeout)
     text = out.strip() if out.strip() else err.strip()
+    strict_rc_tools = {
+        "mutforge_extract_ir",
+        "mutforge_draft_spec",
+        "mutforge_validate_spec",
+        "mutforge_run_fuzz",
+        "mutforge_stuck_branches",
+    }
+    is_error = rc != 0 and (name in strict_rc_tools or not out.strip().startswith("{"))
     return {
-        "isError": rc != 0 and not out.strip().startswith("{"),
+        "isError": is_error,
         "content": [{"type": "text", "text": text or f"(exit code {rc})"}],
     }
 

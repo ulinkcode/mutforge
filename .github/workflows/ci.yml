@@ -44,6 +44,17 @@ jobs:
       - name: Run MCP server end-to-end test
         run: setarch x86_64 -R python3 tests/test_mcp.py build/mutforge
 
+      - name: Verify fail-closed CLI soundness checks
+        run: |
+          ! setarch x86_64 -R ./build/mutforge fuzz /definitely/not/here --time 1 --out /tmp/mf_ci_missing
+          ! setarch x86_64 -R ./build/mutforge fuzz /bin/true --time 1 --out /tmp/mf_ci_true
+          ! setarch x86_64 -R env MUTFORGE_SPEC=/definitely/bad.json ./build/demo_fuzzer_mutforge -runs=1
+          printf "x" > /tmp/mf_ci_input.bin
+          ! setarch x86_64 -R ./build/mutforge prove --binary /bin/false --crash /tmp/mf_ci_input.bin
+          ! setarch x86_64 -R ./build/mutforge verify-patch --before /bin/false --after /bin/true --poc /tmp/mf_ci_input.bin
+          setarch x86_64 -R ./build/mutforge draft targets/demo_proto/demo_proto.c --struct DemoFrameHeader -o /tmp/mf_ci_draft.spec.json
+          setarch x86_64 -R ./build/mutforge validate /tmp/mf_ci_draft.spec.json
+
       - name: Run demo_proto end-to-end benchmark and patch verification
         run: |
           setarch x86_64 -R ./build/mutforge bench \
@@ -52,7 +63,8 @@ jobs:
             --spec targets/demo_proto/demo_proto.spec.json \
             --filter demo_proto.c \
             --time 10 \
-            --out /tmp/mf_ci_bench
+            --out /tmp/mf_ci_bench \
+            --overwrite
           CRASH=$(find /tmp/mf_ci_bench/mutforge/artifacts -type f | head -n 1)
           test -n "$CRASH"
           setarch x86_64 -R ./build/mutforge prove \

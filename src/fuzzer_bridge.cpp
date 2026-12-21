@@ -18,12 +18,26 @@ const mutforge::StructureMutator* get_mutator() {
             auto spec = mutforge::FrameSpec::load_file(spec_path);
             return std::make_unique<mutforge::StructureMutator>(std::move(spec), mutforge::mutator_config_from_env());
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[mutforge_rt] failed to load MUTFORGE_SPEC '%s': %s\n", spec_path, e.what());
-            return nullptr;
+            // Fail closed: never silently degrade to raw byte mutation when MUTFORGE_SPEC is explicitly configured.
+            std::fprintf(stderr, "[mutforge_rt] fatal: failed to load MUTFORGE_SPEC '%s': %s\n", spec_path, e.what());
+            std::fflush(stderr);
+            std::_Exit(2);
         }
     }();
     return instance.get();
 }
+
+// Validate and load MUTFORGE_SPEC eagerly at process startup when configured, so even short runs fail closed
+// immediately rather than silently executing without structure-aware mutation.
+struct EagerSpecLoader {
+    EagerSpecLoader() {
+        if (const char* spec_path = std::getenv("MUTFORGE_SPEC"); spec_path && *spec_path) {
+            (void)get_mutator();
+        }
+    }
+};
+
+const EagerSpecLoader kEagerSpecLoader{};
 
 } // namespace
 

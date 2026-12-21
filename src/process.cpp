@@ -1,6 +1,7 @@
 #include <mutforge/process.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -22,10 +23,54 @@ namespace {
 constexpr size_t kMaxStdoutBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr size_t kMaxStderrBytes = 2ULL * 1024ULL * 1024ULL;
 
+volatile sig_atomic_t g_active_child_pgid = 0;
+volatile sig_atomic_t g_interrupted_sig = 0;
+
+void forward_cancel_signal(int sig) noexcept {
+    g_interrupted_sig = sig;
+    const pid_t pgid = static_cast<pid_t>(g_active_child_pgid);
+    if (pgid > 0) {
+        kill(-pgid, SIGKILL);
+    }
+}
+
+struct ScopedChildSignalForwarder {
+    struct sigaction prev_int {};
+    struct sigaction prev_term {};
+    bool installed = false;
+
+    explicit ScopedChildSignalForwarder(pid_t pgid) {
+        g_interrupted_sig = 0;
+        g_active_child_pgid = static_cast<sig_atomic_t>(pgid);
+        struct sigaction sa {};
+        sa.sa_handler = &forward_cancel_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        if (sigaction(SIGINT, &sa, &prev_int) == 0 && sigaction(SIGTERM, &sa, &prev_term) == 0) {
+            installed = true;
+        }
+    }
+
+    ~ScopedChildSignalForwarder() {
+        g_active_child_pgid = 0;
+        if (installed) {
+            sigaction(SIGINT, &prev_int, nullptr);
+            sigaction(SIGTERM, &prev_term, nullptr);
+        }
+    }
+};
+
 void set_nonblocking(int fd) noexcept {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) {
         (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+}
+
+void set_cloexec(int fd) noexcept {
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
     }
 }
 
@@ -54,12 +99,23 @@ ProcessResult run_process(const std::vector<std::string>& argv,
 
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
+    int exec_pipe[2] = {-1, -1};
     if (pipe(out_pipe) != 0) {
         throw std::runtime_error("run_process: pipe() failed");
     }
+    if (pipe(exec_pipe) != 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        throw std::runtime_error("run_process: exec pipe() failed");
+    }
+    set_cloexec(exec_pipe[0]);
+    set_cloexec(exec_pipe[1]);
+
     if (!capture_stderr && pipe(err_pipe) != 0) {
         close(out_pipe[0]);
         close(out_pipe[1]);
+        close(exec_pipe[0]);
+        close(exec_pipe[1]);
         throw std::runtime_error("run_process: stderr pipe() failed");
     }
 
@@ -67,6 +123,8 @@ ProcessResult run_process(const std::vector<std::string>& argv,
     if (pid < 0) {
         close(out_pipe[0]);
         close(out_pipe[1]);
+        close(exec_pipe[0]);
+        close(exec_pipe[1]);
         if (!capture_stderr) {
             close(err_pipe[0]);
             close(err_pipe[1]);
@@ -75,9 +133,9 @@ ProcessResult run_process(const std::vector<std::string>& argv,
     }
 
     if (pid == 0) {
-        // Place child in its own process group so timeout kills grandchildren cleanly.
         (void)setpgid(0, 0);
 
+        close(exec_pipe[0]);
         close(out_pipe[0]);
         dup2(out_pipe[1], STDOUT_FILENO);
         if (capture_stderr) {
@@ -111,10 +169,19 @@ ProcessResult run_process(const std::vector<std::string>& argv,
         cargv.push_back(nullptr);
 
         execvp(cargv[0], cargv.data());
+        const int err = errno;
+        if (write(exec_pipe[1], &err, sizeof(err)) < 0) {
+            // Best-effort errno propagation; child immediately exits with 127.
+        }
+        close(exec_pipe[1]);
         _exit(127);
     }
 
     // Parent process
+    (void)setpgid(pid, pid);
+    ScopedChildSignalForwarder sig_guard(pid);
+
+    close(exec_pipe[1]);
     close(out_pipe[1]);
     set_nonblocking(out_pipe[0]);
     if (!capture_stderr) {
@@ -123,6 +190,13 @@ ProcessResult run_process(const std::vector<std::string>& argv,
     }
 
     ProcessResult result;
+    int child_exec_errno = 0;
+    const ssize_t er = read(exec_pipe[0], &child_exec_errno, sizeof(child_exec_errno));
+    close(exec_pipe[0]);
+    if (er == static_cast<ssize_t>(sizeof(child_exec_errno)) && child_exec_errno != 0) {
+        result.launch_failed = true;
+    }
+
     auto monotonic_ms = []() -> int64_t {
         struct timespec ts {};
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -135,6 +209,11 @@ ProcessResult run_process(const std::vector<std::string>& argv,
     bool err_open = !capture_stderr;
 
     while (out_open || err_open) {
+        if (g_interrupted_sig != 0) {
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            break;
+        }
         int poll_ms = 200;
         if (timeout_sec > 0) {
             const int64_t elapsed = monotonic_ms() - start_ms;
@@ -213,7 +292,14 @@ ProcessResult run_process(const std::vector<std::string>& argv,
     if (WIFEXITED(status)) {
         result.exit_code = WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {
-        result.exit_code = 128 + WTERMSIG(status);
+        result.term_signal = WTERMSIG(status);
+        result.exit_code = 128 + result.term_signal;
+    }
+
+    if (g_interrupted_sig != 0) {
+        const int sig = static_cast<int>(g_interrupted_sig);
+        result.term_signal = sig;
+        result.exit_code = 128 + sig;
     }
     return result;
 }
