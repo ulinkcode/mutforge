@@ -224,7 +224,7 @@ bool check_values_constraints(const CompiledSpec& plan, std::span<const FieldVal
 }
 
 std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std::span<const FieldValue> values,
-                                                   std::span<const uint8_t> raw_slice,
+                                                   std::span<const uint8_t> raw_slice, const SerializeResult& wire_ser,
                                                    const SerializeResult& repaired_ser, size_t base_offset,
                                                    internal::SerializeWorkspace& ws) {
     std::vector<InspectedField> out;
@@ -235,19 +235,20 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
         const auto& f = spec.fields[i];
         const auto& cf = plan.fields[i];
         const auto& val = values[i];
-        const auto [rel_off, sz] = repaired_ser.field_spans[i];
+        const auto [wire_off, wire_sz] = wire_ser.field_spans[i];
+        const auto [rep_off, rep_sz] = repaired_ser.field_spans[i];
 
         InspectedField info;
         info.name = f.name;
         info.kind = std::string(field_kind_name(f.kind));
-        info.offset = base_offset + rel_off;
-        info.size = sz;
+        info.offset = base_offset + wire_off;
+        info.size = wire_sz;
 
-        const bool in_raw = (rel_off <= raw_slice.size() && sz <= raw_slice.size() - rel_off);
-        const bool in_rep = (rel_off <= repaired_ser.bytes.size() && sz <= repaired_ser.bytes.size() - rel_off);
-        std::span<const uint8_t> raw_span = in_raw ? raw_slice.subspan(rel_off, sz) : std::span<const uint8_t>{};
+        const bool in_raw = (wire_off <= raw_slice.size() && wire_sz <= raw_slice.size() - wire_off);
+        const bool in_rep = (rep_off <= repaired_ser.bytes.size() && rep_sz <= repaired_ser.bytes.size() - rep_off);
+        std::span<const uint8_t> raw_span = in_raw ? raw_slice.subspan(wire_off, wire_sz) : std::span<const uint8_t>{};
         std::span<const uint8_t> rep_span =
-            in_rep ? std::span<const uint8_t>(repaired_ser.bytes.data() + rel_off, sz) : std::span<const uint8_t>{};
+            in_rep ? std::span<const uint8_t>(repaired_ser.bytes.data() + rep_off, rep_sz) : std::span<const uint8_t>{};
 
         info.raw_hex = bytes_to_hex(raw_span);
         info.matches_repaired =
@@ -258,7 +259,7 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
 
         switch (f.kind) {
         case FieldKind::ConstBytes:
-            info.summary = "const (" + std::to_string(sz) + "B)";
+            info.summary = "const (" + std::to_string(wire_sz) + "B)";
             break;
         case FieldKind::UInt:
         case FieldKind::VarInt: {
@@ -269,7 +270,7 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
             break;
         }
         case FieldKind::LengthOf: {
-            const uint64_t rep_v = (in_rep && f.varint_encoding == VarIntEncoding::Fixed && sz == f.width)
+            const uint64_t rep_v = (in_rep && f.varint_encoding == VarIntEncoding::Fixed && rep_sz == f.width)
                                        ? read_uint(rep_span, 0, f.width, f.endian)
                                        : 0;
             if (f.varint_encoding != VarIntEncoding::Fixed) {
@@ -285,7 +286,7 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
             break;
         }
         case FieldKind::CountOf: {
-            const uint64_t rep_v = (in_rep && sz == f.width) ? read_uint(rep_span, 0, f.width, f.endian) : 0;
+            const uint64_t rep_v = (in_rep && rep_sz == f.width) ? read_uint(rep_span, 0, f.width, f.endian) : 0;
             info.summary = "count wire=" + std::to_string(val.uint_val) + ", expected=" + std::to_string(rep_v);
             break;
         }
@@ -304,7 +305,7 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
             break;
         }
         case FieldKind::Checksum: {
-            const uint64_t rep_v = (in_rep && sz == f.width) ? read_uint(rep_span, 0, f.width, f.endian) : 0;
+            const uint64_t rep_v = (in_rep && rep_sz == f.width) ? read_uint(rep_span, 0, f.width, f.endian) : 0;
             char buf[128];
             std::snprintf(buf, sizeof(buf), "%.*s wire=0x%llx expected=0x%llx",
                           static_cast<int>(checksum_kind_name(f.checksum_kind).size()),
@@ -346,10 +347,12 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
                     info.summary = "discriminator=" + std::to_string(disc_val) + " -> (unmatched)";
                 }
                 if (branch_plan && val.switch_values.size() == branch_plan->spec.fields.size()) {
-                    SerializeResult sub_ser;
-                    internal::serialize_values_compiled(*branch_plan, val.switch_values, true, sub_ser, ws);
-                    info.children =
-                        build_inspected_fields(*branch_plan, val.switch_values, raw_span, sub_ser, info.offset, ws);
+                    SerializeResult sub_wire;
+                    SerializeResult sub_rep;
+                    internal::serialize_values_compiled(*branch_plan, val.switch_values, false, sub_wire, ws);
+                    internal::serialize_values_compiled(*branch_plan, val.switch_values, true, sub_rep, ws);
+                    info.children = build_inspected_fields(*branch_plan, val.switch_values, raw_span, sub_wire, sub_rep,
+                                                           info.offset, ws);
                 }
             }
             break;
@@ -357,10 +360,12 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
         case FieldKind::Struct: {
             info.summary = f.ref_name.empty() ? "struct" : ("ref:" + f.ref_name);
             if (cf.sub_plan && val.struct_values.size() == cf.sub_plan->spec.fields.size()) {
-                SerializeResult sub_ser;
-                internal::serialize_values_compiled(*cf.sub_plan, val.struct_values, true, sub_ser, ws);
-                info.children =
-                    build_inspected_fields(*cf.sub_plan, val.struct_values, raw_span, sub_ser, info.offset, ws);
+                SerializeResult sub_wire;
+                SerializeResult sub_rep;
+                internal::serialize_values_compiled(*cf.sub_plan, val.struct_values, false, sub_wire, ws);
+                internal::serialize_values_compiled(*cf.sub_plan, val.struct_values, true, sub_rep, ws);
+                info.children = build_inspected_fields(*cf.sub_plan, val.struct_values, raw_span, sub_wire, sub_rep,
+                                                       info.offset, ws);
             }
             break;
         }
@@ -373,29 +378,31 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
                     if (item_vals.size() != cf.sub_plan->spec.fields.size()) {
                         continue;
                     }
-                    SerializeResult item_ser;
-                    internal::serialize_values_compiled(*cf.sub_plan, item_vals, true, item_ser, ws);
-                    const size_t item_sz = item_ser.bytes.size();
+                    SerializeResult item_wire;
+                    SerializeResult item_rep;
+                    internal::serialize_values_compiled(*cf.sub_plan, item_vals, false, item_wire, ws);
+                    internal::serialize_values_compiled(*cf.sub_plan, item_vals, true, item_rep, ws);
+                    const size_t item_wire_sz = item_wire.bytes.size();
                     std::span<const uint8_t> item_raw =
-                        (cur_off <= raw_span.size() && item_sz <= raw_span.size() - cur_off)
-                            ? raw_span.subspan(cur_off, item_sz)
+                        (cur_off <= raw_span.size() && item_wire_sz <= raw_span.size() - cur_off)
+                            ? raw_span.subspan(cur_off, item_wire_sz)
                             : std::span<const uint8_t>{};
                     InspectedField item_info;
                     item_info.name = f.name + "[" + std::to_string(idx) + "]";
                     item_info.kind = f.ref_name.empty() ? "item" : ("ref:" + f.ref_name);
                     item_info.offset = info.offset + cur_off;
-                    item_info.size = item_sz;
+                    item_info.size = item_wire_sz;
                     item_info.raw_hex = bytes_to_hex(item_raw);
-                    item_info.summary = std::to_string(item_sz) + " bytes";
-                    item_info.matches_repaired = (item_raw.size() == item_sz &&
-                                                  std::equal(item_raw.begin(), item_raw.end(), item_ser.bytes.begin()));
+                    item_info.summary = std::to_string(item_wire_sz) + " bytes";
+                    item_info.matches_repaired = (item_raw.size() == item_rep.bytes.size() &&
+                                                  std::equal(item_raw.begin(), item_raw.end(), item_rep.bytes.begin()));
                     if (!item_info.matches_repaired) {
-                        item_info.repaired_hex = bytes_to_hex(item_ser.bytes);
+                        item_info.repaired_hex = bytes_to_hex(item_rep.bytes);
                     }
-                    item_info.children =
-                        build_inspected_fields(*cf.sub_plan, item_vals, item_raw, item_ser, info.offset + cur_off, ws);
+                    item_info.children = build_inspected_fields(*cf.sub_plan, item_vals, item_raw, item_wire, item_rep,
+                                                                info.offset + cur_off, ws);
                     info.children.push_back(std::move(item_info));
-                    cur_off += item_sz;
+                    cur_off += item_wire_sz;
                 }
             }
             break;
@@ -514,10 +521,12 @@ FrameInspectReport inspect_frame(const FrameSpec& spec, std::span<const uint8_t>
     }
     rep.parsed = true;
 
+    SerializeResult wire;
     SerializeResult repaired;
     internal::SerializeWorkspace ws;
+    internal::serialize_values_compiled(*plan, parsed, false, wire, ws);
     internal::serialize_values_compiled(*plan, parsed, true, repaired, ws);
-    rep.fields = build_inspected_fields(*plan, parsed, input, repaired, 0, ws);
+    rep.fields = build_inspected_fields(*plan, parsed, input, wire, repaired, 0, ws);
 
     std::string reason;
     rep.strict_valid = validate_sample_strict(spec, input, &reason);

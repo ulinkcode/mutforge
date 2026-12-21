@@ -640,4 +640,59 @@ MF_TEST(bitfield_count_of_auto_repair) {
     MF_EXPECT(validate_sample_strict(spec, ser.bytes));
 }
 
+MF_TEST(inspect_frame_preserves_wire_offsets_when_varint_length_width_changes) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "varint_shift",
+      "max_frame_size": 1024,
+      "fields": [
+        { "name": "tag", "type": "u8" },
+        { "name": "hdr_len", "type": "length_of", "encoding": "mqtt", "target": "body" },
+        {
+          "name": "body",
+          "type": "struct",
+          "fields": [
+            { "name": "msg", "type": "cstring", "min_len": 1, "max_len": 256, "charset": "printable" },
+            { "name": "code", "type": "u16", "endian": "be" }
+          ]
+        },
+        { "name": "trailer", "type": "u16", "endian": "be" }
+      ]
+    })"));
+
+    FrameInstance inst;
+    inst.values.resize(4);
+    inst.values[0].uint_val = 0x42;
+    inst.values[2].struct_values.resize(2);
+    inst.values[2].struct_values[0].bytes_val.assign(130, 'A');
+    inst.values[2].struct_values[1].uint_val = 0x1234;
+    inst.values[3].uint_val = 0xCAFE;
+
+    auto valid = serialize_frame(spec, inst, true);
+    MF_EXPECT((valid.bytes[1] & 0x80U) != 0); // 2-byte MQTT varint for body size 133
+
+    // Corrupt 2-byte varint length_of into a 1-byte varint 0x05 while leaving body & trailer untouched.
+    std::vector<uint8_t> bad_wire;
+    bad_wire.push_back(valid.bytes[0]);
+    bad_wire.push_back(0x05);
+    bad_wire.insert(bad_wire.end(), valid.bytes.begin() + 3, valid.bytes.end());
+
+    auto rep = inspect_frame(spec, bad_wire);
+    MF_EXPECT(rep.parsed);
+    MF_EXPECT(!rep.strict_valid);
+    MF_EXPECT_EQ(rep.fields.size(), size_t{4});
+
+    MF_EXPECT_EQ(rep.fields[1].offset, size_t{1});
+    MF_EXPECT_EQ(rep.fields[1].size, size_t{1});
+    MF_EXPECT_EQ(rep.fields[1].raw_hex, std::string("05"));
+    MF_EXPECT(!rep.fields[1].matches_repaired);
+    MF_EXPECT_EQ(rep.fields[1].repaired_hex.size(), size_t{4});
+
+    MF_EXPECT_EQ(rep.fields[2].offset, size_t{2});
+    MF_EXPECT(rep.fields[2].matches_repaired);
+
+    MF_EXPECT_EQ(rep.fields[3].offset, bad_wire.size() - 2);
+    MF_EXPECT_EQ(rep.fields[3].raw_hex, std::string("cafe"));
+    MF_EXPECT(rep.fields[3].matches_repaired);
+}
+
 int main() { return mutforge::test::run_all(); }
