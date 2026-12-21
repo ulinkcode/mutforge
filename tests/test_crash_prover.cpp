@@ -1,0 +1,92 @@
+#include "test_framework.hpp"
+#include <mutforge/crash_prover.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+using namespace mutforge;
+
+MF_TEST(parse_asan_trace_and_stable_hash) {
+    const char* log1 = R"(
+=================================================================
+==12345==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x603000000030 at pc 0x55a1 bp 0x7ffc sp 0x7ffc
+WRITE of size 48 at 0x603000000030 thread T0
+    #0 0x55a1 in __asan_memcpy /src/asan_interceptors.cpp:10
+    #1 0x55a2 in demo_proto_parse /work/demo_proto.c:112:17
+    #2 0x55a3 in LLVMFuzzerTestOneInput /work/fuzz_demo.cpp:7:11
+
+0x603000000030 is located 0 bytes to the right of 16-byte region [0x603000000020,0x603000000030)
+allocated by thread T0 here:
+    #0 0x55b0 in malloc /src/asan_malloc_linux.cpp:69
+    #1 0x55b1 in demo_proto_parse /work/demo_proto.c:101:22
+SUMMARY: AddressSanitizer: heap-buffer-overflow /work/demo_proto.c:112:17 in demo_proto_parse
+)";
+    const char* log2 = R"(
+==99999==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x603000009990 at pc 0x77b1 bp 0x7ffd sp 0x7ffd
+    #0 0x77b1 in __asan_memcpy (/build/other_bin+0xdae29) (BuildId: deadbeef)
+    #1 0x77b2 in demo_proto_parse /work/demo_proto.c:112:17
+    #2 0x77b3 in LLVMFuzzerTestOneInput /work/fuzz_demo.cpp:7:11
+    #3 0x77b4 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/build/other_bin+0x2914f) (BuildId: deadbeef)
+    #4 0x77b5 in main (/build/other_bin+0x58cc2) (BuildId: deadbeef)
+    #5 0x77b6 in __libc_start_main csu/../csu/libc-start.c:392:3
+)";
+
+    auto r1 = parse_sanitizer_output(log1, 1);
+    auto r2 = parse_sanitizer_output(log2, 1);
+    MF_EXPECT(r1.crashed);
+    MF_EXPECT_EQ(r1.sanitizer, std::string("AddressSanitizer"));
+    MF_EXPECT_EQ(r1.error_kind, std::string("heap-buffer-overflow"));
+    MF_EXPECT_EQ(r1.stack_hash, r2.stack_hash);
+    // Secondary allocation frames must not pollute the crash stack.
+    MF_EXPECT_EQ(r1.frames.size(), size_t{3});
+    MF_EXPECT_EQ(r1.frames[1].function, std::string("demo_proto_parse"));
+    MF_EXPECT_EQ(r2.frames[0].function, std::string("__asan_memcpy"));
+    MF_EXPECT_EQ(r2.frames[4].function, std::string("main"));
+}
+
+MF_TEST(parse_ubsan_runtime_error) {
+    const char* log = R"(
+/work/parser.c:88:12: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+    #0 0x401234 in parse_header /work/parser.c:88:12
+    #1 0x401567 in LLVMFuzzerTestOneInput /work/fuzz.cpp:10:5
+SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /work/parser.c:88:12
+)";
+    auto r = parse_sanitizer_output(log, 1);
+    MF_EXPECT(r.crashed);
+    MF_EXPECT_EQ(r.sanitizer, std::string("UndefinedBehaviorSanitizer"));
+    MF_EXPECT(r.error_kind.find("signed integer overflow") != std::string::npos);
+    MF_EXPECT_EQ(r.frames.size(), size_t{2});
+    MF_EXPECT(!r.stack_hash.empty());
+}
+
+MF_TEST(emit_c_reproducer_writes_bytes_and_entrypoint) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "mutforge_test_repro";
+    fs::create_directories(tmp_dir);
+    const fs::path poc = tmp_dir / "poc.bin";
+    const fs::path cfile = tmp_dir / "repro.c";
+
+    {
+        std::ofstream ofs(poc, std::ios::binary);
+        const unsigned char data[] = {0x4d, 0x46, 0x50, 0x31};
+        ofs.write(reinterpret_cast<const char*>(data), sizeof(data));
+    }
+    emit_c_reproducer(poc.string(), cfile.string(), "demo_proto_parse");
+
+    std::ifstream ifs(cfile);
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string code = ss.str();
+    MF_EXPECT(code.find("0x4d, 0x46, 0x50, 0x31") != std::string::npos);
+    MF_EXPECT(code.find("demo_proto_parse(kPocBytes, 4)") != std::string::npos);
+    fs::remove_all(tmp_dir);
+}
+
+MF_TEST(clean_run_reports_not_crashed) {
+    auto r = parse_sanitizer_output("Executed 1 inputs in 0.001s", 0);
+    MF_EXPECT(!r.crashed);
+    MF_EXPECT(r.stack_hash.empty());
+}
+
+int main() { return mutforge::test::run_all(); }

@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang, LLVM, Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm ninja-build cmake python3
+
+      - name: Configure and build (Clang + ASan/UBSan + Demo Fuzzers)
+        run: |
+          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DMUTFORGE_ENABLE_SANITIZERS=ON \
+            -DMUTFORGE_BUILD_DEMO_FUZZERS=ON
+          cmake --build build -j"$(nproc)"
+
+      - name: Run C++20 unit tests
+        run: setarch x86_64 -R ctest --test-dir build --output-on-failure
+
+      - name: Validate declarative FrameSpecs and MCP script syntax
+        run: |
+          python3 -m py_compile mcp/mutforge_mcp.py tests/test_mcp.py
+          setarch x86_64 -R ./build/mutforge validate targets/demo_proto/demo_proto.spec.json
+          setarch x86_64 -R ./build/mutforge validate examples/someip.spec.json
+          setarch x86_64 -R ./build/mutforge validate examples/doip.spec.json
+
+      - name: Run MCP server end-to-end test
+        run: setarch x86_64 -R python3 tests/test_mcp.py build/mutforge
+
+      - name: Run demo_proto end-to-end benchmark and patch verification
+        run: |
+          setarch x86_64 -R ./build/mutforge bench \
+            --plain ./build/demo_fuzzer_plain \
+            --mutforge ./build/demo_fuzzer_mutforge \
+            --spec targets/demo_proto/demo_proto.spec.json \
+            --filter demo_proto.c \
+            --time 10 \
+            --out /tmp/mf_ci_bench
+          CRASH=$(find /tmp/mf_ci_bench/mutforge/artifacts -type f | head -n 1)
+          test -n "$CRASH"
+          setarch x86_64 -R ./build/mutforge prove \
+            --binary ./build/demo_fuzzer_mutforge \
+            --crash "$CRASH" \
+            --minimize /tmp/mf_ci_bench/min.bin \
+            --emit-repro /tmp/mf_ci_bench/repro.c
+          setarch x86_64 -R ./build/mutforge verify-patch \
+            --before ./build/demo_fuzzer_plain \
+            --after ./build/demo_fuzzer_patched \
+            --poc /tmp/mf_ci_bench/min.bin
