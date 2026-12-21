@@ -203,7 +203,27 @@ bool minimize_crash_input(const std::string& binary_path, const std::string& inp
     return std::filesystem::exists(out_path) && std::filesystem::file_size(out_path) > 0;
 }
 
+bool is_valid_c_identifier(std::string_view s) noexcept {
+    if (s.empty()) {
+        return false;
+    }
+    const auto is_start = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
+    const auto is_cont = [&](char c) { return is_start(c) || (c >= '0' && c <= '9'); };
+    if (!is_start(s[0])) {
+        return false;
+    }
+    for (size_t i = 1; i < s.size(); ++i) {
+        if (!is_cont(s[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void emit_c_reproducer(const std::string& poc_path, const std::string& out_c_path, const std::string& target_fn) {
+    if (!is_valid_c_identifier(target_fn)) {
+        throw std::runtime_error("invalid C identifier for target_fn: " + target_fn);
+    }
     std::ifstream ifs(poc_path, std::ios::binary);
     if (!ifs) {
         throw std::runtime_error("cannot read PoC file: " + poc_path);

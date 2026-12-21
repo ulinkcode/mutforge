@@ -246,7 +246,7 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
             } else if (rng.uniform(3) == 0) {
                 const int64_t delta = static_cast<int64_t>(rng.uniform(9)) - 4;
                 const uint64_t mask = width_mask(f.width);
-                const uint64_t next = static_cast<uint64_t>(static_cast<int64_t>(val.uint_val) + delta) & mask;
+                const uint64_t next = (val.uint_val + static_cast<uint64_t>(delta)) & mask;
                 val.uint_val = std::clamp(next, f.min_val, f.max_val);
             } else {
                 val.uint_val = random_uint_for_field(f, rng);
@@ -293,9 +293,16 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
     // If serialized frame exceeds max_size, trim variable fields and re-repair cleanly.
     if (res.bytes.size() > max_size) {
         for (size_t i = 0; i < spec_.fields.size(); ++i) {
-            if (spec_.fields[i].kind == FieldKind::TlvList &&
-                inst.values[i].tlv_val.size() > spec_.fields[i].min_items) {
-                inst.values[i].tlv_val.resize(spec_.fields[i].min_items);
+            if (spec_.fields[i].kind == FieldKind::TlvList) {
+                auto& items = inst.values[i].tlv_val;
+                if (items.size() > spec_.fields[i].min_items) {
+                    items.resize(spec_.fields[i].min_items);
+                }
+                for (auto& item : items) {
+                    if (item.value.size() > spec_.fields[i].min_val_len) {
+                        item.value.resize(spec_.fields[i].min_val_len);
+                    }
+                }
             } else if (spec_.fields[i].kind == FieldKind::Bytes &&
                        inst.values[i].bytes_val.size() > spec_.fields[i].min_len) {
                 inst.values[i].bytes_val.resize(spec_.fields[i].min_len);
@@ -343,6 +350,9 @@ size_t StructureMutator::crossover(std::span<const uint8_t> data1, std::span<con
                 dst.resize(cut_a);
                 for (size_t k = cut_b; k < src.size() && dst.size() < f.max_items; ++k) {
                     dst.push_back(src[k]);
+                }
+                while (dst.size() < f.min_items) {
+                    dst.push_back(generate_tlv_item(f, rng));
                 }
             }
         } else if (rng.uniform(2) == 0) {

@@ -19,14 +19,14 @@ class Json {
   public:
     using Array = std::vector<Json>;
     using Object = std::map<std::string, Json, std::less<>>;
-    using Storage = std::variant<std::nullptr_t, bool, int64_t, double, std::string, Array, Object>;
+    using Storage = std::variant<std::nullptr_t, bool, int64_t, uint64_t, double, std::string, Array, Object>;
 
     Json() noexcept : data_(nullptr) {}
     Json(std::nullptr_t) noexcept : data_(nullptr) {}
     Json(bool v) noexcept : data_(v) {}
     Json(int v) noexcept : data_(static_cast<int64_t>(v)) {}
     Json(int64_t v) noexcept : data_(v) {}
-    Json(uint64_t v) noexcept : data_(static_cast<int64_t>(v)) {}
+    Json(uint64_t v) noexcept : data_(v) {}
     Json(double v) noexcept : data_(v) {}
     Json(const char* s) : data_(std::string(s)) {}
     Json(std::string s) noexcept : data_(std::move(s)) {}
@@ -40,8 +40,9 @@ class Json {
     [[nodiscard]] bool is_null() const noexcept { return std::holds_alternative<std::nullptr_t>(data_); }
     [[nodiscard]] bool is_bool() const noexcept { return std::holds_alternative<bool>(data_); }
     [[nodiscard]] bool is_int() const noexcept { return std::holds_alternative<int64_t>(data_); }
+    [[nodiscard]] bool is_uint() const noexcept { return std::holds_alternative<uint64_t>(data_); }
     [[nodiscard]] bool is_double() const noexcept { return std::holds_alternative<double>(data_); }
-    [[nodiscard]] bool is_number() const noexcept { return is_int() || is_double(); }
+    [[nodiscard]] bool is_number() const noexcept { return is_int() || is_uint() || is_double(); }
     [[nodiscard]] bool is_string() const noexcept { return std::holds_alternative<std::string>(data_); }
     [[nodiscard]] bool is_array() const noexcept { return std::holds_alternative<Array>(data_); }
     [[nodiscard]] bool is_object() const noexcept { return std::holds_alternative<Object>(data_); }

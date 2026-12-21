@@ -2,6 +2,8 @@
 #include <mutforge/proto_extract.hpp>
 
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 
 namespace mutforge {
@@ -40,7 +42,8 @@ bool matches_source_scope(const std::string& current_file, const std::string& ta
     const auto target_dir = fs::path(target_file).parent_path().string();
     if (current_file == target_file)
         return true;
-    if (!target_dir.empty() && current_file.find(target_dir) == 0)
+    if (!target_dir.empty() && current_file.size() > target_dir.size() && current_file.find(target_dir) == 0 &&
+        (current_file[target_dir.size()] == '/' || current_file[target_dir.size()] == '\\'))
         return true;
     return fs::path(current_file).filename() == fs::path(target_file).filename();
 }
@@ -182,7 +185,7 @@ void walk_ast(const Json& node, const std::string& target_file, const std::strin
                         ec.value = std::to_string(next_auto);
                     } else {
                         try {
-                            next_auto = std::stoll(ec.value);
+                            next_auto = std::stoll(ec.value, nullptr, 0);
                         } catch (...) {
                         }
                     }
@@ -203,7 +206,136 @@ void walk_ast(const Json& node, const std::string& target_file, const std::strin
     }
 }
 
+std::vector<std::string> split_shell_tokens(std::string_view cmd) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool in_single = false;
+    bool in_double = false;
+    for (size_t i = 0; i < cmd.size(); ++i) {
+        char c = cmd[i];
+        if (in_single) {
+            if (c == '\'')
+                in_single = false;
+            else
+                cur.push_back(c);
+        } else if (in_double) {
+            if (c == '"')
+                in_double = false;
+            else if (c == '\\' && i + 1 < cmd.size())
+                cur.push_back(cmd[++i]);
+            else
+                cur.push_back(c);
+        } else {
+            if (c == '\'')
+                in_single = true;
+            else if (c == '"')
+                in_double = true;
+            else if (c == '\\' && i + 1 < cmd.size())
+                cur.push_back(cmd[++i]);
+            else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                if (!cur.empty()) {
+                    out.push_back(std::move(cur));
+                    cur.clear();
+                }
+            } else {
+                cur.push_back(c);
+            }
+        }
+    }
+    if (!cur.empty())
+        out.push_back(std::move(cur));
+    return out;
+}
+
+bool is_cpp_source(const std::string& path) {
+    const auto ext = std::filesystem::path(path).extension().string();
+    return ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".hpp" || ext == ".hh" || ext == ".hxx";
+}
+
 } // namespace
+
+std::vector<std::string> load_compile_db_flags(const std::string& compile_db_path, const std::string& source_file) {
+    std::ifstream ifs(compile_db_path);
+    if (!ifs) {
+        throw std::runtime_error("cannot open compile_commands.json: " + compile_db_path);
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    Json db = Json::parse(oss.str());
+    if (!db.is_array()) {
+        throw std::runtime_error("compile_commands.json root must be a JSON array");
+    }
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto target_canon = fs::weakly_canonical(source_file, ec);
+    const auto target_fname = fs::path(source_file).filename();
+
+    const Json* matched = nullptr;
+    for (const auto& entry : db.as_array()) {
+        if (!entry.is_object())
+            continue;
+        const std::string f = get_string_or(entry, "file");
+        const std::string dir = get_string_or(entry, "directory");
+        if (f.empty())
+            continue;
+        fs::path fp(f);
+        if (fp.is_relative() && !dir.empty()) {
+            fp = fs::path(dir) / fp;
+        }
+        if (fs::weakly_canonical(fp, ec) == target_canon) {
+            matched = &entry;
+            break;
+        }
+        if (!matched && fp.filename() == target_fname) {
+            matched = &entry;
+        }
+    }
+    if (!matched) {
+        return {};
+    }
+
+    std::vector<std::string> tokens;
+    if (const auto* args = matched->find("arguments"); args && args->is_array()) {
+        for (const auto& a : args->as_array()) {
+            if (a.is_string())
+                tokens.push_back(a.as_string());
+        }
+    } else if (const auto* cmd = matched->find("command"); cmd && cmd->is_string()) {
+        tokens = split_shell_tokens(cmd->as_string());
+    }
+
+    const std::string dir = get_string_or(*matched, "directory");
+    auto resolve_inc = [&](const std::string& p) -> std::string {
+        fs::path ip(p);
+        if (ip.is_relative() && !dir.empty()) {
+            return (fs::path(dir) / ip).lexically_normal().string();
+        }
+        return p;
+    };
+
+    std::vector<std::string> flags;
+    for (size_t i = 1; i < tokens.size(); ++i) {
+        const std::string& t = tokens[i];
+        if (t == "-I" || t == "-isystem" || t == "-iquote" || t == "-include") {
+            if (i + 1 < tokens.size()) {
+                flags.push_back(t);
+                flags.push_back(resolve_inc(tokens[++i]));
+            }
+        } else if (t.rfind("-I", 0) == 0 && t.size() > 2) {
+            flags.push_back("-I" + resolve_inc(t.substr(2)));
+        } else if (t == "-D" || t == "-U") {
+            if (i + 1 < tokens.size()) {
+                flags.push_back(t);
+                flags.push_back(tokens[++i]);
+            }
+        } else if ((t.rfind("-D", 0) == 0 && t.size() > 2) || (t.rfind("-U", 0) == 0 && t.size() > 2) ||
+                   t.rfind("-std=", 0) == 0) {
+            flags.push_back(t);
+        }
+    }
+    return flags;
+}
 
 Json ProtocolIR::to_json() const {
     Json root = Json::object();
@@ -280,8 +412,14 @@ ProtocolIR extract_protocol_ir_from_ast(const Json& ast_json, const std::string&
 }
 
 ProtocolIR extract_protocol_ir(const std::string& source_file, const std::string& symbol_filter,
-                               const std::vector<std::string>& extra_clang_args) {
-    std::vector<std::string> argv = {"clang", "-Xclang", "-ast-dump=json", "-fsyntax-only"};
+                               const std::vector<std::string>& extra_clang_args, const std::string& compile_db_path) {
+    std::vector<std::string> argv = {is_cpp_source(source_file) ? "clang++" : "clang", "-Xclang", "-ast-dump=json",
+                                     "-fsyntax-only"};
+    if (!compile_db_path.empty()) {
+        for (const auto& a : load_compile_db_flags(compile_db_path, source_file)) {
+            argv.push_back(a);
+        }
+    }
     for (const auto& a : extra_clang_args) {
         argv.push_back(a);
     }
@@ -289,7 +427,11 @@ ProtocolIR extract_protocol_ir(const std::string& source_file, const std::string
 
     auto proc = run_process(argv, {}, 30, false);
     if (proc.exit_code != 0) {
-        throw std::runtime_error("clang AST dump failed with exit code " + std::to_string(proc.exit_code));
+        std::string msg = "clang AST dump failed with exit code " + std::to_string(proc.exit_code);
+        if (!proc.stderr_output.empty()) {
+            msg += ": " + proc.stderr_output.substr(0, 400);
+        }
+        throw std::runtime_error(msg);
     }
     return extract_protocol_ir_from_ast(Json::parse(proc.output), source_file, symbol_filter);
 }

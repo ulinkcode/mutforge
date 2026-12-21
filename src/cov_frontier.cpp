@@ -182,7 +182,11 @@ FrontierReport analyze_profdata(const std::string& binary_path, const std::strin
                                 const FrontierOptions& opts) {
     auto proc = run_process({"llvm-cov", "export", binary_path, "-instr-profile=" + profdata_path}, {}, 60, false);
     if (proc.exit_code != 0) {
-        throw std::runtime_error("llvm-cov export failed with exit code " + std::to_string(proc.exit_code));
+        std::string msg = "llvm-cov export failed with exit code " + std::to_string(proc.exit_code);
+        if (!proc.stderr_output.empty()) {
+            msg += ": " + proc.stderr_output.substr(0, 400);
+        }
+        throw std::runtime_error(msg);
     }
     return analyze_llvm_cov_json(Json::parse(proc.output), opts);
 }

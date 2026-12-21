@@ -44,6 +44,34 @@ MF_TEST(crossover_produces_valid_child) {
     MF_EXPECT(csz >= 14);
     FrameInstance parsed;
     MF_EXPECT(parse_frame(spec, std::span<const uint8_t>(child.data(), csz), parsed));
+    MF_EXPECT(parsed.values[6].tlv_val.size() >= 1);
+}
+
+MF_TEST(u64_max_mutation_and_tight_max_size_no_ub) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "u64_edge",
+      "max_frame_size": 64,
+      "fields": [
+        { "name": "big", "type": "u64", "endian": "be", "min": 18446744073709551610, "max": 18446744073709551615 },
+        { "name": "tlvs", "type": "tlv_list", "tag_width": 1, "len_width": 1, "min_items": 1, "max_items": 4, "min_val_len": 1, "max_val_len": 64 },
+        { "name": "crc", "type": "checksum", "algo": "crc32_ieee", "endian": "be", "from": "big", "to": "tlvs" }
+      ]
+    })"));
+    MutatorConfig cfg;
+    cfg.bad_length_percent = 0;
+    cfg.bad_checksum_percent = 0;
+    StructureMutator mut(spec, cfg);
+
+    // Tight buffer (24 bytes): mutator must trim TLV value lengths cleanly and preserve valid CRC.
+    std::vector<uint8_t> buf(24, 0);
+    size_t sz = 0;
+    for (uint32_t seed = 1; seed <= 100; ++seed) {
+        sz = mut.mutate(buf.data(), sz, buf.size(), seed);
+        MF_EXPECT(sz >= 15 && sz <= 24);
+        const uint32_t calc = crc32_ieee(std::span<const uint8_t>(buf.data(), sz - 4));
+        const uint64_t wire = read_uint(buf, sz - 4, 4, Endian::Big);
+        MF_EXPECT_EQ(wire, static_cast<uint64_t>(calc));
+    }
 }
 
 int main() { return mutforge::test::run_all(); }

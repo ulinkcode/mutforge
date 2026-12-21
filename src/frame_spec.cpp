@@ -257,6 +257,12 @@ FrameSpec FrameSpec::from_json(const Json& j) {
             if (f.min_items > f.max_items || f.min_val_len > f.max_val_len) {
                 throw std::runtime_error("invalid tlv_list bounds on field: " + f.name);
             }
+            if (f.max_val_len > width_mask(f.len_width)) {
+                throw std::runtime_error("tlv_list max_val_len exceeds len_width capacity on field: " + f.name);
+            }
+            if (const auto* lf = fj.find("length_field")) {
+                f.length_field = lf->as_string();
+            }
         } else {
             throw std::runtime_error("unknown field type '" + type + "' on field: " + f.name);
         }
@@ -272,6 +278,10 @@ FrameSpec FrameSpec::from_json(const Json& j) {
             if (!idx.has_value() || *idx >= i) {
                 throw std::runtime_error("length_field '" + f.length_field + "' must refer to an earlier field");
             }
+            const auto lk = spec.fields[*idx].kind;
+            if (lk != FieldKind::UInt && lk != FieldKind::LengthOf) {
+                throw std::runtime_error("length_field '" + f.length_field + "' must refer to a uint/length_of field");
+            }
         }
         for (const auto& t : f.targets) {
             if (!spec.find_field(t).has_value()) {
@@ -279,11 +289,40 @@ FrameSpec FrameSpec::from_json(const Json& j) {
             }
         }
         if (f.kind == FieldKind::Checksum) {
-            if (!f.range_from.empty() && !spec.find_field(f.range_from).has_value()) {
-                throw std::runtime_error("checksum 'from' field not found: " + f.range_from);
+            if (i == 0 && f.range_from.empty() && f.range_to.empty()) {
+                throw std::runtime_error("checksum field at index 0 requires explicit 'from' and 'to': " + f.name);
             }
-            if (!f.range_to.empty() && !spec.find_field(f.range_to).has_value()) {
-                throw std::runtime_error("checksum 'to' field not found: " + f.range_to);
+            size_t start_idx = 0;
+            if (!f.range_from.empty()) {
+                auto idx = spec.find_field(f.range_from);
+                if (!idx.has_value()) {
+                    throw std::runtime_error("checksum 'from' field not found: " + f.range_from);
+                }
+                start_idx = *idx;
+            }
+            size_t end_idx = (i > 0) ? (i - 1) : 0;
+            if (!f.range_to.empty()) {
+                auto idx = spec.find_field(f.range_to);
+                if (!idx.has_value()) {
+                    throw std::runtime_error("checksum 'to' field not found: " + f.range_to);
+                }
+                end_idx = *idx;
+            }
+            if (start_idx > end_idx) {
+                throw std::runtime_error("checksum 'from' field must not come after 'to' field: " + f.name);
+            }
+        }
+        // Reject ambiguous grammar: unbounded variable-length field followed by another variable-length field.
+        const bool is_unbounded_var =
+            ((f.kind == FieldKind::Bytes && f.min_len != f.max_len) || f.kind == FieldKind::TlvList) &&
+            f.length_field.empty();
+        if (is_unbounded_var) {
+            for (size_t j = i + 1; j < spec.fields.size(); ++j) {
+                if (!fixed_field_size(spec.fields[j]).has_value()) {
+                    throw std::runtime_error("ambiguous grammar: unbounded field '" + f.name +
+                                             "' followed by variable-length field '" + spec.fields[j].name +
+                                             "'; add 'length_field' to disambiguate");
+                }
             }
         }
     }
@@ -312,7 +351,7 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
 
         switch (f.kind) {
         case FieldKind::ConstBytes: {
-            if (pos + f.const_bytes.size() > input.size()) {
+            if (f.const_bytes.size() > input.size() - pos) {
                 return false;
             }
             if (!std::equal(f.const_bytes.begin(), f.const_bytes.end(), input.begin() + static_cast<ptrdiff_t>(pos))) {
@@ -325,7 +364,7 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
         case FieldKind::UInt:
         case FieldKind::LengthOf:
         case FieldKind::Checksum: {
-            if (pos + f.width > input.size()) {
+            if (f.width > input.size() - pos) {
                 return false;
             }
             val.uint_val = read_uint(input, pos, f.width, f.endian);
@@ -339,18 +378,29 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
                 if (!lf_idx.has_value() || *lf_idx >= i) {
                     return false;
                 }
-                const int64_t raw =
-                    static_cast<int64_t>(out.values[*lf_idx].uint_val) - spec.fields[*lf_idx].length_bias;
-                if (raw < 0) {
+                const uint64_t raw_u = out.values[*lf_idx].uint_val;
+                const int64_t bias = spec.fields[*lf_idx].length_bias;
+                uint64_t computed = 0;
+                if (bias >= 0) {
+                    const uint64_t ub = static_cast<uint64_t>(bias);
+                    if (raw_u < ub) {
+                        return false;
+                    }
+                    computed = raw_u - ub;
+                } else {
+                    const uint64_t add = static_cast<uint64_t>(-(bias + 1)) + 1ULL;
+                    if (raw_u > UINT64_MAX - add) {
+                        return false;
+                    }
+                    computed = raw_u + add;
+                }
+                if (computed > static_cast<uint64_t>(input.size() - pos)) {
                     return false;
                 }
-                len = static_cast<size_t>(raw);
-                if (pos + len > input.size()) {
-                    return false;
-                }
+                len = static_cast<size_t>(computed);
             } else {
                 const size_t tail = trailing_fixed_size(spec, i);
-                if (pos + tail > input.size()) {
+                if (tail > input.size() - pos) {
                     return false;
                 }
                 len = input.size() - pos - tail;
@@ -364,23 +414,52 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
             break;
         }
         case FieldKind::TlvList: {
-            const size_t tail = trailing_fixed_size(spec, i);
-            if (pos + tail > input.size()) {
-                return false;
+            size_t end = 0;
+            if (!f.length_field.empty()) {
+                auto lf_idx = spec.find_field(f.length_field);
+                if (!lf_idx.has_value() || *lf_idx >= i) {
+                    return false;
+                }
+                const uint64_t raw_u = out.values[*lf_idx].uint_val;
+                const int64_t bias = spec.fields[*lf_idx].length_bias;
+                uint64_t computed = 0;
+                if (bias >= 0) {
+                    const uint64_t ub = static_cast<uint64_t>(bias);
+                    if (raw_u < ub) {
+                        return false;
+                    }
+                    computed = raw_u - ub;
+                } else {
+                    const uint64_t add = static_cast<uint64_t>(-(bias + 1)) + 1ULL;
+                    if (raw_u > UINT64_MAX - add) {
+                        return false;
+                    }
+                    computed = raw_u + add;
+                }
+                if (computed > static_cast<uint64_t>(input.size() - pos)) {
+                    return false;
+                }
+                end = pos + static_cast<size_t>(computed);
+            } else {
+                const size_t tail = trailing_fixed_size(spec, i);
+                if (tail > input.size() - pos) {
+                    return false;
+                }
+                end = input.size() - tail;
             }
-            const size_t end = input.size() - tail;
             while (pos < end) {
-                if (pos + f.tag_width + f.len_width > end) {
+                if (end - pos < f.tag_width + f.len_width) {
                     return false;
                 }
                 TlvItem item;
                 item.tag = read_uint(input, pos, f.tag_width, f.tlv_endian);
                 pos += f.tag_width;
-                const size_t vlen = static_cast<size_t>(read_uint(input, pos, f.len_width, f.tlv_endian));
+                const uint64_t vlen_u = read_uint(input, pos, f.len_width, f.tlv_endian);
                 pos += f.len_width;
-                if (pos + vlen > end) {
+                if (vlen_u > static_cast<uint64_t>(end - pos)) {
                     return false;
                 }
+                const size_t vlen = static_cast<size_t>(vlen_u);
                 item.value.assign(input.begin() + static_cast<ptrdiff_t>(pos),
                                   input.begin() + static_cast<ptrdiff_t>(pos + vlen));
                 pos += vlen;
@@ -492,6 +571,10 @@ SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst
             }
         }
         if (start_idx <= end_idx && end_idx < res.field_spans.size()) {
+            // If checksum covers its own bytes (e.g. IPv4/ICMP inet_csum16), zero them before computing.
+            if (start_idx <= i && i <= end_idx) {
+                write_uint(res.bytes, res.field_spans[i].first, 0, f.width, f.endian);
+            }
             const size_t byte_begin = res.field_spans[start_idx].first;
             const size_t byte_end = res.field_spans[end_idx].first + res.field_spans[end_idx].second;
             if (byte_begin <= byte_end && byte_end <= res.bytes.size()) {

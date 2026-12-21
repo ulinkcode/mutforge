@@ -9,7 +9,9 @@ namespace mutforge {
 struct ProcessResult {
     int exit_code = -1;
     bool timed_out = false;
-    std::string output; // combined or stdout depending on capture_stderr
+    bool truncated = false;
+    std::string output;        // combined (if capture_stderr=true) or stdout-only (if capture_stderr=false)
+    std::string stderr_output; // populated separately when capture_stderr=false
 };
 
 // Safely executes argv without invoking a shell (no command injection).

@@ -20,18 +20,42 @@ int64_t Json::as_int() const {
     if (is_int()) {
         return std::get<int64_t>(data_);
     }
+    if (is_uint()) {
+        const uint64_t u = std::get<uint64_t>(data_);
+        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            throw JsonError("JSON unsigned integer overflows int64_t");
+        }
+        return static_cast<int64_t>(u);
+    }
     if (is_double()) {
-        return static_cast<int64_t>(std::get<double>(data_));
+        const double d = std::get<double>(data_);
+        if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+            throw JsonError("JSON floating number out of int64_t range");
+        }
+        return static_cast<int64_t>(d);
     }
     throw JsonError("JSON value is not an integer");
 }
 
 uint64_t Json::as_uint() const {
-    const int64_t v = as_int();
-    if (v < 0) {
-        throw JsonError("JSON integer is negative where unsigned expected");
+    if (is_uint()) {
+        return std::get<uint64_t>(data_);
     }
-    return static_cast<uint64_t>(v);
+    if (is_int()) {
+        const int64_t v = std::get<int64_t>(data_);
+        if (v < 0) {
+            throw JsonError("JSON integer is negative where unsigned expected");
+        }
+        return static_cast<uint64_t>(v);
+    }
+    if (is_double()) {
+        const double d = std::get<double>(data_);
+        if (!std::isfinite(d) || d < 0.0 || d >= 18446744073709551616.0) {
+            throw JsonError("JSON floating number out of uint64_t range");
+        }
+        return static_cast<uint64_t>(d);
+    }
+    throw JsonError("JSON value is not an unsigned integer");
 }
 
 double Json::as_double() const {
@@ -40,6 +64,9 @@ double Json::as_double() const {
     }
     if (is_int()) {
         return static_cast<double>(std::get<int64_t>(data_));
+    }
+    if (is_uint()) {
+        return static_cast<double>(std::get<uint64_t>(data_));
     }
     throw JsonError("JSON value is not a number");
 }
@@ -156,6 +183,8 @@ void dump_impl(const Json& j, std::string& out, int indent, int depth) {
         out += j.as_bool() ? "true" : "false";
     } else if (j.is_int()) {
         out += std::to_string(j.as_int());
+    } else if (j.is_uint()) {
+        out += std::to_string(j.as_uint());
     } else if (j.is_double()) {
         double d = j.as_double();
         if (!std::isfinite(d)) {
@@ -449,10 +478,23 @@ class Parser {
 
         std::string_view token = src_.substr(start, pos_ - start);
         if (!is_float) {
-            int64_t val = 0;
-            auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), val);
-            if (ec == std::errc{} && ptr == token.data() + token.size()) {
-                return Json(val);
+            if (!token.empty() && token[0] == '-') {
+                int64_t val = 0;
+                auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), val);
+                if (ec == std::errc{} && ptr == token.data() + token.size()) {
+                    return Json(val);
+                }
+            } else {
+                int64_t sval = 0;
+                auto [sptr, sec] = std::from_chars(token.data(), token.data() + token.size(), sval);
+                if (sec == std::errc{} && sptr == token.data() + token.size()) {
+                    return Json(sval);
+                }
+                uint64_t uval = 0;
+                auto [uptr, uec] = std::from_chars(token.data(), token.data() + token.size(), uval);
+                if (uec == std::errc{} && uptr == token.data() + token.size()) {
+                    return Json(uval);
+                }
             }
         }
         std::string tmp(token);

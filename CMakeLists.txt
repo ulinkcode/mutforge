@@ -85,3 +85,10 @@ if(MUTFORGE_BUILD_TESTS)
         add_test(NAME ${t} COMMAND ${t})
     endforeach()
 endif()
+
+include(GNUInstallDirs)
+install(TARGETS mutforge mutforge_fuzzer_rt
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(DIRECTORY include/mutforge DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

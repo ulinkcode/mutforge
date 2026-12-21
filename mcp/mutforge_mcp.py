@@ -22,6 +22,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "source_file": {"type": "string", "description": "Path to C/C++ source file"},
                 "symbol": {"type": "string", "description": "Optional target function name filter"},
+                "compile_db": {"type": "string", "description": "Optional path to compile_commands.json"},
                 "clang_args": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -136,6 +137,8 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         cli_args = ["extract", args["source_file"]]
         if args.get("symbol"):
             cli_args += ["--symbol", str(args["symbol"])]
+        if args.get("compile_db"):
+            cli_args += ["--compile-db", str(args["compile_db"])]
         for flag in args.get("clang_args", []):
             cli_args += ["--arg", str(flag)]
     elif name == "mutforge_validate_spec":

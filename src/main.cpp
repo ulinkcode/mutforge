@@ -23,9 +23,11 @@ using namespace mutforge;
 namespace {
 
 void print_usage() {
-    std::cout << "MutForge v0.1 - C++20 Structure-Aware Fuzzing & Crash-Proving Engine\n\n"
+    std::cout << "MutForge v0.1.0 - C++20 Structure-Aware Fuzzing & Crash-Proving Engine\n\n"
               << "Usage:\n"
-              << "  mutforge extract <source.c> [--symbol <fn>] [--arg <clang_flag>]... [-o <ir.json>]\n"
+              << "  mutforge --version\n"
+              << "  mutforge extract <source.c> [--symbol <fn>] [--compile-db <compile_commands.json>] "
+                 "[--arg <clang_flag>]... [-o <ir.json>]\n"
               << "  mutforge validate <spec.json>\n"
               << "  mutforge seed <spec.json> -o <corpus_dir> [--count <N>]\n"
               << "  mutforge fuzz <fuzzer_bin> [--spec <spec.json>] [--time <sec>] [--corpus <dir>] [--out <dir>] "
@@ -60,12 +62,15 @@ int cmd_extract(const std::vector<std::string>& args) {
     }
     const std::string src = args[0];
     std::string symbol;
+    std::string compile_db;
     std::string out_path;
     std::vector<std::string> clang_args;
 
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == "--symbol" && i + 1 < args.size())
             symbol = args[++i];
+        else if (args[i] == "--compile-db" && i + 1 < args.size())
+            compile_db = args[++i];
         else if ((args[i] == "-o" || args[i] == "--out") && i + 1 < args.size())
             out_path = args[++i];
         else if (args[i] == "--arg" && i + 1 < args.size())
@@ -76,7 +81,7 @@ int cmd_extract(const std::vector<std::string>& args) {
         }
     }
 
-    auto ir = extract_protocol_ir(src, symbol, clang_args);
+    auto ir = extract_protocol_ir(src, symbol, clang_args, compile_db);
     std::string txt = ir.to_json().dump(2) + "\n";
     if (!out_path.empty()) {
         write_text_file(out_path, txt);
@@ -254,12 +259,9 @@ CampaignStats run_campaign(const std::string& bin_path, const std::string& spec_
     }
     stats.unique_crashes = seen_hashes.size();
 
-    // Collect source-based coverage by replaying corpus (plus any crash artifact) to guarantee clean profraw.
+    // Collect source-based coverage from campaign profraw (or replay corpus if campaign aborted before flush).
     const fs::path replay_profraw = work_dir / "replay.profraw";
     std::vector<std::string> replay_argv = {bin_path, "-runs=0", corpus_dir.string()};
-    if (!stats.first_crash.empty()) {
-        // Also collect coverage if profraw from campaign exists
-    }
     if (fs::exists(profraw) && fs::file_size(profraw) > 0) {
         auto merge =
             run_process({"llvm-profdata", "merge", "-sparse", profraw.string(), "-o", profdata.string()}, {}, 30, true);
@@ -317,6 +319,11 @@ int cmd_fuzz(const std::vector<std::string>& args) {
             std::cerr << "unknown option: " << args[i] << "\n";
             return 2;
         }
+    }
+
+    if (duration < 1) {
+        std::cerr << "error: --time must be >= 1\n";
+        return 2;
     }
 
     auto st = run_campaign(bin, spec_path, duration, out_dir, path_filter, seed_corpus);
@@ -482,10 +489,17 @@ int cmd_bench(const std::vector<std::string>& args) {
         std::cerr << "error: bench requires --plain, --mutforge, and --spec\n";
         return 2;
     }
+    if (duration < 1) {
+        std::cerr << "error: --time must be >= 1\n";
+        return 2;
+    }
 
-    fs::remove_all(out_dir);
-    auto plain_st = run_campaign(plain_bin, "", duration, fs::path(out_dir) / "plain", path_filter);
-    auto mf_st = run_campaign(mf_bin, spec_path, duration, fs::path(out_dir) / "mutforge", path_filter);
+    const fs::path plain_dir = fs::path(out_dir) / "plain";
+    const fs::path mf_dir = fs::path(out_dir) / "mutforge";
+    fs::remove_all(plain_dir);
+    fs::remove_all(mf_dir);
+    auto plain_st = run_campaign(plain_bin, "", duration, plain_dir, path_filter);
+    auto mf_st = run_campaign(mf_bin, spec_path, duration, mf_dir, path_filter);
 
     auto pct = [](uint64_t cov, uint64_t tot) -> double {
         return tot == 0 ? 0.0 : (100.0 * static_cast<double>(cov) / static_cast<double>(tot));
@@ -524,6 +538,10 @@ int main(int argc, char** argv) {
 
         if (cmd == "-h" || cmd == "--help" || cmd == "help") {
             print_usage();
+            return 0;
+        }
+        if (cmd == "-V" || cmd == "--version" || cmd == "version") {
+            std::cout << "mutforge 0.1.0\n";
             return 0;
         }
         if (cmd == "extract")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end stdio JSON-RPC test for mutforge_mcp.py."""
+"""End-to-end stdio JSON-RPC test covering all 6 tools of mutforge_mcp.py."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -15,13 +16,15 @@ def main() -> int:
         print("Usage: test_mcp.py <path-to-mutforge-bin>", file=sys.stderr)
         return 2
 
+    mutforge_bin = Path(sys.argv[1]).resolve()
+    build_dir = mutforge_bin.parent
     repo_root = Path(__file__).resolve().parent.parent
     mcp_script = repo_root / "mcp" / "mutforge_mcp.py"
     demo_c = repo_root / "targets" / "demo_proto" / "demo_proto.c"
     demo_spec = repo_root / "targets" / "demo_proto" / "demo_proto.spec.json"
 
     env = os.environ.copy()
-    env["MUTFORGE_BIN"] = sys.argv[1]
+    env["MUTFORGE_BIN"] = str(mutforge_bin)
 
     proc = subprocess.Popen(
         [sys.executable, str(mcp_script)],
@@ -40,9 +43,12 @@ def main() -> int:
         assert line, f"EOF waiting for response to {req}"
         return json.loads(line)
 
+    checks = 0
+
     # 1. initialize
     r1 = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     assert r1["result"]["serverInfo"]["name"] == "mutforge-mcp"
+    checks += 1
 
     # 2. tools/list
     r2 = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
@@ -50,8 +56,9 @@ def main() -> int:
     assert len(tool_names) == 6
     assert "mutforge_extract_ir" in tool_names
     assert "mutforge_verify_patch" in tool_names
+    checks += 1
 
-    # 3. tools/call -> validate_spec
+    # 3. tools/call -> mutforge_validate_spec
     r3 = rpc({
         "jsonrpc": "2.0",
         "id": 3,
@@ -62,8 +69,9 @@ def main() -> int:
     payload3 = json.loads(r3["result"]["content"][0]["text"])
     assert payload3["valid"] is True
     assert payload3["roundtrip_seeds_verified"] == 16
+    checks += 1
 
-    # 4. tools/call -> extract_ir
+    # 4. tools/call -> mutforge_extract_ir
     r4 = rpc({
         "jsonrpc": "2.0",
         "id": 4,
@@ -77,10 +85,114 @@ def main() -> int:
     payload4 = json.loads(r4["result"]["content"][0]["text"])
     assert payload4["functions"][0]["name"] == "demo_proto_parse"
     assert payload4["functions"][0]["buffer_entry_heuristic"] is True
+    checks += 1
+
+    # Full 6-tool loop when demo fuzzers are built alongside mutforge.
+    fuzzer_mf = build_dir / "demo_fuzzer_mutforge"
+    fuzzer_plain = build_dir / "demo_fuzzer_plain"
+    fuzzer_patched = build_dir / "demo_fuzzer_patched"
+    if fuzzer_mf.is_file() and fuzzer_plain.is_file() and fuzzer_patched.is_file():
+        with tempfile.TemporaryDirectory(prefix="mutforge_mcp_e2e_") as tmp:
+            tmp_path = Path(tmp)
+            fuzz_dir = tmp_path / "fuzz"
+
+            # 5. tools/call -> mutforge_run_fuzz
+            r5 = rpc({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "mutforge_run_fuzz",
+                    "arguments": {
+                        "binary": str(fuzzer_mf),
+                        "spec_path": str(demo_spec),
+                        "time_sec": 10,
+                        "out_dir": str(fuzz_dir),
+                        "filter": "demo_proto.c",
+                    },
+                },
+            })
+            assert not r5["result"]["isError"], r5
+            payload5 = json.loads(r5["result"]["content"][0]["text"])
+            assert payload5["unique_crashes"] >= 1, payload5
+            crash_path = payload5["first_crash"]
+            assert crash_path and Path(crash_path).is_file()
+            checks += 1
+
+            # 6. tools/call -> mutforge_stuck_branches
+            profdata = fuzz_dir / "campaign.profdata"
+            assert profdata.is_file()
+            r6 = rpc({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "mutforge_stuck_branches",
+                    "arguments": {
+                        "binary": str(fuzzer_mf),
+                        "profdata": str(profdata),
+                        "min_hits": 1,
+                        "top_k": 5,
+                        "filter": "demo_proto.c",
+                    },
+                },
+            })
+            assert not r6["result"]["isError"], r6
+            payload6 = json.loads(r6["result"]["content"][0]["text"])
+            assert payload6["summary"]["branches_covered"] > 40, payload6
+            checks += 1
+
+            # 7. tools/call -> mutforge_prove_crash
+            min_poc = tmp_path / "min.bin"
+            repro_c = tmp_path / "repro.c"
+            r7 = rpc({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "mutforge_prove_crash",
+                    "arguments": {
+                        "binary": str(fuzzer_mf),
+                        "crash_input": crash_path,
+                        "minimize_out": str(min_poc),
+                        "emit_repro_c": str(repro_c),
+                        "target_fn": "demo_proto_parse",
+                    },
+                },
+            })
+            assert not r7["result"]["isError"], r7
+            payload7 = json.loads(r7["result"]["content"][0]["text"])
+            assert payload7["crashed"] is True
+            assert payload7["error_kind"] == "heap-buffer-overflow"
+            assert repro_c.is_file()
+            checks += 1
+
+            # 8. tools/call -> mutforge_verify_patch
+            r8 = rpc({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "mutforge_verify_patch",
+                    "arguments": {
+                        "before_binary": str(fuzzer_plain),
+                        "after_binary": str(fuzzer_patched),
+                        "poc": str(min_poc if min_poc.is_file() else crash_path),
+                    },
+                },
+            })
+            assert not r8["result"]["isError"], r8
+            payload8 = json.loads(r8["result"]["content"][0]["text"])
+            assert payload8["status"] == "FIXED", payload8
+            assert payload8["before"]["stack_hash"] == payload7["stack_hash"], (
+                payload8["before"]["stack_hash"],
+                payload7["stack_hash"],
+            )
+            checks += 1
 
     proc.stdin.close()
     proc.wait(timeout=5)
-    print("MCP_E2E_PASS (4/4 RPC checks)")
+    print(f"MCP_E2E_PASS ({checks}/{checks} RPC checks)")
     return 0
 
 

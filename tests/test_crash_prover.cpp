@@ -79,7 +79,15 @@ MF_TEST(emit_c_reproducer_writes_bytes_and_entrypoint) {
     ss << ifs.rdbuf();
     const std::string code = ss.str();
     MF_EXPECT(code.find("0x4d, 0x46, 0x50, 0x31") != std::string::npos);
-    MF_EXPECT(code.find("demo_proto_parse(kPocBytes, 4)") != std::string::npos);
+    MF_EXPECT(code.find("(void)demo_proto_parse(kPocBytes, 4);") != std::string::npos);
+
+    bool threw = false;
+    try {
+        emit_c_reproducer(poc.string(), cfile.string(), "foo; system(\"id\")");
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    MF_EXPECT(threw);
     fs::remove_all(tmp_dir);
 }
 

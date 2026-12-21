@@ -61,8 +61,14 @@ struct ProtocolIR {
 [[nodiscard]] ProtocolIR extract_protocol_ir_from_ast(const Json& ast_json, const std::string& source_file,
                                                       const std::string& symbol_filter = "");
 
-// Invoke Clang AST JSON dump on `source_file` (with optional extra compiler flags) and extract ProtocolIR.
+// Load compiler include/define/std flags for `source_file` from a CMake/Bear compile_commands.json.
+[[nodiscard]] std::vector<std::string> load_compile_db_flags(const std::string& compile_db_path,
+                                                             const std::string& source_file);
+
+// Invoke Clang AST JSON dump on `source_file` (with optional extra compiler flags or compile_commands.json) and extract
+// ProtocolIR.
 [[nodiscard]] ProtocolIR extract_protocol_ir(const std::string& source_file, const std::string& symbol_filter = "",
-                                             const std::vector<std::string>& extra_clang_args = {});
+                                             const std::vector<std::string>& extra_clang_args = {},
+                                             const std::string& compile_db_path = "");
 
 } // namespace mutforge

@@ -58,4 +58,28 @@ MF_TEST(rejects_malformed_json) {
     MF_EXPECT(threw);
 }
 
+MF_TEST(uint64_max_roundtrip_and_bounds) {
+    auto j = Json::parse("{\"u64_max\": 18446744073709551615, \"neg\": -5}");
+    MF_EXPECT(j.at("u64_max").is_uint());
+    MF_EXPECT_EQ(j.at("u64_max").as_uint(), UINT64_MAX);
+    auto reparsed = Json::parse(j.dump());
+    MF_EXPECT_EQ(reparsed.at("u64_max").as_uint(), UINT64_MAX);
+
+    bool threw = false;
+    try {
+        (void)j.at("u64_max").as_int();
+    } catch (const JsonError&) {
+        threw = true;
+    }
+    MF_EXPECT(threw);
+
+    threw = false;
+    try {
+        (void)j.at("neg").as_uint();
+    } catch (const JsonError&) {
+        threw = true;
+    }
+    MF_EXPECT(threw);
+}
+
 int main() { return mutforge::test::run_all(); }
