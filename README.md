@@ -1,8 +1,17 @@
 # MutForge
 
+[![CI](https://github.com/ulinkcode/mutforge/actions/workflows/ci.yml/badge.svg)](https://github.com/ulinkcode/mutforge/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
+[![Dependencies: Zero](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)](CMakeLists.txt)
+
 **Native-speed C++20 structure-aware fuzzing and ASan crash-proving engine for C/C++ developers and AI agents.**
 
 Stop filing unverified static-analysis false positives. MutForge pairs a zero-dependency C++20 declarative structure-aware mutator (`LLVMFuzzerCustomMutator`), LLVM branch-frontier coverage slicing, and deterministic ASan/UBSan crash triage behind a single CLI and stdio MCP server.
+
+<p align="center">
+  <img src="docs/demo.svg" alt="MutForge CLI benchmark and ASan crash-proving demo" width="860" />
+</p>
 
 ---
 
@@ -13,12 +22,12 @@ Byte-level fuzzers (`libFuzzer`, `AFL++`) spend most of their budget failing pro
 MutForge separates **offline reasoning** (human or AI coding agent) from **native-speed execution**:
 
 ```text
-C/C++ Target ──▶ [proto-extract] ──▶ ProtocolIR (Clang JSON AST)
+C/C++ Target ──▶ [proto-extract] ──▶ ProtocolIR (Clang JSON AST + compile_commands.json)
                                             │
-                  Human / AI Agent ◀────────┘  (or MCP: mutforge_mcp.py)
+                  Human / AI Agent ◀────────┘  (or MCP: mcp/mutforge_mcp.py)
                          │ writes / refines declarative FrameSpec JSON
                          ▼
-   [mutator-rt: LLVMFuzzerCustomMutator / CrossOver] ──▶ ~100k exec/s, 0 LLM calls in loop
+   [mutator-rt: LLVMFuzzerCustomMutator / CrossOver] ──▶ 60k–100k+ exec/s, 0 LLM calls in loop
            │                                       │
            ▼                                       ▼
     [cov-frontier]                          [crash-prover]
@@ -29,15 +38,29 @@ C/C++ Target ──▶ [proto-extract] ──▶ ProtocolIR (Clang JSON AST)
 
 Core components:
 
-1. **`proto-extract`** — Extracts compact `ProtocolIR` (target signatures, buffer-entry heuristics, structs, enums) from C/C++ source via Clang's JSON AST (`clang -Xclang -ast-dump=json`).
-2. **`mutator-rt`** — Loads a declarative JSON **FrameSpec** (magic bytes, integers/enums, length-bound payloads, `tlv_list`, `length_of`, `checksum` with `crc32_ieee`/`sum16`/`inet_csum16`/`xor8`) and drives `LLVMFuzzerCustomMutator` + `LLVMFuzzerCustomCrossOver` in native C++20, auto-repairing lengths and checksums on every mutation.
+1. **`proto-extract`** — Extracts compact `ProtocolIR` (target signatures, buffer-entry heuristics, structs, enums) from C/C++ source via Clang's JSON AST (`clang -Xclang -ast-dump=json`) with streaming `CompoundStmt` stripping (handles multi-thousand-line C files without blowing RAM) and `--compile-db` (`compile_commands.json`) support.
+2. **`mutator-rt`** — Loads a declarative JSON **FrameSpec** (`const_bytes`, `uint`/`u8..u64`, `bytes`, `length_of`, `checksum` with `crc32_ieee`/`sum16`/`inet_csum16`/`xor8`, `tlv_list`) and drives `LLVMFuzzerCustomMutator` + `LLVMFuzzerCustomCrossOver` in native C++20, auto-repairing lengths and checksums on every mutation.
 3. **`cov-frontier`** — Parses `llvm-cov export` branch data to rank **stuck frontier branches** (high hit count on one side, zero on the other) with exact source snippets.
-4. **`crash-prover`** — Runs ASan/UBSan verification, normalizes stack frames into a deterministic cross-binary crash hash, minimizes crashing inputs (`-minimize_crash=1`), emits standalone single-file C reproducers (targeting `LLVMFuzzerTestOneInput` or any C parser entry via `--target-fn`), and verifies fixes (`verify-patch`: `FIXED` / `STILL_CRASHES` / `NO_REPRO`).
+4. **`crash-prover`** — Runs ASan/UBSan verification, normalizes stack frames into a deterministic cross-binary crash hash, minimizes crashing inputs (`-minimize_crash=1`), emits standalone single-file C reproducers (`--target-fn`), and verifies fixes (`verify-patch`: `FIXED` / `STILL_CRASHES` / `NO_REPRO`).
 5. **`mutforge-mcp`** — Zero-dependency stdio MCP server exposing all 6 workflow primitives directly to Claude Code, Cursor, Codex, or Antigravity with zero extra API keys.
 
 ---
 
-## Benchmark: Plain LibFuzzer vs MutForge (`demo_proto`)
+## Benchmarks
+
+### 1. Real-World OSS C Target: `randy408/libspng v0.7.4` (Unmodified, 30s, Zero Seeds)
+
+Unmodified [`libspng v0.7.4`](https://github.com/randy408/libspng) (`spng.c`, 4,390 lines of C) with strict PNG chunk CRC32 verification enabled (`SPNG_CRC_ERROR`), zero initial seed corpus, and **0 lines of custom C++ mutator code** — driven purely by the 20-line declarative [`examples/png.spec.json`](examples/png.spec.json):
+
+| Engine | Elapsed (s) | Execs | Branch Coverage (`spng.c`) | Line Coverage (`spng.c`) |
+| :--- | ---: | ---: | ---: | ---: |
+| Plain LibFuzzer | 31.0 | 9,035,651 | 227 / 3,164 (7.2%) | 385 / 4,390 (8.8%) |
+| **MutForge** (`png.spec.json`) | **31.0** | **1,946,786** | **755 / 3,164 (23.9%)** | **1,220 / 4,390 (27.8%)** |
+
+- **3.3× branch coverage** and **3.2× line coverage** in 30 seconds at **~63k exec/s** (0 LLM calls in loop).
+- Reproduce locally in one command: `./benchmarks/libspng/run_bench.sh ./build 30`.
+
+### 2. Built-In Stateful Protocol Target: `targets/demo_proto` (15s)
 
 `targets/demo_proto` is a binary protocol parser with a 4-byte magic header (`MFP1`), exact big-endian payload length, IEEE CRC32 verification, and a stateful TLV sequence (`AUTH` → `ROUTE_ENTRY` → `DIAG_CMD`) guarding a heap-buffer-overflow.
 
@@ -49,7 +72,7 @@ Measured on Linux x86_64 (Clang 14, `-fsanitize=fuzzer,address,undefined -fprofi
 | **MutForge** | **2.6** | **269,049** | **65/74 (87.8%)** | **95/105 (90.5%)** | **1** |
 
 - Plain LibFuzzer executes 15.3M times and stalls behind the framing/CRC32/message-dispatch gates (`36.5%` branch coverage, `0` crashes).
-- MutForge preserves valid framing, lengths, TLV structure, and IEEE CRC32 at ~103k exec/s (0 LLM calls in the loop), reaching `87.8%` branch coverage and proving the heap-buffer-overflow in **2.6 seconds** (consistent 0.9–2.6s across repeated runs).
+- MutForge maintains valid framing, lengths, TLV structure, and IEEE CRC32 at ~103k exec/s, reaching `87.8%` branch coverage and proving the heap-buffer-overflow in **2.6 seconds** (consistent 0.9–2.6s across runs).
 
 ---
 
@@ -65,10 +88,12 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
+*(Building `mutforge` and `mutforge_fuzzer_rt` without demo fuzzers also works cleanly with GCC 11+ via `-DMUTFORGE_BUILD_DEMO_FUZZERS=OFF`, and supports `cmake --install build --prefix /usr/local`.)*
+
 ### Run the 60-Second End-to-End Demo
 
 ```bash
-# 1. Extract Protocol IR from C source
+# 1. Extract Protocol IR from C/C++ source (optionally pass --compile-db build/compile_commands.json)
 ./build/mutforge extract targets/demo_proto/demo_proto.c --symbol demo_proto_parse
 
 # 2. Validate declarative FrameSpec (round-trip + CRC invariants)
@@ -108,10 +133,12 @@ clang -DDEMO_PROTO_FIXED=1 -fsanitize=address,undefined -g targets/demo_proto/de
 
 Ready-to-validate declarative specs are included under [`examples/`](examples/):
 
+- [`examples/png.spec.json`](examples/png.spec.json) — PNG (`IHDR` + ancillary chunk + `IDAT` + `IEND`) with per-chunk IEEE CRC32 (used in the `libspng` benchmark above).
 - [`examples/someip.spec.json`](examples/someip.spec.json) — AUTOSAR SOME/IP header with multi-field `length_of`, protocol version constant, and message/return-code enums.
 - [`examples/doip.spec.json`](examples/doip.spec.json) — ISO 13400 DoIP framing (`0x02FD` version pair, payload type enum, `length_field`-bound payload).
 
 ```bash
+./build/mutforge validate examples/png.spec.json
 ./build/mutforge validate examples/someip.spec.json
 ./build/mutforge validate examples/doip.spec.json
 ```
@@ -152,7 +179,7 @@ MUTFORGE_SPEC=path/to/protocol.spec.json ./my_fuzzer corpus/
 }
 ```
 
-Exposed tools:
+Exposed tools (all 6 verified end-to-end in [`tests/test_mcp.py`](tests/test_mcp.py)):
 - `mutforge_extract_ir`
 - `mutforge_validate_spec`
 - `mutforge_run_fuzz`
@@ -164,9 +191,9 @@ Exposed tools:
 
 ## Roadmap
 
-- **v0.1** (current): C++20 `mutator-rt`, `proto-extract`, `cov-frontier`, `crash-prover`, `mutforge-mcp`, `demo_proto` benchmark, CI.
-- **v0.2**: Multi-frame stateful sequence specs, real-world OSS benchmarks (`can-utils`, `libcoap`, `vsomeip`), AFL++ custom mutator bridge (`afl_custom_fuzz`).
-- **v0.3**: Automotive/IoT protocol spec presets (SOME/IP, DoIP, UDS, CAN-ISOTP) and CVE trophy case.
+- **v0.1** (current): C++20 `mutator-rt`, `proto-extract` (with `compile_commands.json` + streaming AST filter), `cov-frontier`, `crash-prover`, `mutforge-mcp`, `demo_proto` & `libspng` benchmarks, CI.
+- **v0.2**: Multi-frame stateful sequence specs, AFL++ custom mutator bridge (`afl_custom_fuzz`), additional real-world OSS benchmarks (`libcoap`, `vsomeip`).
+- **v0.3**: Expanded automotive/IoT protocol preset library (UDS, CAN-ISOTP, MQTT) and public vulnerability trophy case.
 
 ## License
 

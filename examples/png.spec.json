@@ -1,0 +1,26 @@
+{
+  "name": "png_ihdr_idat_iend",
+  "max_frame_size": 2048,
+  "fields": [
+    { "name": "png_sig", "type": "const_bytes", "hex": "89504e470d0a1a0a" },
+    { "name": "ihdr_len", "type": "const_bytes", "hex": "0000000d" },
+    { "name": "ihdr_type", "type": "const_bytes", "ascii": "IHDR" },
+    { "name": "width", "type": "u32", "endian": "be", "min": 1, "max": 64 },
+    { "name": "height", "type": "u32", "endian": "be", "min": 1, "max": 64 },
+    { "name": "bit_depth", "type": "u8", "enum": [1, 2, 4, 8, 16] },
+    { "name": "color_type", "type": "u8", "enum": [0, 2, 3, 4, 6] },
+    { "name": "compression", "type": "u8", "min": 0, "max": 0 },
+    { "name": "filter_method", "type": "u8", "min": 0, "max": 0 },
+    { "name": "interlace", "type": "u8", "enum": [0, 1] },
+    { "name": "ihdr_crc", "type": "checksum", "algo": "crc32_ieee", "endian": "be", "from": "ihdr_type", "to": "interlace" },
+    { "name": "anc_len", "type": "length_of", "width": 4, "endian": "be", "target": "anc_data" },
+    { "name": "anc_type", "type": "u32", "endian": "be", "enum": [1347179589, 1951551059, 1732332865, 1883789683, 1933723988, 1767135348] },
+    { "name": "anc_data", "type": "bytes", "length_field": "anc_len", "min_len": 0, "max_len": 64 },
+    { "name": "anc_crc", "type": "checksum", "algo": "crc32_ieee", "endian": "be", "from": "anc_type", "to": "anc_data" },
+    { "name": "idat_len", "type": "length_of", "width": 4, "endian": "be", "target": "idat_data" },
+    { "name": "idat_type", "type": "const_bytes", "ascii": "IDAT" },
+    { "name": "idat_data", "type": "bytes", "length_field": "idat_len", "min_len": 2, "max_len": 256 },
+    { "name": "idat_crc", "type": "checksum", "algo": "crc32_ieee", "endian": "be", "from": "idat_type", "to": "idat_data" },
+    { "name": "iend_chunk", "type": "const_bytes", "hex": "0000000049454e44ae426082" }
+  ]
+}

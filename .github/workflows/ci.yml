@@ -37,6 +37,7 @@ jobs:
           setarch x86_64 -R ./build/mutforge validate targets/demo_proto/demo_proto.spec.json
           setarch x86_64 -R ./build/mutforge validate examples/someip.spec.json
           setarch x86_64 -R ./build/mutforge validate examples/doip.spec.json
+          setarch x86_64 -R ./build/mutforge validate examples/png.spec.json
 
       - name: Run MCP server end-to-end test
         run: setarch x86_64 -R python3 tests/test_mcp.py build/mutforge

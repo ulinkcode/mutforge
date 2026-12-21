@@ -88,6 +88,7 @@ Zero-dependency Python stdlib stdio JSON-RPC MCP wrapper (`mcp/mutforge_mcp.py`)
 - Built with CMake + C++20 + Clang (Linux x86_64 / WSL2, zero external dependencies, CI via GitHub Actions) — **Done**
 - Self-contained C++20 unit tests (`ctest`) under ASan+UBSan and Release builds — **Done**
 - Built-in synthetic benchmark target (`targets/demo_proto`) with magic + length + CRC32 + stateful TLV + deep heap-buffer-overflow — **Done**
-- Declarative automotive protocol presets (`examples/someip.spec.json`, `examples/doip.spec.json`) — **Done**
+- Declarative protocol presets (`examples/someip.spec.json`, `examples/doip.spec.json`, `examples/png.spec.json`) — **Done**
 - Zero-dependency stdio MCP server + full 6-tool end-to-end test — **Done**
-- Real-world OSS C target benchmarks (`libcoap`, `can-utils`, `vsomeip`) — **Tracked for v0.2**
+- Real-world OSS C target benchmark (`randy408/libspng v0.7.4`, 3.3x branch coverage in 30s) — **Done**
+- Additional OSS targets (`libcoap`, `vsomeip`) & AFL++ bridge — **Tracked for v0.2**
