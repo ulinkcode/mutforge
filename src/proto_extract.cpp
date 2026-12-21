@@ -1,0 +1,297 @@
+#include <mutforge/process.hpp>
+#include <mutforge/proto_extract.hpp>
+
+#include <filesystem>
+#include <stdexcept>
+
+namespace mutforge {
+
+namespace {
+
+std::string get_string_or(const Json& obj, std::string_view key, std::string_view def = "") {
+    if (const auto* v = obj.find(key); v && v->is_string()) {
+        return v->as_string();
+    }
+    return std::string(def);
+}
+
+uint64_t get_uint_or(const Json& obj, std::string_view key, uint64_t def = 0) {
+    if (const auto* v = obj.find(key); v && v->is_int() && v->as_int() >= 0) {
+        return static_cast<uint64_t>(v->as_int());
+    }
+    return def;
+}
+
+bool is_pointer_type(std::string_view ty) noexcept { return ty.find('*') != std::string_view::npos; }
+
+bool is_size_type(std::string_view ty) noexcept {
+    return ty.find("size_t") != std::string_view::npos || ty.find("uint") != std::string_view::npos ||
+           ty.find("int") != std::string_view::npos || ty.find("unsigned") != std::string_view::npos ||
+           ty.find("long") != std::string_view::npos;
+}
+
+bool matches_source_scope(const std::string& current_file, const std::string& target_file) {
+    if (current_file.empty())
+        return false;
+    if (current_file.find("/usr/") == 0 || current_file.find("/lib/") == 0) {
+        return false;
+    }
+    namespace fs = std::filesystem;
+    const auto target_dir = fs::path(target_file).parent_path().string();
+    if (current_file == target_file)
+        return true;
+    if (!target_dir.empty() && current_file.find(target_dir) == 0)
+        return true;
+    return fs::path(current_file).filename() == fs::path(target_file).filename();
+}
+
+std::string extract_const_expr_value(const Json& node) {
+    if (const auto* v = node.find("value")) {
+        if (v->is_string())
+            return v->as_string();
+        if (v->is_int())
+            return std::to_string(v->as_int());
+    }
+    if (const auto* inner = node.find("inner"); inner && inner->is_array()) {
+        for (const auto& child : inner->as_array()) {
+            auto r = extract_const_expr_value(child);
+            if (!r.empty())
+                return r;
+        }
+    }
+    return "";
+}
+
+bool has_compound_body(const Json& node) {
+    if (const auto* inner = node.find("inner"); inner && inner->is_array()) {
+        for (const auto& child : inner->as_array()) {
+            if (get_string_or(child, "kind") == "CompoundStmt") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void walk_ast(const Json& node, const std::string& target_file, const std::string& symbol_filter,
+              std::string& current_file, ProtocolIR& ir) {
+    if (!node.is_object())
+        return;
+
+    if (const auto* loc = node.find("loc"); loc && loc->is_object()) {
+        if (const auto* f = loc->find("file"); f && f->is_string()) {
+            current_file = f->as_string();
+        }
+    }
+
+    const std::string kind = get_string_or(node, "kind");
+    const bool in_scope = matches_source_scope(current_file, target_file);
+
+    if (in_scope && kind == "FunctionDecl") {
+        const std::string name = get_string_or(node, "name");
+        if (!name.empty() && (symbol_filter.empty() || name == symbol_filter)) {
+            FunctionIR fn;
+            fn.name = name;
+            fn.file = current_file;
+            if (const auto* loc = node.find("loc"); loc && loc->is_object()) {
+                fn.line = get_uint_or(*loc, "line");
+            }
+            if (const auto* ty = node.find("type"); ty && ty->is_object()) {
+                fn.signature = get_string_or(*ty, "qualType");
+            }
+            if (const auto* inner = node.find("inner"); inner && inner->is_array()) {
+                for (const auto& child : inner->as_array()) {
+                    if (get_string_or(child, "kind") == "ParmVarDecl") {
+                        ParamIR p;
+                        p.name = get_string_or(child, "name");
+                        if (const auto* pty = child.find("type"); pty && pty->is_object()) {
+                            p.type = get_string_or(*pty, "qualType");
+                            p.desugared_type = get_string_or(*pty, "desugaredQualType", p.type);
+                        }
+                        fn.params.push_back(std::move(p));
+                    }
+                }
+            }
+            for (size_t i = 0; i + 1 < fn.params.size(); ++i) {
+                if (is_pointer_type(fn.params[i].desugared_type) && is_size_type(fn.params[i + 1].desugared_type)) {
+                    fn.looks_like_buffer_entry = true;
+                    break;
+                }
+            }
+            const bool is_def = has_compound_body(node);
+            bool merged = false;
+            for (auto& existing : ir.functions) {
+                if (existing.name == fn.name && existing.signature == fn.signature) {
+                    if (is_def) {
+                        existing = std::move(fn);
+                    }
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
+                ir.functions.push_back(std::move(fn));
+            }
+        }
+        return; // don't recurse into function body statements
+    }
+
+    if (in_scope && (kind == "RecordDecl" || kind == "CXXRecordDecl")) {
+        const bool complete = node.contains("completeDefinition") && node.at("completeDefinition").as_bool();
+        const std::string name = get_string_or(node, "name");
+        if (complete && !name.empty()) {
+            StructIR st;
+            st.name = name;
+            st.tag = get_string_or(node, "tagUsed", "struct");
+            st.file = current_file;
+            if (const auto* loc = node.find("loc"); loc && loc->is_object()) {
+                st.line = get_uint_or(*loc, "line");
+            }
+            if (const auto* inner = node.find("inner"); inner && inner->is_array()) {
+                for (const auto& child : inner->as_array()) {
+                    if (get_string_or(child, "kind") == "FieldDecl") {
+                        FieldIR fld;
+                        fld.name = get_string_or(child, "name");
+                        if (const auto* fty = child.find("type"); fty && fty->is_object()) {
+                            fld.type = get_string_or(*fty, "qualType");
+                            fld.desugared_type = get_string_or(*fty, "desugaredQualType", fld.type);
+                        }
+                        st.fields.push_back(std::move(fld));
+                    }
+                }
+            }
+            ir.structs.push_back(std::move(st));
+        }
+    }
+
+    if (in_scope && kind == "EnumDecl") {
+        EnumIR en;
+        en.name = get_string_or(node, "name", "(anonymous)");
+        en.file = current_file;
+        if (const auto* loc = node.find("loc"); loc && loc->is_object()) {
+            en.line = get_uint_or(*loc, "line");
+        }
+        if (const auto* inner = node.find("inner"); inner && inner->is_array()) {
+            int64_t next_auto = 0;
+            for (const auto& child : inner->as_array()) {
+                if (get_string_or(child, "kind") == "EnumConstantDecl") {
+                    EnumConstIR ec;
+                    ec.name = get_string_or(child, "name");
+                    ec.value = extract_const_expr_value(child);
+                    if (ec.value.empty()) {
+                        ec.value = std::to_string(next_auto);
+                    } else {
+                        try {
+                            next_auto = std::stoll(ec.value);
+                        } catch (...) {
+                        }
+                    }
+                    ++next_auto;
+                    en.constants.push_back(std::move(ec));
+                }
+            }
+        }
+        if (!en.constants.empty()) {
+            ir.enums.push_back(std::move(en));
+        }
+    }
+
+    if (const auto* inner = node.find("inner"); inner && inner->is_array()) {
+        for (const auto& child : inner->as_array()) {
+            walk_ast(child, target_file, symbol_filter, current_file, ir);
+        }
+    }
+}
+
+} // namespace
+
+Json ProtocolIR::to_json() const {
+    Json root = Json::object();
+    root["source_file"] = source_file;
+
+    Json fns = Json::array();
+    for (const auto& fn : functions) {
+        Json o = Json::object();
+        o["name"] = fn.name;
+        o["signature"] = fn.signature;
+        o["file"] = fn.file;
+        o["line"] = fn.line;
+        o["buffer_entry_heuristic"] = fn.looks_like_buffer_entry;
+        Json parr = Json::array();
+        for (const auto& p : fn.params) {
+            Json po = Json::object();
+            po["name"] = p.name;
+            po["type"] = p.type;
+            po["desugared_type"] = p.desugared_type;
+            parr.as_array().push_back(std::move(po));
+        }
+        o["params"] = std::move(parr);
+        fns.as_array().push_back(std::move(o));
+    }
+    root["functions"] = std::move(fns);
+
+    Json sts = Json::array();
+    for (const auto& st : structs) {
+        Json o = Json::object();
+        o["name"] = st.name;
+        o["tag"] = st.tag;
+        o["file"] = st.file;
+        o["line"] = st.line;
+        Json farr = Json::array();
+        for (const auto& f : st.fields) {
+            Json fo = Json::object();
+            fo["name"] = f.name;
+            fo["type"] = f.type;
+            fo["desugared_type"] = f.desugared_type;
+            farr.as_array().push_back(std::move(fo));
+        }
+        o["fields"] = std::move(farr);
+        sts.as_array().push_back(std::move(o));
+    }
+    root["structs"] = std::move(sts);
+
+    Json ens = Json::array();
+    for (const auto& en : enums) {
+        Json o = Json::object();
+        o["name"] = en.name;
+        o["file"] = en.file;
+        o["line"] = en.line;
+        Json carr = Json::array();
+        for (const auto& c : en.constants) {
+            Json co = Json::object();
+            co["name"] = c.name;
+            co["value"] = c.value;
+            carr.as_array().push_back(std::move(co));
+        }
+        o["constants"] = std::move(carr);
+        ens.as_array().push_back(std::move(o));
+    }
+    root["enums"] = std::move(ens);
+    return root;
+}
+
+ProtocolIR extract_protocol_ir_from_ast(const Json& ast_json, const std::string& source_file,
+                                        const std::string& symbol_filter) {
+    ProtocolIR ir;
+    ir.source_file = source_file;
+    std::string current_file;
+    walk_ast(ast_json, source_file, symbol_filter, current_file, ir);
+    return ir;
+}
+
+ProtocolIR extract_protocol_ir(const std::string& source_file, const std::string& symbol_filter,
+                               const std::vector<std::string>& extra_clang_args) {
+    std::vector<std::string> argv = {"clang", "-Xclang", "-ast-dump=json", "-fsyntax-only"};
+    for (const auto& a : extra_clang_args) {
+        argv.push_back(a);
+    }
+    argv.push_back(source_file);
+
+    auto proc = run_process(argv, {}, 30, false);
+    if (proc.exit_code != 0) {
+        throw std::runtime_error("clang AST dump failed with exit code " + std::to_string(proc.exit_code));
+    }
+    return extract_protocol_ir_from_ast(Json::parse(proc.output), source_file, symbol_filter);
+}
+
+} // namespace mutforge
