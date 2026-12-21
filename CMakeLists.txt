@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(mutforge VERSION 0.1.0 LANGUAGES C CXX)
+project(mutforge VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,8 +7,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(MUTFORGE_BUILD_TESTS "Build MutForge unit tests" ON)
-option(MUTFORGE_BUILD_DEMO_FUZZERS "Build demo_proto LibFuzzer benchmark targets (requires Clang)" ON)
+option(MUTFORGE_BUILD_DEMO_FUZZERS "Build LibFuzzer demo & self-fuzz targets (requires Clang)" ON)
 option(MUTFORGE_ENABLE_SANITIZERS "Build core & tests with ASan+UBSan" OFF)
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 add_library(mutforge_core STATIC
     src/json.cpp
@@ -20,7 +23,10 @@ add_library(mutforge_core STATIC
     src/crash_prover.cpp
     src/proto_extract.cpp
 )
-target_include_directories(mutforge_core PUBLIC include)
+target_include_directories(mutforge_core PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
 target_compile_options(mutforge_core PRIVATE -Wall -Wextra -Wpedantic)
 
 if(MUTFORGE_ENABLE_SANITIZERS)
@@ -32,7 +38,7 @@ add_executable(mutforge src/main.cpp)
 target_link_libraries(mutforge PRIVATE mutforge_core)
 target_compile_options(mutforge PRIVATE -Wall -Wextra -Wpedantic)
 
-# Runtime static library linked into LibFuzzer targets to activate declarative structure-aware mutation.
+# Static runtime linked into LibFuzzer targets to activate declarative structure-aware mutation.
 add_library(mutforge_fuzzer_rt STATIC
     src/fuzzer_bridge.cpp
     src/json.cpp
@@ -40,13 +46,33 @@ add_library(mutforge_fuzzer_rt STATIC
     src/frame_spec.cpp
     src/mutator.cpp
 )
-target_include_directories(mutforge_fuzzer_rt PUBLIC include)
+add_library(mutforge::fuzzer_rt ALIAS mutforge_fuzzer_rt)
+set_target_properties(mutforge_fuzzer_rt PROPERTIES EXPORT_NAME fuzzer_rt)
+target_include_directories(mutforge_fuzzer_rt PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_compile_features(mutforge_fuzzer_rt PUBLIC cxx_std_20)
 target_compile_options(mutforge_fuzzer_rt PRIVATE -Wall -Wextra -Wpedantic -O2)
 if(APPLE)
     target_link_options(mutforge_fuzzer_rt INTERFACE -Wl,-u,_LLVMFuzzerCustomMutator -Wl,-u,_LLVMFuzzerCustomCrossOver)
 else()
     target_link_options(mutforge_fuzzer_rt INTERFACE -Wl,-u,LLVMFuzzerCustomMutator -Wl,-u,LLVMFuzzerCustomCrossOver)
 endif()
+
+# AFL++ custom mutator shared library (libmutforge_afl.so / .dylib).
+add_library(mutforge_afl SHARED
+    src/afl_bridge.cpp
+    src/json.cpp
+    src/checksum.cpp
+    src/frame_spec.cpp
+    src/mutator.cpp
+)
+target_include_directories(mutforge_afl PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_compile_options(mutforge_afl PRIVATE -Wall -Wextra -Wpedantic -O2)
 
 if(MUTFORGE_BUILD_DEMO_FUZZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set(DEMO_FUZZ_FLAGS -fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping -g -O1)
@@ -64,7 +90,7 @@ if(MUTFORGE_BUILD_DEMO_FUZZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     )
     target_compile_options(demo_fuzzer_mutforge PRIVATE ${DEMO_FUZZ_FLAGS})
     target_link_options(demo_fuzzer_mutforge PRIVATE ${DEMO_FUZZ_FLAGS})
-    target_link_libraries(demo_fuzzer_mutforge PRIVATE mutforge_fuzzer_rt)
+    target_link_libraries(demo_fuzzer_mutforge PRIVATE mutforge::fuzzer_rt)
 
     add_executable(demo_fuzzer_patched
         targets/demo_proto/demo_proto.c
@@ -73,6 +99,17 @@ if(MUTFORGE_BUILD_DEMO_FUZZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_definitions(demo_fuzzer_patched PRIVATE DEMO_PROTO_FIXED=1)
     target_compile_options(demo_fuzzer_patched PRIVATE ${DEMO_FUZZ_FLAGS})
     target_link_options(demo_fuzzer_patched PRIVATE ${DEMO_FUZZ_FLAGS})
+
+    # Dogfooding self-fuzzer for MutForge's own JSON and FrameSpec parsers.
+    add_executable(fuzz_mutforge_parsers
+        tests/fuzz_parsers.cpp
+        src/json.cpp
+        src/checksum.cpp
+        src/frame_spec.cpp
+    )
+    target_include_directories(fuzz_mutforge_parsers PRIVATE include)
+    target_compile_options(fuzz_mutforge_parsers PRIVATE -Wall -Wextra -Wpedantic -fsanitize=fuzzer,address,undefined -g -O1)
+    target_link_options(fuzz_mutforge_parsers PRIVATE -fsanitize=fuzzer,address,undefined)
 endif()
 
 if(MUTFORGE_BUILD_TESTS)
@@ -84,11 +121,41 @@ if(MUTFORGE_BUILD_TESTS)
         target_compile_definitions(${t} PRIVATE MUTFORGE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
         add_test(NAME ${t} COMMAND ${t})
     endforeach()
+
+    add_executable(test_afl_bridge tests/test_afl_bridge.cpp)
+    target_link_libraries(test_afl_bridge PRIVATE mutforge_core ${CMAKE_DL_LIBS})
+    target_compile_options(test_afl_bridge PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_definitions(test_afl_bridge PRIVATE
+        MUTFORGE_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        MUTFORGE_AFL_LIB_PATH="$<TARGET_FILE:mutforge_afl>"
+    )
+    add_test(NAME test_afl_bridge COMMAND test_afl_bridge)
 endif()
 
-include(GNUInstallDirs)
-install(TARGETS mutforge mutforge_fuzzer_rt
+install(TARGETS mutforge mutforge_fuzzer_rt mutforge_afl
+    EXPORT mutforgeTargets
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(DIRECTORY include/mutforge DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT mutforgeTargets
+    FILE mutforgeTargets.cmake
+    NAMESPACE mutforge::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/mutforge
+)
+configure_package_config_file(
+    cmake/mutforgeConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/mutforgeConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/mutforge
+)
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/mutforgeConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/mutforgeConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/mutforgeConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/mutforge
+)

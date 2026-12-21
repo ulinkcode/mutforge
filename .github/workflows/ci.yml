@@ -13,14 +13,14 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Clang, LLVM, Ninja
         run: |
           sudo apt-get update
           sudo apt-get install -y clang llvm ninja-build cmake python3
 
-      - name: Configure and build (Clang + ASan/UBSan + Demo Fuzzers)
+      - name: Configure and build (Clang + ASan/UBSan + Demo & Self Fuzzers)
         run: |
           CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -31,13 +31,15 @@ jobs:
       - name: Run C++20 unit tests
         run: setarch x86_64 -R ctest --test-dir build --output-on-failure
 
-      - name: Validate declarative FrameSpecs and MCP script syntax
+      - name: Validate FrameSpecs and Python syntax
         run: |
           python3 -m py_compile mcp/mutforge_mcp.py tests/test_mcp.py
-          setarch x86_64 -R ./build/mutforge validate targets/demo_proto/demo_proto.spec.json
-          setarch x86_64 -R ./build/mutforge validate examples/someip.spec.json
-          setarch x86_64 -R ./build/mutforge validate examples/doip.spec.json
-          setarch x86_64 -R ./build/mutforge validate examples/png.spec.json
+          for sp in targets/demo_proto/demo_proto.spec.json examples/someip.spec.json examples/doip.spec.json examples/png.spec.json examples/coap.spec.json; do
+            setarch x86_64 -R ./build/mutforge validate "$sp"
+          done
+
+      - name: Self-fuzz MutForge JSON and FrameSpec parsers (3s smoke)
+        run: setarch x86_64 -R ./build/fuzz_mutforge_parsers -max_total_time=3 -max_len=512
 
       - name: Run MCP server end-to-end test
         run: setarch x86_64 -R python3 tests/test_mcp.py build/mutforge
@@ -57,8 +59,53 @@ jobs:
             --binary ./build/demo_fuzzer_mutforge \
             --crash "$CRASH" \
             --minimize /tmp/mf_ci_bench/min.bin \
-            --emit-repro /tmp/mf_ci_bench/repro.c
+            --emit-repro /tmp/mf_ci_bench/repro.c \
+            --target-fn demo_proto_parse
           setarch x86_64 -R ./build/mutforge verify-patch \
             --before ./build/demo_fuzzer_plain \
             --after ./build/demo_fuzzer_patched \
             --poc /tmp/mf_ci_bench/min.bin
+
+  gcc-release-install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install GCC, Clang (for proto-extract test), Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ clang ninja-build cmake
+
+      - name: Build, test, and install (GCC Release)
+        run: |
+          CC=gcc CXX=g++ cmake -S . -B build-gcc -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMUTFORGE_BUILD_DEMO_FUZZERS=OFF
+          cmake --build build-gcc -j"$(nproc)"
+          ctest --test-dir build-gcc --output-on-failure
+          cmake --install build-gcc --prefix /tmp/mf_install
+
+      - name: Verify downstream find_package(mutforge) consumer
+        run: |
+          mkdir -p /tmp/mf_consumer
+          cat > /tmp/mf_consumer/CMakeLists.txt << 'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(consumer LANGUAGES CXX)
+          find_package(mutforge REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE mutforge::fuzzer_rt)
+          EOF
+          cat > /tmp/mf_consumer/main.cpp << 'EOF'
+          #include <mutforge/mutator.hpp>
+          extern "C" size_t LLVMFuzzerMutate(uint8_t*, size_t, size_t) { return 0; }
+          int main() {
+              auto spec = mutforge::FrameSpec::from_json(mutforge::Json::parse(
+                  "{\"name\":\"t\",\"fields\":[{\"name\":\"a\",\"type\":\"u8\"}]}"));
+              mutforge::StructureMutator mut(spec);
+              return mut.generate_bytes(1, 16).size() == 1 ? 0 : 1;
+          }
+          EOF
+          CC=gcc CXX=g++ cmake -S /tmp/mf_consumer -B /tmp/mf_consumer/build -G Ninja \
+            -DCMAKE_PREFIX_PATH=/tmp/mf_install
+          cmake --build /tmp/mf_consumer/build
+          /tmp/mf_consumer/build/consumer
