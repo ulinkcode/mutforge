@@ -267,4 +267,95 @@ MF_TEST(shared_const_mutator_is_thread_safe) {
     MF_EXPECT(ok2);
 }
 
+MF_TEST(v2_dns_mqtt_modbus_tcp_mutate_crossover_and_repair) {
+    MutatorConfig cfg;
+    cfg.bad_length_percent = 0;
+    cfg.bad_checksum_percent = 0;
+    cfg.raw_fallback_percent = 0;
+
+    for (const char* name : {"dns.spec.json", "mqtt.spec.json", "modbus_tcp.spec.json"}) {
+        auto spec = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/examples/" + name);
+        StructureMutator mut(spec, cfg);
+        std::vector<uint8_t> buf(spec.max_frame_size, 0);
+        std::vector<uint8_t> other = mut.generate_bytes(99, spec.max_frame_size);
+        std::vector<uint8_t> child(spec.max_frame_size, 0);
+        size_t sz = 0;
+        for (uint32_t seed = 1; seed <= 80; ++seed) {
+            sz = mut.mutate(buf.data(), sz, buf.size(), seed);
+            MF_EXPECT(sz > 0 && sz <= buf.size());
+            std::string reason;
+            if (!validate_sample_strict(spec, {buf.data(), sz}, &reason)) {
+                // Non-enum exploration (20% chance when strict_valid=false) may emit out-of-enum values;
+                // structural framing, lengths, counts, and checksums must still parse cleanly!
+                if (reason.find("not in allowed enum") == std::string::npos) {
+                    std::fprintf(stderr, "spec=%s seed=%u failed: %s\n", name, seed, reason.c_str());
+                    MF_EXPECT(false);
+                }
+            }
+            if (seed % 5 == 0) {
+                const size_t csz = mut.crossover({buf.data(), sz}, other, child.data(), child.size(), seed + 1000);
+                if (csz > 0) {
+                    if (!validate_sample_strict(spec, {child.data(), csz}, &reason)) {
+                        if (reason.find("not in allowed enum") == std::string::npos) {
+                            std::fprintf(stderr, "spec=%s crossover seed=%u failed: %s\n", name, seed, reason.c_str());
+                            MF_EXPECT(false);
+                        }
+                    }
+                    other.assign(child.data(), child.data() + csz);
+                }
+            }
+        }
+    }
+
+    // Verify fast StructureMutator::repair restores corrupted demo_proto CRC32 + length_of.
+    auto demo_spec = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/targets/demo_proto/demo_proto.spec.json");
+    StructureMutator demo_mut(demo_spec, cfg);
+    auto sample = demo_mut.generate_bytes(42, demo_spec.max_frame_size);
+    auto broken = sample;
+    broken.back() ^= 0xFFU;
+    MF_EXPECT(!validate_sample_strict(demo_spec, broken));
+    std::vector<uint8_t> repaired;
+    MF_EXPECT(demo_mut.repair(broken, repaired));
+    MF_EXPECT(validate_sample_strict(demo_spec, repaired));
+}
+
+MF_TEST(dict_loader_parses_escapes_and_mutator_injects_tokens) {
+    const std::string dict_path = "/tmp/mutforge_test_dict.dict";
+    {
+        FILE* fp = std::fopen(dict_path.c_str(), "w");
+        MF_EXPECT(fp != nullptr);
+        std::fputs("# comment line\n\nmagic=\"\\xde\\xad\\xbe\\xef\"\n\"HELLO\"\n", fp);
+        std::fclose(fp);
+    }
+    auto tokens = load_dict_file(dict_path);
+    std::remove(dict_path.c_str());
+    MF_EXPECT_EQ(tokens.size(), size_t{2});
+    MF_EXPECT_EQ(tokens[0].size(), size_t{4});
+    MF_EXPECT_EQ(tokens[0][0], uint8_t{0xde});
+    MF_EXPECT_EQ(tokens[1].size(), size_t{5});
+
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "dict_test",
+      "fields": [{ "name": "body", "type": "bytes", "min_len": 4, "max_len": 16 }]
+    })"));
+    MutatorConfig cfg;
+    cfg.bad_length_percent = 0;
+    cfg.bad_checksum_percent = 0;
+    cfg.raw_fallback_percent = 0;
+    cfg.dict_tokens = {tokens[1]};
+    StructureMutator mut(spec, cfg);
+    std::vector<uint8_t> buf(32, 0);
+    size_t sz = 0;
+    bool saw_hello = false;
+    for (uint32_t seed = 1; seed <= 80; ++seed) {
+        sz = mut.mutate(buf.data(), sz, buf.size(), seed);
+        std::string_view sv(reinterpret_cast<const char*>(buf.data()), sz);
+        if (sv.find("HELLO") != std::string_view::npos) {
+            saw_hello = true;
+            break;
+        }
+    }
+    MF_EXPECT(saw_hello);
+}
+
 int main() { return mutforge::test::run_all(); }

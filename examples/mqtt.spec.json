@@ -1,0 +1,74 @@
+{
+  "$schema": "../docs/framespec.schema.json",
+  "name": "mqtt_v311_session",
+  "description": "Multi-packet MQTT v3.1.1 stream using repeat + varint length_of (encoding: mqtt) + switch over control packet types (CONNECT, PUBLISH QoS 0, SUBSCRIBE, PINGREQ, DISCONNECT).",
+  "max_frame_size": 1024,
+  "$defs": {
+    "mqtt_packet": [
+      {
+        "name": "fixed_hdr",
+        "type": "bitfield",
+        "width": 1,
+        "parts": [
+          { "name": "pkt_type", "bits": 4, "enum": [1, 3, 8, 12, 14] },
+          { "name": "flags", "bits": 4, "enum": [0, 2] }
+        ]
+      },
+      { "name": "remaining_len", "type": "length_of", "encoding": "mqtt", "target": "body" },
+      {
+        "name": "body",
+        "type": "switch",
+        "discriminator": "pkt_type",
+        "length_field": "remaining_len",
+        "cases": [
+          {
+            "when": 1,
+            "description": "CONNECT",
+            "fields": [
+              { "name": "proto_len", "type": "const_bytes", "hex": "0004" },
+              { "name": "proto_name", "type": "const_bytes", "ascii": "MQTT" },
+              { "name": "proto_level", "type": "u8", "enum": [4] },
+              { "name": "connect_flags", "type": "u8", "min": 0, "max": 255 },
+              { "name": "keepalive", "type": "u16", "endian": "be" },
+              { "name": "client_id_len", "type": "length_of", "width": 2, "endian": "be", "target": "client_id" },
+              { "name": "client_id", "type": "bytes", "length_field": "client_id_len", "min_len": 0, "max_len": 24 }
+            ]
+          },
+          {
+            "when": 3,
+            "description": "PUBLISH (QoS 0)",
+            "fields": [
+              { "name": "topic_len", "type": "length_of", "width": 2, "endian": "be", "target": "topic" },
+              { "name": "topic", "type": "bytes", "length_field": "topic_len", "min_len": 1, "max_len": 32 },
+              { "name": "payload", "type": "bytes", "min_len": 0, "max_len": 64 }
+            ]
+          },
+          {
+            "when": 8,
+            "description": "SUBSCRIBE",
+            "fields": [
+              { "name": "packet_id", "type": "u16", "endian": "be" },
+              { "name": "filter_len", "type": "length_of", "width": 2, "endian": "be", "target": "topic_filter" },
+              { "name": "topic_filter", "type": "bytes", "length_field": "filter_len", "min_len": 1, "max_len": 32 },
+              { "name": "qos", "type": "u8", "enum": [0, 1, 2] }
+            ]
+          },
+          {
+            "when": [12, 14],
+            "description": "PINGREQ / DISCONNECT",
+            "fields": []
+          }
+        ]
+      }
+    ]
+  },
+  "fields": [
+    {
+      "name": "packets",
+      "type": "repeat",
+      "min_items": 1,
+      "max_items": 6,
+      "item_ref": "mqtt_packet"
+    }
+  ]
+}

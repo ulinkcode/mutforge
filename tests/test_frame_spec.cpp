@@ -509,4 +509,135 @@ MF_TEST(parse_frame_leaves_output_unmodified_on_failure_and_inspect_reports_mism
     MF_EXPECT_EQ(adler32(large), (b << 16U) | a);
 }
 
+MF_TEST(v2_cstring_varint_count_of_repeat_defs_and_varint_length) {
+    // 1. VarInt length_of (MQTT multi-byte boundary > 127 bytes) + cstring + count_of + repeat + $defs/ref
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "v2_all",
+      "max_frame_size": 1024,
+      "$defs": {
+        "entry": [
+          { "name": "key", "type": "cstring", "min_len": 1, "max_len": 16, "charset": "printable" },
+          { "name": "val", "type": "varint", "encoding": "uleb128", "min": 0, "max": 2000000 }
+        ]
+      },
+      "fields": [
+        { "name": "hdr_len", "type": "length_of", "encoding": "mqtt", "target": "body" },
+        {
+          "name": "body",
+          "type": "struct",
+          "length_field": "hdr_len",
+          "fields": [
+            { "name": "cnt", "type": "count_of", "width": 1, "target": "entries" },
+            { "name": "entries", "type": "repeat", "count_field": "cnt", "min_items": 1, "max_items": 32, "item_ref": "entry" }
+          ]
+        }
+      ]
+    })"));
+
+    FrameInstance inst;
+    inst.values.resize(2);
+    inst.values[1].struct_values.resize(2);
+    auto& entries = inst.values[1].struct_values[1].repeat_values;
+    // Build 18 entries so body > 127 bytes (forcing 2-byte MQTT remaining length!)
+    for (int i = 0; i < 18; ++i) {
+        std::vector<FieldValue> item(2);
+        std::string k = "key_" + std::to_string(i);
+        item[0].bytes_val.assign(k.begin(), k.end());
+        item[1].uint_val = static_cast<uint64_t>(i * 10000);
+        entries.push_back(std::move(item));
+    }
+    auto ser = serialize_frame(spec, inst, true);
+    MF_EXPECT(ser.bytes.size() > 130);
+    // Byte 0 should have continuation bit set (MQTT 2-byte varint)
+    MF_EXPECT((ser.bytes[0] & 0x80U) != 0);
+    std::string reason;
+    MF_EXPECT(validate_sample_strict(spec, ser.bytes, &reason));
+
+    // Verify inspect_frame expands nested struct and repeat items
+    auto rep = inspect_frame(spec, ser.bytes);
+    MF_EXPECT(rep.parsed);
+    MF_EXPECT(rep.strict_valid);
+    MF_EXPECT_EQ(rep.fields[1].children[1].children.size(), size_t{18});
+
+    // Reject non-printable cstring in strict validation
+    auto bad_cs = ser.bytes;
+    bad_cs[3] = 0x01; // inside first key
+    MF_EXPECT(!validate_sample_strict(spec, bad_cs, &reason));
+
+    // Reject bad count_of in strict validation
+    auto bad_cnt = ser.bytes;
+    bad_cnt[2] = 17;
+    MF_EXPECT(!validate_sample_strict(spec, bad_cnt, &reason));
+
+    // Reject cyclic $defs reference
+    bool threw = false;
+    try {
+        (void)FrameSpec::from_json(Json::parse(R"({
+          "name": "cyc",
+          "$defs": { "a": [{ "name": "self", "type": "ref", "ref": "a" }] },
+          "fields": [{ "name": "x", "type": "ref", "ref": "a" }]
+        })"));
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    MF_EXPECT(threw);
+
+    // Reject unbounded repeat item without length_field / self-delimiting
+    threw = false;
+    try {
+        (void)FrameSpec::from_json(Json::parse(R"({
+          "name": "ambig_rep",
+          "fields": [
+            { "name": "cnt", "type": "u8" },
+            { "name": "items", "type": "repeat", "count_field": "cnt", "item_fields": [{ "name": "b", "type": "bytes" }] }
+          ]
+        })"));
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    MF_EXPECT(threw);
+
+    // Validate upgraded dns, mqtt, and modbus_tcp specs load cleanly
+    for (const char* name : {"dns.spec.json", "mqtt.spec.json", "modbus_tcp.spec.json"}) {
+        auto s = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/examples/" + name);
+        MF_EXPECT(!s.fields.empty());
+    }
+}
+
+MF_TEST(bitfield_count_of_auto_repair) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "bf_count",
+      "fields": [
+        {
+          "name": "hdr",
+          "type": "bitfield",
+          "width": 1,
+          "parts": [
+            { "name": "ver", "bits": 4, "const": 2 },
+            { "name": "cnt", "bits": 4, "count_of": "items" }
+          ]
+        },
+        {
+          "name": "items",
+          "type": "repeat",
+          "count_field": "cnt",
+          "min_items": 0,
+          "max_items": 15,
+          "item_fields": [{ "name": "v", "type": "u16", "endian": "be" }]
+        }
+      ]
+    })"));
+    FrameInstance inst;
+    inst.values.resize(2);
+    inst.values[0].bit_parts = {0, 0};
+    inst.values[1].repeat_values.resize(3, std::vector<FieldValue>(1));
+    inst.values[1].repeat_values[0][0].uint_val = 0x1111;
+    inst.values[1].repeat_values[1][0].uint_val = 0x2222;
+    inst.values[1].repeat_values[2][0].uint_val = 0x3333;
+    auto ser = serialize_frame(spec, inst, true);
+    MF_EXPECT_EQ(ser.bytes.size(), size_t{7});
+    MF_EXPECT_EQ(ser.bytes[0], uint8_t{0x23});
+    MF_EXPECT(validate_sample_strict(spec, ser.bytes));
+}
+
 int main() { return mutforge::test::run_all(); }

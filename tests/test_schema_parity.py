@@ -66,15 +66,29 @@ def validate_against_schema(root: dict[str, Any], schema: dict[str, Any], inst: 
         if "maximum" in schema and inst > schema["maximum"]:
             errs.append(f"{path}: {inst} > maximum {schema['maximum']}")
 
+    if "not" in schema:
+        if not validate_against_schema(root, schema["not"], inst, path):
+            errs.append(f"{path}: matched disallowed 'not' schema")
+    if "anyOf" in schema:
+        if not any(not validate_against_schema(root, sub, inst, path) for sub in schema["anyOf"]):
+            errs.append(f"{path}: matched no 'anyOf' schema")
     if "oneOf" in schema:
         matches = sum(1 for sub in schema["oneOf"] if not validate_against_schema(root, sub, inst, path))
         if matches != 1:
             errs.append(f"{path}: expected exactly 1 oneOf match, got {matches}")
 
+    if "if" in schema and "then" in schema:
+        if not validate_against_schema(root, schema["if"], inst, path):
+            errs.extend(validate_against_schema(root, schema["then"], inst, path))
+        elif "else" in schema:
+            errs.extend(validate_against_schema(root, schema["else"], inst, path))
+
     for sub in schema.get("allOf", []):
         if "if" in sub and "then" in sub:
             if not validate_against_schema(root, sub["if"], inst, path):
                 errs.extend(validate_against_schema(root, sub["then"], inst, path))
+            elif "else" in sub:
+                errs.extend(validate_against_schema(root, sub["else"], inst, path))
         else:
             errs.extend(validate_against_schema(root, sub, inst, path))
 
@@ -155,6 +169,45 @@ def main() -> int:
             "invalid_non_string_description",
             False,
             {"name": "bad_desc", "description": 123, "fields": [{"name": "a", "type": "u8"}]},
+        ),
+        (
+            "valid_cstring_varint_repeat_defs",
+            True,
+            {
+                "name": "ok_v2",
+                "$defs": {"kv": [{"name": "k", "type": "cstring", "max_len": 8}, {"name": "v", "type": "varint", "encoding": "uleb128"}]},
+                "fields": [
+                    {"name": "cnt", "type": "count_of", "width": 1, "target": "items"},
+                    {"name": "items", "type": "repeat", "count_field": "cnt", "min_items": 0, "max_items": 4, "item_ref": "kv"},
+                ],
+            },
+        ),
+        (
+            "invalid_varint_length_of_with_width",
+            False,
+            {
+                "name": "bad_vlen",
+                "fields": [
+                    {"name": "len", "type": "length_of", "encoding": "mqtt", "width": 2, "target": "b"},
+                    {"name": "b", "type": "bytes", "length_field": "len"},
+                ],
+            },
+        ),
+        (
+            "invalid_repeat_both_inline_and_ref",
+            False,
+            {
+                "name": "bad_rep",
+                "$defs": {"x": [{"name": "a", "type": "u8"}]},
+                "fields": [
+                    {"name": "r", "type": "repeat", "item_ref": "x", "item_fields": [{"name": "a", "type": "u8"}]}
+                ],
+            },
+        ),
+        (
+            "invalid_count_of_missing_target",
+            False,
+            {"name": "bad_cnt", "fields": [{"name": "c", "type": "count_of", "width": 1}]},
         ),
     ]
 

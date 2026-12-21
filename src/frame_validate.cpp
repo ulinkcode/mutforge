@@ -45,6 +45,16 @@ std::string_view field_kind_name(FieldKind k) noexcept {
         return "chunk_list";
     case FieldKind::Switch:
         return "switch";
+    case FieldKind::CString:
+        return "cstring";
+    case FieldKind::VarInt:
+        return "varint";
+    case FieldKind::CountOf:
+        return "count_of";
+    case FieldKind::Repeat:
+        return "repeat";
+    case FieldKind::Struct:
+        return "struct";
     }
     return "unknown";
 }
@@ -67,6 +77,7 @@ bool check_values_constraints(const CompiledSpec& plan, std::span<const FieldVal
             }
             break;
         case FieldKind::UInt:
+        case FieldKind::VarInt:
             if (val.uint_val < f.min_val || val.uint_val > f.max_val) {
                 reason = "field '" + f.name + "' value " + std::to_string(val.uint_val) + " outside [" +
                          std::to_string(f.min_val) + ", " + std::to_string(f.max_val) + "]";
@@ -110,7 +121,29 @@ bool check_values_constraints(const CompiledSpec& plan, std::span<const FieldVal
                 return false;
             }
             break;
+        case FieldKind::CString:
+            if (val.bytes_val.size() < f.min_len || val.bytes_val.size() > f.max_len) {
+                reason = "cstring field '" + f.name + "' length " + std::to_string(val.bytes_val.size()) + " outside [" +
+                         std::to_string(f.min_len) + ", " + std::to_string(f.max_len) + "]";
+                return false;
+            }
+            for (uint8_t b : val.bytes_val) {
+                if (b == f.terminator) {
+                    reason = "cstring field '" + f.name + "' contains embedded terminator byte";
+                    return false;
+                }
+                if (f.charset == StringCharset::Printable && (b < 0x20U || b > 0x7EU)) {
+                    reason = "cstring field '" + f.name + "' contains non-printable byte";
+                    return false;
+                }
+                if (f.charset == StringCharset::Ascii && (b == 0x00U || b > 0x7FU)) {
+                    reason = "cstring field '" + f.name + "' contains non-ASCII byte";
+                    return false;
+                }
+            }
+            break;
         case FieldKind::LengthOf:
+        case FieldKind::CountOf:
         case FieldKind::Checksum:
             break;
         case FieldKind::TlvList:
@@ -151,6 +184,35 @@ bool check_values_constraints(const CompiledSpec& plan, std::span<const FieldVal
                     return false;
                 }
                 if (!check_values_constraints(*branch_plan, val.switch_values, reason)) {
+                    return false;
+                }
+            }
+            break;
+        }
+        case FieldKind::Struct: {
+            if (!cf.sub_plan || val.struct_values.size() != cf.sub_plan->spec.fields.size()) {
+                reason = "struct '" + f.name + "' field state mismatch";
+                return false;
+            }
+            if (!check_values_constraints(*cf.sub_plan, val.struct_values, reason)) {
+                return false;
+            }
+            break;
+        }
+        case FieldKind::Repeat: {
+            if (!cf.sub_plan) {
+                reason = "repeat '" + f.name + "' missing compiled item plan";
+                return false;
+            }
+            if (val.repeat_values.size() < f.min_items || val.repeat_values.size() > f.max_items) {
+                reason = "repeat field '" + f.name + "' item count " + std::to_string(val.repeat_values.size()) +
+                         " outside [" + std::to_string(f.min_items) + ", " + std::to_string(f.max_items) + "]";
+                return false;
+            }
+            for (size_t idx = 0; idx < val.repeat_values.size(); ++idx) {
+                std::string item_reason;
+                if (!check_values_constraints(*cf.sub_plan, val.repeat_values[idx], item_reason)) {
+                    reason = "repeat '" + f.name + "[" + std::to_string(idx) + "]': " + item_reason;
                     return false;
                 }
             }
@@ -198,7 +260,8 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
         case FieldKind::ConstBytes:
             info.summary = "const (" + std::to_string(sz) + "B)";
             break;
-        case FieldKind::UInt: {
+        case FieldKind::UInt:
+        case FieldKind::VarInt: {
             char buf[64];
             std::snprintf(buf, sizeof(buf), "%llu (0x%llx)", static_cast<unsigned long long>(val.uint_val),
                           static_cast<unsigned long long>(val.uint_val));
@@ -206,8 +269,38 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
             break;
         }
         case FieldKind::LengthOf: {
+            const uint64_t rep_v = (in_rep && f.varint_encoding == VarIntEncoding::Fixed && sz == f.width)
+                                       ? read_uint(rep_span, 0, f.width, f.endian)
+                                       : 0;
+            if (f.varint_encoding != VarIntEncoding::Fixed) {
+                uint64_t rep_var = 0;
+                size_t used = 0;
+                if (in_rep) {
+                    (void)internal::decode_varint(rep_span, 0, f.varint_encoding, rep_var, used);
+                }
+                info.summary = "varint wire=" + std::to_string(val.uint_val) + ", expected=" + std::to_string(rep_var);
+            } else {
+                info.summary = "wire=" + std::to_string(val.uint_val) + ", expected=" + std::to_string(rep_v);
+            }
+            break;
+        }
+        case FieldKind::CountOf: {
             const uint64_t rep_v = (in_rep && sz == f.width) ? read_uint(rep_span, 0, f.width, f.endian) : 0;
-            info.summary = "wire=" + std::to_string(val.uint_val) + ", expected=" + std::to_string(rep_v);
+            info.summary = "count wire=" + std::to_string(val.uint_val) + ", expected=" + std::to_string(rep_v);
+            break;
+        }
+        case FieldKind::CString: {
+            std::string preview;
+            const size_t show = std::min<size_t>(val.bytes_val.size(), 32);
+            preview.reserve(show + 8);
+            for (size_t k = 0; k < show; ++k) {
+                const uint8_t b = val.bytes_val[k];
+                preview.push_back((b >= 0x20U && b <= 0x7EU) ? static_cast<char>(b) : '.');
+            }
+            if (val.bytes_val.size() > show) {
+                preview += "...";
+            }
+            info.summary = "\"" + preview + "\" (" + std::to_string(val.bytes_val.size()) + "B + term)";
             break;
         }
         case FieldKind::Checksum: {
@@ -257,6 +350,53 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
                     internal::serialize_values_compiled(*branch_plan, val.switch_values, true, sub_ser, ws);
                     info.children =
                         build_inspected_fields(*branch_plan, val.switch_values, raw_span, sub_ser, info.offset, ws);
+                }
+            }
+            break;
+        }
+        case FieldKind::Struct: {
+            info.summary = f.ref_name.empty() ? "struct" : ("ref:" + f.ref_name);
+            if (cf.sub_plan && val.struct_values.size() == cf.sub_plan->spec.fields.size()) {
+                SerializeResult sub_ser;
+                internal::serialize_values_compiled(*cf.sub_plan, val.struct_values, true, sub_ser, ws);
+                info.children =
+                    build_inspected_fields(*cf.sub_plan, val.struct_values, raw_span, sub_ser, info.offset, ws);
+            }
+            break;
+        }
+        case FieldKind::Repeat: {
+            info.summary = std::to_string(val.repeat_values.size()) + " item(s)";
+            if (cf.sub_plan) {
+                size_t cur_off = 0;
+                for (size_t idx = 0; idx < val.repeat_values.size(); ++idx) {
+                    const auto& item_vals = val.repeat_values[idx];
+                    if (item_vals.size() != cf.sub_plan->spec.fields.size()) {
+                        continue;
+                    }
+                    SerializeResult item_ser;
+                    internal::serialize_values_compiled(*cf.sub_plan, item_vals, true, item_ser, ws);
+                    const size_t item_sz = item_ser.bytes.size();
+                    std::span<const uint8_t> item_raw =
+                        (cur_off <= raw_span.size() && item_sz <= raw_span.size() - cur_off)
+                            ? raw_span.subspan(cur_off, item_sz)
+                            : std::span<const uint8_t>{};
+                    InspectedField item_info;
+                    item_info.name = f.name + "[" + std::to_string(idx) + "]";
+                    item_info.kind = f.ref_name.empty() ? "item" : ("ref:" + f.ref_name);
+                    item_info.offset = info.offset + cur_off;
+                    item_info.size = item_sz;
+                    item_info.raw_hex = bytes_to_hex(item_raw);
+                    item_info.summary = std::to_string(item_sz) + " bytes";
+                    item_info.matches_repaired =
+                        (item_raw.size() == item_sz &&
+                         std::equal(item_raw.begin(), item_raw.end(), item_ser.bytes.begin()));
+                    if (!item_info.matches_repaired) {
+                        item_info.repaired_hex = bytes_to_hex(item_ser.bytes);
+                    }
+                    item_info.children = build_inspected_fields(*cf.sub_plan, item_vals, item_raw, item_ser,
+                                                                info.offset + cur_off, ws);
+                    info.children.push_back(std::move(item_info));
+                    cur_off += item_sz;
                 }
             }
             break;

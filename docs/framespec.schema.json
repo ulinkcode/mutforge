@@ -7,6 +7,14 @@
   "additionalProperties": false,
   "properties": {
     "$schema": { "type": "string" },
+    "$defs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "items": { "$ref": "#/$defs/field" }
+      }
+    },
     "name": { "type": "string", "minLength": 1 },
     "description": { "type": "string" },
     "max_frame_size": { "type": "integer", "minimum": 1 },
@@ -19,6 +27,8 @@
   "$defs": {
     "endian": { "type": "string", "enum": ["be", "big", "le", "little"] },
     "width": { "type": "integer", "enum": [1, 2, 4, 8] },
+    "varint_encoding": { "type": "string", "enum": ["uleb128", "mqtt", "vlq"] },
+    "length_encoding": { "type": "string", "enum": ["fixed", "uleb128", "mqtt", "vlq"] },
     "checksum_algo": {
       "type": "string",
       "enum": ["crc32_ieee", "crc32", "crc16_modbus", "adler32", "sum16", "inet_csum16", "xor8"]
@@ -36,6 +46,7 @@
         "max": { "type": "integer", "minimum": 0 },
         "enum": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
         "length_of": { "type": "string", "minLength": 1 },
+        "count_of": { "type": "string", "minLength": 1 },
         "bias": { "type": "integer" }
       }
     },
@@ -65,7 +76,13 @@
         "description": { "type": "string" },
         "type": {
           "type": "string",
-          "enum": ["const_bytes", "uint", "u8", "u16", "u32", "u64", "bitfield", "bytes", "length_of", "checksum", "tlv_list", "chunk_list", "switch"]
+          "enum": [
+            "const_bytes", "uint", "u8", "u16", "u32", "u64",
+            "bitfield", "bytes", "cstring", "varint",
+            "length_of", "count_of", "checksum",
+            "tlv_list", "chunk_list", "switch",
+            "repeat", "struct", "ref"
+          ]
         }
       },
       "allOf": [
@@ -174,20 +191,64 @@
           }
         },
         {
+          "if": { "properties": { "type": { "const": "cstring" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "min_len": { "type": "integer", "minimum": 0 },
+              "max_len": { "type": "integer", "minimum": 0 },
+              "terminator": { "type": "integer", "minimum": 0, "maximum": 255 },
+              "charset": { "type": "string", "enum": ["printable", "ascii", "any"] },
+              "length_field": { "type": "string" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "varint" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "encoding": { "$ref": "#/$defs/varint_encoding" },
+              "min": { "type": "integer", "minimum": 0 },
+              "max": { "type": "integer", "minimum": 0 },
+              "enum": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+            }
+          }
+        },
+        {
           "if": { "properties": { "type": { "const": "length_of" } } },
           "then": {
-            "required": ["width"],
             "additionalProperties": false,
             "properties": {
               "name": {}, "type": {}, "description": {},
               "width": { "$ref": "#/$defs/width" },
               "endian": { "$ref": "#/$defs/endian" },
+              "encoding": { "$ref": "#/$defs/length_encoding" },
               "target": {
                 "oneOf": [
                   { "type": "string" },
                   { "type": "array", "items": { "type": "string" } }
                 ]
               },
+              "bias": { "type": "integer" }
+            },
+            "if": { "properties": { "encoding": { "enum": ["uleb128", "mqtt", "vlq"] } }, "required": ["encoding"] },
+            "then": { "not": { "anyOf": [{ "required": ["width"] }, { "required": ["endian"] }] } },
+            "else": { "required": ["width"] }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "count_of" } } },
+          "then": {
+            "required": ["width", "target"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "width": { "$ref": "#/$defs/width" },
+              "endian": { "$ref": "#/$defs/endian" },
+              "target": { "type": "string", "minLength": 1 },
               "bias": { "type": "integer" }
             }
           }
@@ -258,6 +319,46 @@
               "length_field": { "type": "string" },
               "cases": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/switch_case" } },
               "default": { "type": "array", "items": { "$ref": "#/$defs/field" } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "repeat" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "min_items": { "type": "integer", "minimum": 0 },
+              "max_items": { "type": "integer", "minimum": 0 },
+              "count_field": { "type": "string", "minLength": 1 },
+              "length_field": { "type": "string", "minLength": 1 },
+              "item_fields": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/field" } },
+              "item_ref": { "type": "string", "minLength": 1 }
+            },
+            "oneOf": [{ "required": ["item_fields"] }, { "required": ["item_ref"] }]
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "struct" } } },
+          "then": {
+            "required": ["fields"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "length_field": { "type": "string", "minLength": 1 },
+              "fields": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/field" } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "ref" } } },
+          "then": {
+            "required": ["ref"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {}, "type": {}, "description": {},
+              "ref": { "type": "string", "minLength": 1 },
+              "length_field": { "type": "string", "minLength": 1 }
             }
           }
         }

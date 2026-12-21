@@ -119,7 +119,7 @@ if(MUTFORGE_BUILD_DEMO_FUZZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(demo_fuzzer_patched PRIVATE ${DEMO_FUZZ_FLAGS})
     target_link_options(demo_fuzzer_patched PRIVATE ${DEMO_FUZZ_FLAGS})
 
-    # Dogfooding self-fuzzer for MutForge's own JSON and FrameSpec parsers (built with fuzzer coverage).
+    # Dogfooding self-fuzzer for MutForge's own JSON, FrameSpec, inspect, and StructureMutator parsers.
     add_executable(fuzz_mutforge_parsers
         tests/fuzz_parsers.cpp
         src/json.cpp
@@ -127,6 +127,7 @@ if(MUTFORGE_BUILD_DEMO_FUZZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         src/frame_spec_parse.cpp
         src/frame_wire.cpp
         src/frame_validate.cpp
+        src/mutator.cpp
     )
     target_include_directories(fuzz_mutforge_parsers PRIVATE include)
     target_compile_options(fuzz_mutforge_parsers PRIVATE -Wall -Wextra -Wpedantic -fsanitize=fuzzer,address,undefined -g -O1)

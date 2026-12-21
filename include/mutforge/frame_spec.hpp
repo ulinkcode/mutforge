@@ -17,6 +17,19 @@ struct FrameSpec;
 
 enum class Endian { Little, Big };
 
+enum class VarIntEncoding {
+    Fixed,   // Standard fixed-width integer (used for LengthOf default)
+    Uleb128, // Unsigned LEB128 (7 bits/byte, LSB first, max 10 bytes / uint64)
+    Mqtt,    // MQTT v3.1.1/v5 Variable Byte Integer (max 4 bytes / 268435455)
+    Vlq,     // Big-endian Variable Length Quantity (7 bits/byte, MSB first, max 10 bytes / uint64)
+};
+
+enum class StringCharset {
+    Any,       // Any byte except terminator
+    Ascii,     // 0x01..0x7F excluding terminator
+    Printable, // 0x20..0x7E excluding terminator
+};
+
 enum class FieldKind {
     ConstBytes,
     UInt,
@@ -27,6 +40,11 @@ enum class FieldKind {
     BitField,
     ChunkList,
     Switch,
+    CString,
+    VarInt,
+    CountOf,
+    Repeat,
+    Struct,
 };
 
 enum class ChunkLayout {
@@ -51,6 +69,7 @@ struct BitPartSpec {
     uint64_t min_val = 0;
     uint64_t max_val = UINT64_MAX;
     std::string length_of_target; // optional: auto-repaired byte length of target field
+    std::string count_of_target;  // optional: auto-repaired item count of target Repeat/TlvList/ChunkList
     int64_t length_bias = 0;
 };
 
@@ -112,6 +131,18 @@ struct FieldSpec {
     std::string switch_discriminator; // earlier UInt/LengthOf field or BitField sub-part name
     std::vector<SwitchCaseSpec> switch_cases;
     std::shared_ptr<FrameSpec> switch_default;
+
+    // VarInt & optional varint LengthOf
+    VarIntEncoding varint_encoding = VarIntEncoding::Fixed;
+
+    // CString
+    uint8_t terminator = 0;
+    StringCharset charset = StringCharset::Printable;
+
+    // Repeat (struct array) & Struct ($defs / ref expansion)
+    std::string count_field; // optional: earlier scalar field giving item count for Repeat
+    std::shared_ptr<FrameSpec> sub_spec;
+    std::string ref_name; // diagnostic name if expanded from $defs ref
 };
 
 struct LengthSourceRef {
@@ -142,6 +173,8 @@ struct FieldValue {
     std::vector<uint64_t> bit_parts; // used by BitField (one value per BitPartSpec)
     int switch_case_idx = -2;        // >=0: switch_cases[idx], -1: switch_default, -2: empty/none
     std::vector<FieldValue> switch_values;
+    std::vector<std::vector<FieldValue>> repeat_values; // used by Repeat
+    std::vector<FieldValue> struct_values;              // used by Struct
     bool preserve_raw_override = false;
 };
 

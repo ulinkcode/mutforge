@@ -1,0 +1,48 @@
+{
+  "$schema": "../docs/framespec.schema.json",
+  "name": "modbus_tcp_session",
+  "description": "Multi-frame Modbus TCP MBAP + PDU stream for stateful server fuzzing.",
+  "max_frame_size": 1024,
+  "$defs": {
+    "mbap_frame": [
+      { "name": "tx_id", "type": "u16", "endian": "be" },
+      { "name": "proto_id", "type": "const_bytes", "hex": "0000" },
+      { "name": "mbap_len", "type": "length_of", "width": 2, "endian": "be", "target": "pdu", "bias": 2 },
+      { "name": "unit_id", "type": "u8", "min": 0, "max": 247 },
+      { "name": "fc", "type": "u8", "enum": [1, 2, 3, 4, 5, 6, 15, 16] },
+      {
+        "name": "pdu",
+        "type": "switch",
+        "discriminator": "fc",
+        "length_field": "mbap_len",
+        "cases": [
+          {
+            "when": [1, 2, 3, 4, 5, 6],
+            "fields": [
+              { "name": "addr", "type": "u16", "endian": "be" },
+              { "name": "qty_or_val", "type": "u16", "endian": "be", "min": 0, "max": 125 }
+            ]
+          },
+          {
+            "when": [15, 16],
+            "fields": [
+              { "name": "addr", "type": "u16", "endian": "be" },
+              { "name": "qty", "type": "u16", "endian": "be", "min": 1, "max": 16 },
+              { "name": "byte_count", "type": "length_of", "width": 1, "target": "values" },
+              { "name": "values", "type": "bytes", "length_field": "byte_count", "min_len": 1, "max_len": 32 }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "fields": [
+    {
+      "name": "frames",
+      "type": "repeat",
+      "min_items": 1,
+      "max_items": 6,
+      "item_ref": "mbap_frame"
+    }
+  ]
+}

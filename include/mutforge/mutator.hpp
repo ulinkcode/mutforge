@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace mutforge {
@@ -16,9 +17,13 @@ struct MutatorConfig {
     uint32_t bad_length_percent = 3;   // small chance to keep corrupted length to exercise error paths
     uint32_t bad_checksum_percent = 3; // small chance to flip checksum bit to exercise reject paths
     uint32_t raw_fallback_percent = 5; // small chance to delegate directly to raw LibFuzzer havoc for reject/edge paths
+    std::vector<std::vector<uint8_t>> dict_tokens; // optional dictionary tokens injected into bytes/cstring/TLV fields
 };
 
-// Reads optional MUTFORGE_BAD_LENGTH_PCT / MUTFORGE_BAD_CHECKSUM_PCT / MUTFORGE_RAW_FALLBACK_PCT overrides.
+// Parses a LibFuzzer / AFL++ .dict file into raw byte tokens (throws on unreadable file or malformed line).
+[[nodiscard]] std::vector<std::vector<uint8_t>> load_dict_file(const std::string& path);
+
+// Reads optional MUTFORGE_BAD_LENGTH_PCT / MUTFORGE_BAD_CHECKSUM_PCT / MUTFORGE_RAW_FALLBACK_PCT / MUTFORGE_DICT.
 [[nodiscard]] MutatorConfig mutator_config_from_env() noexcept;
 
 class StructureMutator {
@@ -32,6 +37,9 @@ class StructureMutator {
 
     [[nodiscard]] FrameInstance generate(uint64_t seed) const;
     [[nodiscard]] std::vector<uint8_t> generate_bytes(uint64_t seed, size_t max_size) const;
+
+    // Fast compiled parse + auto-repair re-serialization (reuses CompiledSpec & workspace).
+    [[nodiscard]] bool repair(std::span<const uint8_t> input, std::vector<uint8_t>& out) const;
 
     // Native-speed LibFuzzer-compatible mutate & crossover entry points (thread-safe).
     size_t mutate(uint8_t* data, size_t size, size_t max_size, uint32_t seed, RawMutateFn raw_mutator = nullptr) const;

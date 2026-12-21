@@ -1,7 +1,29 @@
 {
-  "name": "rfc1035_dns_header_skeleton",
-  "description": "Partial header skeleton for RFC 1035 DNS: models the 12-byte header (txid, 16-bit bitfield flags, section counts) while keeping DNS question/answer sections (labels, compression pointers, RR records) as opaque bytes.",
-  "max_frame_size": 512,
+  "$schema": "../docs/framespec.schema.json",
+  "name": "rfc1035_dns",
+  "description": "RFC 1035 DNS packet with auto-bound qdcount/ancount, reusable $defs label/record structs, and length-prefixed RDATA. Compression pointers are not modeled.",
+  "max_frame_size": 1024,
+  "$defs": {
+    "dns_label": [
+      { "name": "label_len", "type": "length_of", "width": 1, "target": "label" },
+      { "name": "label", "type": "bytes", "length_field": "label_len", "min_len": 1, "max_len": 32 }
+    ],
+    "dns_question": [
+      { "name": "qname", "type": "ref", "ref": "dns_label" },
+      { "name": "qroot", "type": "const_bytes", "hex": "00" },
+      { "name": "qtype", "type": "u16", "endian": "be", "enum": [1, 2, 5, 12, 15, 16, 28, 33, 255] },
+      { "name": "qclass", "type": "u16", "endian": "be", "enum": [1, 255] }
+    ],
+    "dns_rr": [
+      { "name": "name", "type": "ref", "ref": "dns_label" },
+      { "name": "nroot", "type": "const_bytes", "hex": "00" },
+      { "name": "rtype", "type": "u16", "endian": "be", "enum": [1, 2, 5, 15, 16, 28] },
+      { "name": "rclass", "type": "u16", "endian": "be", "enum": [1] },
+      { "name": "ttl", "type": "u32", "endian": "be" },
+      { "name": "rdlength", "type": "length_of", "width": 2, "endian": "be", "target": "rdata" },
+      { "name": "rdata", "type": "bytes", "length_field": "rdlength", "min_len": 0, "max_len": 64 }
+    ]
+  },
   "fields": [
     { "name": "txid", "type": "u16", "endian": "be" },
     {
@@ -20,10 +42,11 @@
         { "name": "rcode", "bits": 4, "enum": [0, 1, 2, 3, 4, 5] }
       ]
     },
-    { "name": "qdcount", "type": "u16", "endian": "be", "min": 0, "max": 4 },
-    { "name": "ancount", "type": "u16", "endian": "be", "min": 0, "max": 4 },
-    { "name": "nscount", "type": "u16", "endian": "be", "min": 0, "max": 2 },
-    { "name": "arcount", "type": "u16", "endian": "be", "min": 0, "max": 2 },
-    { "name": "sections", "type": "bytes", "min_len": 5, "max_len": 256 }
+    { "name": "qdcount", "type": "count_of", "width": 2, "endian": "be", "target": "questions" },
+    { "name": "ancount", "type": "count_of", "width": 2, "endian": "be", "target": "answers" },
+    { "name": "nscount", "type": "u16", "endian": "be", "min": 0, "max": 0 },
+    { "name": "arcount", "type": "u16", "endian": "be", "min": 0, "max": 0 },
+    { "name": "questions", "type": "repeat", "count_field": "qdcount", "min_items": 1, "max_items": 4, "item_ref": "dns_question" },
+    { "name": "answers", "type": "repeat", "count_field": "ancount", "min_items": 0, "max_items": 4, "item_ref": "dns_rr" }
   ]
 }

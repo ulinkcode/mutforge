@@ -7,6 +7,8 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <stdexcept>
 
 namespace mutforge {
 
@@ -50,6 +52,10 @@ constexpr std::array<uint64_t, 16> kInterestingUints = {
     0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 64, 127, 128, 255, 256,
 };
 
+constexpr std::array<uint64_t, 14> kInterestingVarInts = {
+    0, 1, 127, 128, 255, 256, 16383, 16384, 65535, 2097151, 2097152, 268435455ULL, 4294967295ULL, UINT64_MAX,
+};
+
 struct MutatorWorkspace {
     std::vector<FieldValue> inst;
     std::vector<FieldValue> second;
@@ -71,6 +77,12 @@ struct MutatorWorkspace {
             }
             if (!v.switch_values.empty()) {
                 shrink_values(v.switch_values, byte_limit);
+            }
+            if (!v.struct_values.empty()) {
+                shrink_values(v.struct_values, byte_limit);
+            }
+            for (auto& item : v.repeat_values) {
+                shrink_values(item, byte_limit);
             }
         }
     }
@@ -121,8 +133,144 @@ uint64_t random_uint_for_field(const FieldSpec& f, Rng& rng, bool strict_valid =
     return rng.range(lo, hi);
 }
 
+uint64_t random_varint_for_field(const FieldSpec& f, Rng& rng, bool strict_valid = false) noexcept {
+    if (!f.enum_values.empty() && (strict_valid || rng.uniform(10) < 8)) {
+        return f.enum_values[static_cast<size_t>(rng.uniform(f.enum_values.size()))];
+    }
+    const uint64_t cap = internal::varint_max_value(f.varint_encoding);
+    const uint64_t lo = std::min(f.min_val, cap);
+    const uint64_t hi = std::min(f.max_val, cap);
+    if (rng.uniform(3) == 0) {
+        const uint64_t c = kInterestingVarInts[static_cast<size_t>(rng.uniform(kInterestingVarInts.size()))];
+        if (c >= lo && c <= hi) {
+            return c;
+        }
+    }
+    // Bias toward smaller varints during generation so frames stay compact.
+    if (hi - lo > 65535ULL && rng.uniform(2) == 0) {
+        return lo + rng.uniform(std::min<uint64_t>(hi - lo + 1ULL, 4096ULL));
+    }
+    return rng.range(lo, hi);
+}
+
+uint8_t random_cstring_byte(StringCharset charset, uint8_t term, Rng& rng) noexcept {
+    for (int tries = 0; tries < 8; ++tries) {
+        uint8_t b = 0;
+        if (charset == StringCharset::Printable) {
+            b = static_cast<uint8_t>(0x20U + rng.uniform(0x5FU));
+        } else if (charset == StringCharset::Ascii) {
+            b = static_cast<uint8_t>(1U + rng.uniform(127U));
+        } else {
+            b = static_cast<uint8_t>(rng.uniform(256U));
+        }
+        if (b != term) {
+            return b;
+        }
+    }
+    if (term != static_cast<uint8_t>('a')) {
+        return static_cast<uint8_t>('a');
+    }
+    return static_cast<uint8_t>('b');
+}
+
+bool cstring_byte_allowed(uint8_t b, StringCharset charset, uint8_t term) noexcept {
+    if (b == term) {
+        return false;
+    }
+    if (charset == StringCharset::Printable) {
+        return b >= 0x20U && b <= 0x7EU;
+    }
+    if (charset == StringCharset::Ascii) {
+        return b >= 0x01U && b <= 0x7FU;
+    }
+    return true;
+}
+
+void maybe_apply_dict_token(std::vector<uint8_t>& buf, size_t min_len, size_t max_len,
+                            const std::vector<std::vector<uint8_t>>& dict, Rng& rng) {
+    if (dict.empty() || max_len == 0) {
+        return;
+    }
+    const auto& tok = dict[static_cast<size_t>(rng.uniform(dict.size()))];
+    if (tok.empty() || tok.size() > max_len) {
+        return;
+    }
+    if (rng.uniform(2) == 0 && tok.size() >= min_len) {
+        buf = tok;
+    } else if (buf.size() + tok.size() <= max_len) {
+        const size_t pos = buf.empty() ? 0 : static_cast<size_t>(rng.uniform(buf.size() + 1));
+        buf.insert(buf.begin() + static_cast<ptrdiff_t>(pos), tok.begin(), tok.end());
+    } else if (buf.size() >= tok.size()) {
+        const size_t pos = static_cast<size_t>(rng.uniform(buf.size() - tok.size() + 1));
+        std::memcpy(buf.data() + pos, tok.data(), tok.size());
+    }
+}
+
+void mutate_cstring_vec(std::vector<uint8_t>& buf, const FieldSpec& f, const std::vector<std::vector<uint8_t>>& dict,
+                        Rng& rng) {
+    if (!dict.empty() && rng.uniform(5) == 0) {
+        std::vector<uint8_t> tmp = buf;
+        maybe_apply_dict_token(tmp, f.min_len, f.max_len, dict, rng);
+        bool ok = tmp.size() >= f.min_len && tmp.size() <= f.max_len;
+        for (uint8_t b : tmp) {
+            if (!cstring_byte_allowed(b, f.charset, f.terminator)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            buf = std::move(tmp);
+            return;
+        }
+    }
+    const uint64_t action = rng.uniform(5);
+    if (action == 0 && !buf.empty()) {
+        const size_t idx = static_cast<size_t>(rng.uniform(buf.size()));
+        buf[idx] = random_cstring_byte(f.charset, f.terminator, rng);
+    } else if (action == 1 && buf.size() < f.max_len) {
+        const size_t pos = static_cast<size_t>(rng.uniform(buf.size() + 1));
+        const size_t add = std::min(f.max_len - buf.size(), static_cast<size_t>(1 + rng.uniform(8)));
+        for (size_t i = 0; i < add; ++i) {
+            buf.insert(buf.begin() + static_cast<ptrdiff_t>(pos + i), random_cstring_byte(f.charset, f.terminator, rng));
+        }
+    } else if (action == 2 && buf.size() > f.min_len) {
+        const size_t drop = static_cast<size_t>(1 + rng.uniform(buf.size() - f.min_len));
+        buf.resize(buf.size() - drop);
+    } else if (action == 3) {
+        constexpr std::string_view kSeeds[] = {"../", "%s%n", "admin", "localhost", "\r\n", "AAAA", "0"};
+        const std::string_view s = kSeeds[static_cast<size_t>(rng.uniform(sizeof(kSeeds) / sizeof(kSeeds[0])))];
+        std::vector<uint8_t> cand;
+        cand.reserve(s.size());
+        for (char c : s) {
+            const uint8_t b = static_cast<uint8_t>(c);
+            if (cstring_byte_allowed(b, f.charset, f.terminator)) {
+                cand.push_back(b);
+            }
+        }
+        if (cand.size() >= f.min_len && cand.size() <= f.max_len) {
+            buf = std::move(cand);
+            return;
+        }
+        const size_t target = static_cast<size_t>(rng.range(f.min_len, std::min<size_t>(f.max_len, 32)));
+        buf.resize(target);
+        for (auto& b : buf) {
+            b = random_cstring_byte(f.charset, f.terminator, rng);
+        }
+    } else {
+        const size_t target = static_cast<size_t>(rng.range(f.min_len, std::min<size_t>(f.max_len, 32)));
+        buf.resize(target);
+        for (auto& b : buf) {
+            b = random_cstring_byte(f.charset, f.terminator, rng);
+        }
+    }
+}
+
 void mutate_bytes_vec(std::vector<uint8_t>& buf, size_t min_len, size_t max_len, Rng& rng, RawMutateFn raw_mutator,
-                      std::vector<uint8_t>& raw_scratch) {
+                      std::vector<uint8_t>& raw_scratch, const std::vector<std::vector<uint8_t>>& dict) {
+    if (!dict.empty() && max_len > 0 && rng.uniform(5) == 0) {
+        maybe_apply_dict_token(buf, min_len, max_len, dict, rng);
+        return;
+    }
     if (raw_mutator && !buf.empty() && max_len > 0 && rng.uniform(2) == 0) {
         std::vector<uint8_t> local_scratch;
         std::vector<uint8_t>& scratch = (max_len <= 65536) ? raw_scratch : local_scratch;
@@ -183,7 +331,7 @@ TlvItem generate_tlv_item(const FieldSpec& f, Rng& rng, bool strict_valid = fals
 }
 
 void mutate_tlv_list(const FieldSpec& f, std::vector<TlvItem>& items, Rng& rng, RawMutateFn raw_mutator,
-                     std::vector<uint8_t>& raw_scratch) {
+                     std::vector<uint8_t>& raw_scratch, const std::vector<std::vector<uint8_t>>& dict) {
     const uint64_t action = rng.uniform(6);
     if (action == 0 && items.size() < f.max_items) {
         const size_t pos = static_cast<size_t>(rng.uniform(items.size() + 1));
@@ -208,7 +356,7 @@ void mutate_tlv_list(const FieldSpec& f, std::vector<TlvItem>& items, Rng& rng, 
         }
     } else if (!items.empty()) {
         const size_t pos = static_cast<size_t>(rng.uniform(items.size()));
-        mutate_bytes_vec(items[pos].value, f.min_val_len, f.max_val_len, rng, raw_mutator, raw_scratch);
+        mutate_bytes_vec(items[pos].value, f.min_val_len, f.max_val_len, rng, raw_mutator, raw_scratch, dict);
     } else if (f.max_items > 0) {
         items.push_back(generate_tlv_item(f, rng));
     }
@@ -249,6 +397,10 @@ bool set_discriminator_val(const CompiledSpec& plan, std::vector<FieldValue>& va
         parts[part] = new_val & bit_mask(bp.bits);
         return true;
     }
+    if (df.kind == FieldKind::VarInt) {
+        values[source].uint_val = std::min(new_val, internal::varint_max_value(df.varint_encoding));
+        return true;
+    }
     if (df.kind != FieldKind::UInt) {
         return false;
     }
@@ -280,6 +432,27 @@ void sync_switch_values(const CompiledSpec& plan, std::vector<FieldValue>& value
     }
 }
 
+void clear_unused_value_vectors(FieldValue& val, FieldKind keep) {
+    if (keep != FieldKind::ConstBytes && keep != FieldKind::Bytes && keep != FieldKind::CString) {
+        val.bytes_val.clear();
+    }
+    if (keep != FieldKind::BitField) {
+        val.bit_parts.clear();
+    }
+    if (keep != FieldKind::TlvList && keep != FieldKind::ChunkList) {
+        val.tlv_val.clear();
+    }
+    if (keep != FieldKind::Switch) {
+        val.switch_values.clear();
+    }
+    if (keep != FieldKind::Repeat) {
+        val.repeat_values.clear();
+    }
+    if (keep != FieldKind::Struct) {
+        val.struct_values.clear();
+    }
+}
+
 void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& values, Rng& rng, bool strict_valid) {
     const auto& spec = plan.spec;
     if (values.size() != spec.fields.size()) {
@@ -294,42 +467,30 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
         val.uint_val = 0;
         val.preserve_raw_override = false;
         val.switch_case_idx = -2;
+        clear_unused_value_vectors(val, f.kind);
 
         switch (f.kind) {
         case FieldKind::ConstBytes:
-            val.bit_parts.clear();
-            val.tlv_val.clear();
-            val.switch_values.clear();
             val.bytes_val = f.const_bytes;
             break;
         case FieldKind::UInt:
-            val.bytes_val.clear();
-            val.bit_parts.clear();
-            val.tlv_val.clear();
-            val.switch_values.clear();
             val.uint_val = random_uint_for_field(f, rng, strict_valid);
             break;
+        case FieldKind::VarInt:
+            val.uint_val = random_varint_for_field(f, rng, strict_valid);
+            break;
         case FieldKind::LengthOf:
+        case FieldKind::CountOf:
         case FieldKind::Checksum:
-            val.bytes_val.clear();
-            val.bit_parts.clear();
-            val.tlv_val.clear();
-            val.switch_values.clear();
             val.uint_val = 0;
             break;
         case FieldKind::BitField:
-            val.bytes_val.clear();
-            val.tlv_val.clear();
-            val.switch_values.clear();
             val.bit_parts.resize(f.bit_parts.size());
             for (size_t p = 0; p < f.bit_parts.size(); ++p) {
                 val.bit_parts[p] = random_bit_part(f.bit_parts[p], rng, strict_valid);
             }
             break;
         case FieldKind::Bytes: {
-            val.bit_parts.clear();
-            val.tlv_val.clear();
-            val.switch_values.clear();
             const size_t cap = std::min<size_t>(f.max_len, std::max<size_t>(f.min_len, 32));
             const size_t len = static_cast<size_t>(rng.range(f.min_len, cap));
             val.bytes_val.resize(len);
@@ -338,11 +499,17 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
             }
             break;
         }
+        case FieldKind::CString: {
+            const size_t cap = std::min<size_t>(f.max_len, std::max<size_t>(f.min_len, 16));
+            const size_t len = static_cast<size_t>(rng.range(f.min_len, cap));
+            val.bytes_val.resize(len);
+            for (auto& b : val.bytes_val) {
+                b = random_cstring_byte(f.charset, f.terminator, rng);
+            }
+            break;
+        }
         case FieldKind::TlvList:
         case FieldKind::ChunkList: {
-            val.bytes_val.clear();
-            val.bit_parts.clear();
-            val.switch_values.clear();
             const size_t cap = std::min<size_t>(f.max_items, std::max<size_t>(f.min_items, 3));
             const size_t cnt = static_cast<size_t>(rng.range(f.min_items, cap));
             if (val.tlv_val.size() < cnt) {
@@ -355,9 +522,6 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
             break;
         }
         case FieldKind::Switch: {
-            val.bytes_val.clear();
-            val.bit_parts.clear();
-            val.tlv_val.clear();
             uint64_t disc_val = 0;
             if (get_discriminator_val(plan, values, i, disc_val)) {
                 const auto [case_idx, branch_plan] = internal::resolve_compiled_switch(f, cf, disc_val);
@@ -372,27 +536,48 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
             }
             break;
         }
+        case FieldKind::Struct: {
+            if (cf.sub_plan) {
+                generate_values_into(*cf.sub_plan, val.struct_values, rng, strict_valid);
+            } else {
+                val.struct_values.clear();
+            }
+            break;
+        }
+        case FieldKind::Repeat: {
+            const size_t cap = std::min<size_t>(f.max_items, std::max<size_t>(f.min_items, 3));
+            const size_t cnt = static_cast<size_t>(rng.range(f.min_items, cap));
+            val.repeat_values.resize(cnt);
+            if (cf.sub_plan) {
+                for (size_t k = 0; k < cnt; ++k) {
+                    generate_values_into(*cf.sub_plan, val.repeat_values[k], rng, strict_valid);
+                }
+            }
+            break;
+        }
         }
     }
 }
 
 // Returns true if this mutation modified a discriminator (either directly or by jumping a Switch branch).
 bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& values, size_t fidx, Rng& rng,
-                         RawMutateFn raw_mutator, std::vector<uint8_t>& raw_scratch);
+                         RawMutateFn raw_mutator, std::vector<uint8_t>& raw_scratch,
+                         const std::vector<std::vector<uint8_t>>& dict);
 
 void mutate_sub_values(const CompiledSpec& plan, std::vector<FieldValue>& values, Rng& rng, RawMutateFn raw_mutator,
-                       std::vector<uint8_t>& raw_scratch) {
+                       std::vector<uint8_t>& raw_scratch, const std::vector<std::vector<uint8_t>>& dict) {
     if (plan.mutable_fields.empty()) {
         return;
     }
     const size_t fidx = plan.mutable_fields[static_cast<size_t>(rng.uniform(plan.mutable_fields.size()))];
-    if (mutate_single_field(plan, values, fidx, rng, raw_mutator, raw_scratch)) {
+    if (mutate_single_field(plan, values, fidx, rng, raw_mutator, raw_scratch, dict)) {
         sync_switch_values(plan, values, rng);
     }
 }
 
 bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& values, size_t fidx, Rng& rng,
-                         RawMutateFn raw_mutator, std::vector<uint8_t>& raw_scratch) {
+                         RawMutateFn raw_mutator, std::vector<uint8_t>& raw_scratch,
+                         const std::vector<std::vector<uint8_t>>& dict) {
     const auto& f = plan.spec.fields[fidx];
     const auto& cf = plan.fields[fidx];
     auto& val = values[fidx];
@@ -412,6 +597,21 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
         }
         break;
     }
+    case FieldKind::VarInt: {
+        if (!f.enum_values.empty() && rng.uniform(10) < 8) {
+            val.uint_val = f.enum_values[static_cast<size_t>(rng.uniform(f.enum_values.size()))];
+        } else if (rng.uniform(3) == 0) {
+            const int64_t delta = static_cast<int64_t>(rng.uniform(9)) - 4;
+            const uint64_t cap = internal::varint_max_value(f.varint_encoding);
+            const uint64_t next = (delta < 0 && val.uint_val < static_cast<uint64_t>(-delta))
+                                      ? 0
+                                      : (val.uint_val + static_cast<uint64_t>(delta));
+            val.uint_val = std::clamp(next, f.min_val, std::min(f.max_val, cap));
+        } else {
+            val.uint_val = random_varint_for_field(f, rng);
+        }
+        break;
+    }
     case FieldKind::BitField: {
         if (val.bit_parts.size() != f.bit_parts.size()) {
             val.bit_parts.resize(f.bit_parts.size(), 0);
@@ -423,12 +623,56 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
         break;
     }
     case FieldKind::Bytes:
-        mutate_bytes_vec(val.bytes_val, f.min_len, f.max_len, rng, raw_mutator, raw_scratch);
+        mutate_bytes_vec(val.bytes_val, f.min_len, f.max_len, rng, raw_mutator, raw_scratch, dict);
+        break;
+    case FieldKind::CString:
+        mutate_cstring_vec(val.bytes_val, f, dict, rng);
         break;
     case FieldKind::TlvList:
     case FieldKind::ChunkList:
-        mutate_tlv_list(f, val.tlv_val, rng, raw_mutator, raw_scratch);
+        mutate_tlv_list(f, val.tlv_val, rng, raw_mutator, raw_scratch, dict);
         break;
+    case FieldKind::Struct:
+        if (cf.sub_plan) {
+            if (val.struct_values.size() != cf.sub_plan->spec.fields.size()) {
+                generate_values_into(*cf.sub_plan, val.struct_values, rng, false);
+            } else {
+                mutate_sub_values(*cf.sub_plan, val.struct_values, rng, raw_mutator, raw_scratch, dict);
+            }
+        }
+        break;
+    case FieldKind::Repeat: {
+        if (!cf.sub_plan) {
+            break;
+        }
+        auto& items = val.repeat_values;
+        const uint64_t action = rng.uniform(6);
+        if (action == 0 && items.size() < f.max_items) {
+            const size_t pos = static_cast<size_t>(rng.uniform(items.size() + 1));
+            std::vector<FieldValue> fresh;
+            generate_values_into(*cf.sub_plan, fresh, rng, false);
+            items.insert(items.begin() + static_cast<ptrdiff_t>(pos), std::move(fresh));
+        } else if (action == 1 && items.size() > f.min_items) {
+            const size_t pos = static_cast<size_t>(rng.uniform(items.size()));
+            items.erase(items.begin() + static_cast<ptrdiff_t>(pos));
+        } else if (action == 2 && !items.empty() && items.size() < f.max_items) {
+            const size_t pos = static_cast<size_t>(rng.uniform(items.size()));
+            std::vector<FieldValue> copy = items[pos];
+            items.push_back(std::move(copy));
+        } else if (action == 3 && items.size() >= 2) {
+            const size_t a = static_cast<size_t>(rng.uniform(items.size()));
+            const size_t b = static_cast<size_t>(rng.uniform(items.size()));
+            std::swap(items[a], items[b]);
+        } else if (!items.empty()) {
+            const size_t pos = static_cast<size_t>(rng.uniform(items.size()));
+            mutate_sub_values(*cf.sub_plan, items[pos], rng, raw_mutator, raw_scratch, dict);
+        } else if (f.max_items > 0) {
+            std::vector<FieldValue> fresh;
+            generate_values_into(*cf.sub_plan, fresh, rng, false);
+            items.push_back(std::move(fresh));
+        }
+        break;
+    }
     case FieldKind::Switch: {
         // 25%: jump to another case and update discriminator; 75%: mutate inside active branch.
         if (!f.switch_cases.empty() && rng.uniform(4) == 0) {
@@ -460,7 +704,7 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
             val.switch_case_idx = case_idx;
             generate_values_into(*branch_plan, val.switch_values, rng, false);
         } else {
-            mutate_sub_values(*branch_plan, val.switch_values, rng, raw_mutator, raw_scratch);
+            mutate_sub_values(*branch_plan, val.switch_values, rng, raw_mutator, raw_scratch, dict);
         }
         break;
     }
@@ -486,8 +730,20 @@ void trim_variable_values(const CompiledSpec& plan, std::vector<FieldValue>& val
                     item.value.resize(f.min_val_len);
                 }
             }
-        } else if (f.kind == FieldKind::Bytes && val.bytes_val.size() > f.min_len) {
+        } else if ((f.kind == FieldKind::Bytes || f.kind == FieldKind::CString) && val.bytes_val.size() > f.min_len) {
             val.bytes_val.resize(f.min_len);
+        } else if (f.kind == FieldKind::Struct && cf.sub_plan &&
+                   val.struct_values.size() == cf.sub_plan->spec.fields.size()) {
+            trim_variable_values(*cf.sub_plan, val.struct_values);
+        } else if (f.kind == FieldKind::Repeat && cf.sub_plan) {
+            if (val.repeat_values.size() > f.min_items) {
+                val.repeat_values.resize(f.min_items);
+            }
+            for (auto& item : val.repeat_values) {
+                if (item.size() == cf.sub_plan->spec.fields.size()) {
+                    trim_variable_values(*cf.sub_plan, item);
+                }
+            }
         } else if (f.kind == FieldKind::Switch) {
             uint64_t disc_val = 0;
             if (get_discriminator_val(plan, values, i, disc_val)) {
@@ -499,6 +755,129 @@ void trim_variable_values(const CompiledSpec& plan, std::vector<FieldValue>& val
             }
         }
     }
+}
+
+void crossover_values(const CompiledSpec& plan, const std::vector<FieldValue>& a, const std::vector<FieldValue>& b,
+                      std::vector<FieldValue>& child, Rng& rng) {
+    const auto& spec = plan.spec;
+    child = a;
+    for (size_t i = 0; i < spec.fields.size(); ++i) {
+        if (i >= b.size()) {
+            break;
+        }
+        const auto& f = spec.fields[i];
+        const auto& cf = plan.fields[i];
+        if (f.kind == FieldKind::Bytes || f.kind == FieldKind::CString) {
+            if (rng.uniform(2) == 0 && !child[i].bytes_val.empty() && !b[i].bytes_val.empty()) {
+                const size_t cut_a = static_cast<size_t>(rng.uniform(child[i].bytes_val.size() + 1));
+                const size_t cut_b = static_cast<size_t>(rng.uniform(b[i].bytes_val.size()));
+                std::vector<uint8_t> merged;
+                merged.reserve(cut_a + (b[i].bytes_val.size() - cut_b));
+                merged.insert(merged.end(), child[i].bytes_val.begin(),
+                              child[i].bytes_val.begin() + static_cast<ptrdiff_t>(cut_a));
+                merged.insert(merged.end(), b[i].bytes_val.begin() + static_cast<ptrdiff_t>(cut_b),
+                              b[i].bytes_val.end());
+                if (merged.size() >= f.min_len && merged.size() <= f.max_len) {
+                    child[i].bytes_val = std::move(merged);
+                } else {
+                    child[i].bytes_val = b[i].bytes_val;
+                }
+            } else if (rng.uniform(2) == 0) {
+                child[i].bytes_val = b[i].bytes_val;
+            }
+        } else if (f.kind == FieldKind::TlvList || f.kind == FieldKind::ChunkList) {
+            auto& dst = child[i].tlv_val;
+            const auto& src = b[i].tlv_val;
+            if (!src.empty()) {
+                const uint64_t strat = rng.uniform(3);
+                if (strat == 0) {
+                    const size_t cut_a = dst.empty() ? 0 : static_cast<size_t>(rng.uniform(dst.size() + 1));
+                    const size_t cut_b = static_cast<size_t>(rng.uniform(src.size()));
+                    dst.resize(cut_a);
+                    for (size_t k = cut_b; k < src.size() && dst.size() < f.max_items; ++k) {
+                        dst.push_back(src[k]);
+                    }
+                } else if (strat == 1 && dst.size() < f.max_items) {
+                    const size_t sidx = static_cast<size_t>(rng.uniform(src.size()));
+                    const size_t pos = static_cast<size_t>(rng.uniform(dst.size() + 1));
+                    dst.insert(dst.begin() + static_cast<ptrdiff_t>(pos), src[sidx]);
+                } else if (!dst.empty()) {
+                    const size_t didx = static_cast<size_t>(rng.uniform(dst.size()));
+                    const size_t sidx = static_cast<size_t>(rng.uniform(src.size()));
+                    if (rng.uniform(2) == 0) {
+                        dst[didx] = src[sidx];
+                    } else {
+                        dst[didx].value = src[sidx].value;
+                    }
+                }
+                while (dst.size() < f.min_items) {
+                    dst.push_back(generate_tlv_item(f, rng));
+                }
+            }
+        } else if (f.kind == FieldKind::Repeat && cf.sub_plan) {
+            auto& dst = child[i].repeat_values;
+            const auto& src = b[i].repeat_values;
+            if (!src.empty()) {
+                const uint64_t strat = rng.uniform(3);
+                if (strat == 0) {
+                    const size_t cut_a = dst.empty() ? 0 : static_cast<size_t>(rng.uniform(dst.size() + 1));
+                    const size_t cut_b = static_cast<size_t>(rng.uniform(src.size()));
+                    dst.resize(cut_a);
+                    for (size_t k = cut_b; k < src.size() && dst.size() < f.max_items; ++k) {
+                        dst.push_back(src[k]);
+                    }
+                } else if (strat == 1 && dst.size() < f.max_items) {
+                    const size_t sidx = static_cast<size_t>(rng.uniform(src.size()));
+                    const size_t pos = static_cast<size_t>(rng.uniform(dst.size() + 1));
+                    dst.insert(dst.begin() + static_cast<ptrdiff_t>(pos), src[sidx]);
+                } else if (!dst.empty()) {
+                    const size_t didx = static_cast<size_t>(rng.uniform(dst.size()));
+                    const size_t sidx = static_cast<size_t>(rng.uniform(src.size()));
+                    std::vector<FieldValue> merged_item;
+                    crossover_values(*cf.sub_plan, dst[didx], src[sidx], merged_item, rng);
+                    dst[didx] = std::move(merged_item);
+                }
+                while (dst.size() < f.min_items) {
+                    std::vector<FieldValue> fresh;
+                    generate_values_into(*cf.sub_plan, fresh, rng, false);
+                    dst.push_back(std::move(fresh));
+                }
+            }
+        } else if (f.kind == FieldKind::Struct && cf.sub_plan) {
+            if (child[i].struct_values.size() == cf.sub_plan->spec.fields.size() &&
+                b[i].struct_values.size() == cf.sub_plan->spec.fields.size()) {
+                std::vector<FieldValue> merged_sub;
+                crossover_values(*cf.sub_plan, child[i].struct_values, b[i].struct_values, merged_sub, rng);
+                child[i].struct_values = std::move(merged_sub);
+            } else if (rng.uniform(2) == 0) {
+                child[i].struct_values = b[i].struct_values;
+            }
+        } else if (f.kind == FieldKind::Switch) {
+            if (child[i].switch_case_idx == b[i].switch_case_idx &&
+                child[i].switch_values.size() == b[i].switch_values.size()) {
+                const auto [cidx, bplan] =
+                    internal::resolve_compiled_switch(f, cf, [&]() -> uint64_t {
+                        uint64_t d = 0;
+                        (void)get_discriminator_val(plan, child, i, d);
+                        return d;
+                    }());
+                (void)cidx;
+                if (bplan) {
+                    std::vector<FieldValue> merged_sub;
+                    crossover_values(*bplan, child[i].switch_values, b[i].switch_values, merged_sub, rng);
+                    child[i].switch_values = std::move(merged_sub);
+                }
+            } else if (rng.uniform(2) == 0) {
+                uint64_t b_disc = 0;
+                if (get_discriminator_val(plan, b, i, b_disc) && set_discriminator_val(plan, child, i, b_disc)) {
+                    child[i] = b[i];
+                }
+            }
+        } else if (rng.uniform(2) == 0) {
+            child[i] = b[i];
+        }
+    }
+    sync_switch_values(plan, child, rng);
 }
 
 } // namespace
@@ -551,6 +930,89 @@ class WorkspaceLease {
 
 } // namespace
 
+std::vector<std::vector<uint8_t>> load_dict_file(const std::string& path) {
+    std::ifstream ifs(path);
+    if (!ifs) {
+        throw std::runtime_error("cannot open dictionary file: " + path);
+    }
+    auto hex_nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        if (c >= 'A' && c <= 'F') {
+            return c - 'A' + 10;
+        }
+        return -1;
+    };
+    std::vector<std::vector<uint8_t>> tokens;
+    std::string line;
+    size_t lineno = 0;
+    while (std::getline(ifs, line)) {
+        ++lineno;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        size_t s = 0;
+        while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) {
+            ++s;
+        }
+        if (s >= line.size() || line[s] == '#') {
+            continue;
+        }
+        const size_t q1 = line.find('"', s);
+        if (q1 == std::string::npos) {
+            throw std::runtime_error("malformed dict entry at line " + std::to_string(lineno) + ": " + path);
+        }
+        std::vector<uint8_t> tok;
+        size_t p = q1 + 1;
+        bool closed = false;
+        while (p < line.size()) {
+            const char c = line[p++];
+            if (c == '"') {
+                closed = true;
+                break;
+            }
+            if (c == '\\') {
+                if (p >= line.size()) {
+                    throw std::runtime_error("dangling escape in dict line " + std::to_string(lineno));
+                }
+                const char e = line[p++];
+                if (e == 'x' && p + 1 < line.size()) {
+                    const int hi = hex_nib(line[p]);
+                    const int lo = hex_nib(line[p + 1]);
+                    if (hi < 0 || lo < 0) {
+                        throw std::runtime_error("invalid \\x escape in dict line " + std::to_string(lineno));
+                    }
+                    tok.push_back(static_cast<uint8_t>((hi << 4) | lo));
+                    p += 2;
+                } else if (e == 'n') {
+                    tok.push_back('\n');
+                } else if (e == 'r') {
+                    tok.push_back('\r');
+                } else if (e == 't') {
+                    tok.push_back('\t');
+                } else if (e == '\\' || e == '"') {
+                    tok.push_back(static_cast<uint8_t>(e));
+                } else {
+                    tok.push_back(static_cast<uint8_t>(e));
+                }
+            } else {
+                tok.push_back(static_cast<uint8_t>(c));
+            }
+        }
+        if (!closed) {
+            throw std::runtime_error("unterminated quote in dict line " + std::to_string(lineno));
+        }
+        if (!tok.empty()) {
+            tokens.push_back(std::move(tok));
+        }
+    }
+    return tokens;
+}
+
 MutatorConfig mutator_config_from_env() noexcept {
     MutatorConfig cfg;
     auto read_pct = [](const char* name, uint32_t def) noexcept -> uint32_t {
@@ -569,6 +1031,13 @@ MutatorConfig mutator_config_from_env() noexcept {
     cfg.bad_length_percent = read_pct("MUTFORGE_BAD_LENGTH_PCT", cfg.bad_length_percent);
     cfg.bad_checksum_percent = read_pct("MUTFORGE_BAD_CHECKSUM_PCT", cfg.bad_checksum_percent);
     cfg.raw_fallback_percent = read_pct("MUTFORGE_RAW_FALLBACK_PCT", cfg.raw_fallback_percent);
+    if (const char* dict_path = std::getenv("MUTFORGE_DICT"); dict_path && *dict_path) {
+        try {
+            cfg.dict_tokens = load_dict_file(dict_path);
+        } catch (...) {
+            // Keep default empty dict if optional env var cannot be loaded.
+        }
+    }
     return cfg;
 }
 
@@ -617,6 +1086,22 @@ std::vector<uint8_t> StructureMutator::generate_bytes(uint64_t seed, size_t max_
     return res.bytes;
 }
 
+bool StructureMutator::repair(std::span<const uint8_t> input, std::vector<uint8_t>& out) const {
+    const auto& plan = *impl_->plan;
+    const bool allow_shared = input.size() <= plan.spec.max_frame_size;
+    WorkspaceLease lease(impl_->ws_busy, impl_->ws, allow_shared);
+    MutatorWorkspace& ws = lease.get();
+    if (!internal::parse_values_compiled(plan, input, ws.inst)) {
+        return false;
+    }
+    internal::serialize_values_compiled(plan, ws.inst, true, ws.serialized, ws.ser_ws);
+    out = ws.serialized.bytes;
+    if (lease.is_shared() && ((++ws.calls_since_bound & 255U) == 0U)) {
+        ws.shrink_if_oversized(plan.spec);
+    }
+    return true;
+}
+
 size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uint32_t seed,
                                 RawMutateFn raw_mutator) const {
     if (max_size == 0) {
@@ -644,7 +1129,7 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
     bool discriminator_changed = false;
     for (size_t op = 0; op < num_ops && !plan.mutable_fields.empty(); ++op) {
         const size_t fidx = plan.mutable_fields[static_cast<size_t>(rng.uniform(plan.mutable_fields.size()))];
-        if (mutate_single_field(plan, ws.inst, fidx, rng, raw_mutator, ws.raw_scratch)) {
+        if (mutate_single_field(plan, ws.inst, fidx, rng, raw_mutator, ws.raw_scratch, cfg.dict_tokens)) {
             discriminator_changed = true;
         }
     }
@@ -660,15 +1145,32 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
         internal::serialize_values_compiled(plan, ws.inst, true, ws.serialized, ws.ser_ws);
     }
 
-    // Rarely inject malformed length or checksum so parser reject paths also get tested.
+    // Rarely inject malformed length/count or checksum so parser reject paths also get tested.
     if (cfg.bad_length_percent > 0 && rng.uniform(100) < cfg.bad_length_percent) {
         for (size_t i = 0; i < spec.fields.size(); ++i) {
-            if (spec.fields[i].kind == FieldKind::LengthOf) {
+            const auto& f = spec.fields[i];
+            if (f.kind == FieldKind::LengthOf && f.varint_encoding == VarIntEncoding::Fixed) {
                 const auto [off, w] = ws.serialized.field_spans[i];
                 if (off + w <= ws.serialized.bytes.size()) {
-                    const uint64_t cur = read_uint(ws.serialized.bytes, off, w, spec.fields[i].endian);
+                    const uint64_t cur = read_uint(ws.serialized.bytes, off, w, f.endian);
                     write_uint(ws.serialized.bytes, off, (cur ^ (1ULL << rng.uniform(w * 8))) & width_mask(w), w,
-                               spec.fields[i].endian);
+                               f.endian);
+                }
+                break;
+            }
+            if (f.kind == FieldKind::LengthOf && f.varint_encoding != VarIntEncoding::Fixed) {
+                const auto [off, w] = ws.serialized.field_spans[i];
+                if (w > 0 && off < ws.serialized.bytes.size()) {
+                    // Flip a payload bit without breaking varint continuation bit 0x80.
+                    ws.serialized.bytes[off] ^= 0x01U;
+                }
+                break;
+            }
+            if (f.kind == FieldKind::CountOf) {
+                const auto [off, w] = ws.serialized.field_spans[i];
+                if (off + w <= ws.serialized.bytes.size()) {
+                    const uint64_t cur = read_uint(ws.serialized.bytes, off, w, f.endian);
+                    write_uint(ws.serialized.bytes, off, (cur + 1ULL) & width_mask(w), w, f.endian);
                 }
                 break;
             }
@@ -722,43 +1224,7 @@ size_t StructureMutator::crossover(std::span<const uint8_t> data1, std::span<con
         ws.second = ws.inst;
     }
 
-    ws.child = ws.inst;
-    for (size_t i = 0; i < spec.fields.size(); ++i) {
-        const auto& f = spec.fields[i];
-        if (f.kind == FieldKind::TlvList || f.kind == FieldKind::ChunkList) {
-            auto& dst = ws.child[i].tlv_val;
-            const auto& src = ws.second[i].tlv_val;
-            if (!src.empty()) {
-                const size_t cut_a = dst.empty() ? 0 : static_cast<size_t>(rng.uniform(dst.size() + 1));
-                const size_t cut_b = static_cast<size_t>(rng.uniform(src.size()));
-                dst.resize(cut_a);
-                for (size_t k = cut_b; k < src.size() && dst.size() < f.max_items; ++k) {
-                    dst.push_back(src[k]);
-                }
-                while (dst.size() < f.min_items) {
-                    dst.push_back(generate_tlv_item(f, rng));
-                }
-            }
-        } else if (f.kind == FieldKind::Switch) {
-            if (ws.child[i].switch_case_idx == ws.second[i].switch_case_idx &&
-                ws.child[i].switch_values.size() == ws.second[i].switch_values.size()) {
-                for (size_t k = 0; k < ws.child[i].switch_values.size(); ++k) {
-                    if (rng.uniform(2) == 0) {
-                        ws.child[i].switch_values[k] = ws.second[i].switch_values[k];
-                    }
-                }
-            } else if (rng.uniform(2) == 0) {
-                uint64_t b_disc = 0;
-                if (get_discriminator_val(plan, ws.second, i, b_disc) &&
-                    set_discriminator_val(plan, ws.child, i, b_disc)) {
-                    ws.child[i] = ws.second[i];
-                }
-            }
-        } else if (rng.uniform(2) == 0) {
-            ws.child[i] = ws.second[i];
-        }
-    }
-    sync_switch_values(plan, ws.child, rng);
+    crossover_values(plan, ws.inst, ws.second, ws.child, rng);
 
     internal::serialize_values_compiled(plan, ws.child, true, ws.serialized, ws.ser_ws);
     if (ws.serialized.bytes.size() > max_out_size) {
