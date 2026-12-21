@@ -16,9 +16,9 @@ export MUTFORGE_MODBUS_WORK="$WORK_DIR"
 export MUTFORGE_BENCH_OUT="$WORK_DIR/bench"
 
 MUTFORGE_BUILD_ONLY=1 \
-  "$REPO_ROOT/benchmarks/libmodbus/run_bench.sh" "$BUILD_DIR" 0
+  bash "$REPO_ROOT/benchmarks/libmodbus/run_bench.sh" "$BUILD_DIR" 0
 
-"$REPO_ROOT/benchmarks/libmodbus/run_bench.sh" "$BUILD_DIR" "$DURATION" \
+bash "$REPO_ROOT/benchmarks/libmodbus/run_bench.sh" "$BUILD_DIR" "$DURATION" \
   | tee "$WORK_DIR/quickstart.log"
 
 cat <<EOF
