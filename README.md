@@ -8,7 +8,7 @@ Zero-dependency C++20 structure-aware mutator, coverage frontier analyzer, and c
 
 ## Overview
 
-MutForge loads a declarative JSON [FrameSpec](docs/framespec.md) (`const_bytes`, `uint`, `varint`, `bitfield`, `bytes`, `cstring`, `length_of`, `count_of`, `checksum`, `tlv_list`, `chunk_list`, `switch`, `repeat`, `struct`, `$defs`/`ref`) and repairs lengths (fixed or varint), item counts, bitfields, and checksums (`crc32_ieee`, `crc16_modbus`, `adler32`, `sum16`, `inet_csum16`, `xor8`) in native C++20 on every mutation.
+MutForge loads a declarative JSON [FrameSpec](docs/framespec.md) (`const_bytes`, `uint`, `varint`, `bitfield`, `bytes` with optional `charset`, `cstring`, `length_of`, `count_of`, `checksum`, `tlv_list`, `chunk_list`, `switch`, `repeat`, `struct`, `$defs`/`ref`) and repairs lengths (fixed or varint), item counts, bitfields, and checksums (`crc32_ieee`, `crc16_modbus`, `adler32`, `sum16`, `inet_csum16`, `xor8`) in native C++20 on every mutation.
 
 Components:
 - `mutforge::fuzzer_rt` — static library exporting `LLVMFuzzerCustomMutator` and `LLVMFuzzerCustomCrossOver` (fails closed at startup if `MUTFORGE_SPEC` cannot be loaded, and writes a per-PID atomic SHA-256 handshake verified by `fuzz --spec` and `bench`)
@@ -79,7 +79,7 @@ Scaffold a full dual-mode target project or a spec skeleton from C/C++ source, e
 Link `mutforge::fuzzer_rt` without modifying `LLVMFuzzerTestOneInput`:
 
 ```cmake
-find_package(mutforge 0.5 REQUIRED)
+find_package(mutforge 0.6 REQUIRED)
 target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
 ```
 
@@ -152,6 +152,12 @@ CRASH=$(find ./bench_demo/mutforge/artifacts -type f | head -n 1)
 
 Tools: `mutforge_extract_ir`, `mutforge_draft_spec`, `mutforge_extract_dict`, `mutforge_validate_spec`, `mutforge_inspect_sample`, `mutforge_repair_sample`, `mutforge_run_fuzz`, `mutforge_stuck_branches`, `mutforge_prove_crash`, `mutforge_verify_patch`.
 
+## Real-World Findings
+
+- **`COVESA/vsomeip` v3.8.1** (`ac38f68`) — 1-byte heap buffer over-read & `size_t` overflow in `deserializer::look_ahead()` (all 3 overloads, hit in 0.10s via standalone SOME/IP-SD harness); fix submitted in [PR #1084](https://github.com/COVESA/vsomeip/pull/1084) (fixes `#1083`).
+- **`nanomq/NanoNNG`** (`87c4034`) — NULL pointer passed to `memchr()` on empty MQTT v5 `RESPONSE_TOPIC` across 3 property validators (hit in 4.05s); fix submitted in [PR #1748](https://github.com/nanomq/NanoNNG/pull/1748).
+- Additional finding(s) are currently under coordinated disclosure.
+
 ## Benchmarks
 
 Measured on Linux x86_64 (WSL2) with Clang 14 (`-fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping`). Both engines start from **0 initial seeds** (empty corpus) under identical time budgets. Raw multi-run benchmark bundles are attached to GitHub Releases rather than committed to git.
@@ -189,10 +195,10 @@ Spec: [benchmarks/c-ares/cares_dns.spec.json](benchmarks/c-ares/cares_dns.spec.j
 
 | Engine | Median Branch Coverage | Median Line Coverage | Median exec/s | Wins (3 pairs) | Coverage Scope |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| Plain LibFuzzer | **56.52%** | **60.97%** | 78,597 | 3/3 | `campaign` (complete) |
-| MutForge | 55.67% (-0.85 pp) | 60.08% (-0.89 pp) | 29,261 | 0/3 | `campaign` (complete) |
+| Plain LibFuzzer | **56.69%** | **61.19%** | 69,340 | 3/3 | `campaign` (complete) |
+| MutForge | 55.88% (-0.81 pp) | 60.24% (-0.94 pp) | 35,973 | 0/3 | `campaign` (complete) |
 
-DNS wire parsing in `c-ares` has no checksums or multi-byte magic gates, and `cares_dns.spec.json` does not model DNS compression pointers; `mutforge frontier` guided adding `HINFO`/`SIG`/`TLSA`/`SVCB`/`HTTPS`, ASCII labels, and `flags.z` (narrowing the gap from -1.05 pp to -0.85 pp), while per-character `repeat` labels lowered MutForge's throughput to ~0.37× Plain LibFuzzer.
+DNS wire parsing in `c-ares` has no checksums or multi-byte magic gates, and `cares_dns.spec.json` does not model DNS compression pointers. Switching labels from per-character `repeat` to native `bytes` with `charset` (`alnum`/`printable`) raised MutForge throughput from **29,261 to 35,973 exec/s (+22.9%, 0.37× → 0.52× Plain)** and lifted median branch coverage from **55.67% to 55.88%** (narrowing the gap from -0.85 pp to -0.81 pp; -1.05 pp in the initial pass).
 
 ### `obgm/libcoap` v4.3.5 (`coap_pdu.c`, UDP, no checksum, 20s)
 

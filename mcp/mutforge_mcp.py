@@ -19,7 +19,7 @@ import time
 from collections import deque
 from typing import Any
 
-SERVER_INFO = {"name": "mutforge-mcp", "version": "0.5.0"}
+SERVER_INFO = {"name": "mutforge-mcp", "version": "0.6.0"}
 PROTOCOL_VERSION = "2024-11-05"
 MAX_CANCELLED_IDS = 1024
 

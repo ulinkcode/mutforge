@@ -8,7 +8,7 @@
 
 ## 简介
 
-MutForge 通过声明式 JSON（[FrameSpec 参考文档](docs/framespec.md)）描述二进制协议帧或多帧流结构（`const_bytes`、`uint`、`varint`、`bitfield`、`bytes`、`cstring`、`length_of`、`count_of`、`checksum`、`tlv_list`、`chunk_list`、`switch`、`repeat`、`struct`、`$defs`/`ref`），在原生 C++20 变异热路径中自动维护长度（定长/变长）、条目计数、位域与校验和（`crc32_ieee`、`crc16_modbus`、`adler32`、`sum16`、`inet_csum16`、`xor8`）。
+MutForge 通过声明式 JSON（[FrameSpec 参考文档](docs/framespec.md)）描述二进制协议帧或多帧流结构（`const_bytes`、`uint`、`varint`、`bitfield`、`bytes`（支持可选 `charset`）、`cstring`、`length_of`、`count_of`、`checksum`、`tlv_list`、`chunk_list`、`switch`、`repeat`、`struct`、`$defs`/`ref`），在原生 C++20 变异热路径中自动维护长度（定长/变长）、条目计数、位域与校验和（`crc32_ieee`、`crc16_modbus`、`adler32`、`sum16`、`inet_csum16`、`xor8`）。
 
 核心组件：
 - `mutforge::fuzzer_rt` — 静态库，导出 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`（`MUTFORGE_SPEC` 无效时进程启动即 fail-closed 退出，并写入按 PID 隔离的原子 SHA-256 握手标记供 `fuzz --spec` / `bench` 校验）
@@ -79,7 +79,7 @@ cmake --install build --prefix /usr/local
 通过 `find_package(mutforge)` 链接 `mutforge::fuzzer_rt`，无需修改 `LLVMFuzzerTestOneInput`：
 
 ```cmake
-find_package(mutforge 0.5 REQUIRED)
+find_package(mutforge 0.6 REQUIRED)
 target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
 ```
 
@@ -152,6 +152,12 @@ CRASH=$(find ./bench_demo/mutforge/artifacts -type f | head -n 1)
 
 提供工具：`mutforge_extract_ir`、`mutforge_draft_spec`、`mutforge_extract_dict`、`mutforge_validate_spec`、`mutforge_inspect_sample`、`mutforge_repair_sample`、`mutforge_run_fuzz`、`mutforge_stuck_branches`、`mutforge_prove_crash`、`mutforge_verify_patch`。
 
+## 实战发现
+
+- **`COVESA/vsomeip` v3.8.1**（`ac38f68`）— `deserializer::look_ahead()` 全部 3 个重载存在 off-by-one 1B 堆越界读与 `size_t` 溢出（独立 SOME/IP-SD harness 0.10s 命中）；修复已提交 [PR #1084](https://github.com/COVESA/vsomeip/pull/1084)（关联 `#1083`）。
+- **`nanomq/NanoNNG`**（`87c4034`）— 3 处属性校验器对空 MQTT v5 `RESPONSE_TOPIC` 向 `memchr()` 传入 `NULL`（4.05s 命中）；修复已提交 [PR #1748](https://github.com/nanomq/NanoNNG/pull/1748)。
+- 另有发现正处于协调披露流程中。
+
 ## 实测数据
 
 环境：Linux x86_64（WSL2），Clang 14（`-fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping`）。对比双方均从 **0 个初始种子**（完全空目录）出发，时间预算相同。多轮基准原始数据随 GitHub Release 附件归档，不直接提交进代码仓。
@@ -189,10 +195,10 @@ LibFuzzer 触发首个崩溃后会提前终止且 ASan 退出前未刷新 `.prof
 
 | 引擎 | 中位分支覆盖率 | 中位行覆盖率 | 中位 exec/s | 胜场（3 组） | 覆盖范围 |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| Plain LibFuzzer | **56.52%** | **60.97%** | 78,597 | 3/3 | `campaign`（完整） |
-| MutForge | 55.67% (-0.85 pp) | 60.08% (-0.89 pp) | 29,261 | 0/3 | `campaign`（完整） |
+| Plain LibFuzzer | **56.69%** | **61.19%** | 69,340 | 3/3 | `campaign`（完整） |
+| MutForge | 55.88% (-0.81 pp) | 60.24% (-0.94 pp) | 35,973 | 0/3 | `campaign`（完整） |
 
-`c-ares` DNS 报文没有校验和或多字节魔数门禁，且 `cares_dns.spec.json` 未建模压缩指针；首轮用 `mutforge frontier` 补齐 `HINFO`/`SIG`/`TLSA`/`SVCB`/`HTTPS`、合法 ASCII 标签及 `flags.z` 后，分支差距从 -1.05 pp 收窄到 -0.85 pp，但逐字符 `repeat` 拉低了吞吐（约为 Plain 的 0.37×）。
+`c-ares` DNS 报文没有校验和或多字节魔数门禁，且 `cares_dns.spec.json` 未建模压缩指针。将标签从逐字符 `repeat` 替换为原生 `bytes` + `charset`（`alnum`/`printable`）后，MutForge 吞吐从 **29,261 提升至 35,973 exec/s（+22.9%，由 Plain 的 0.37× 升至 0.52×）**，中位分支覆盖率从 **55.67% 升至 55.88%**（与 Plain 的差距从最初 -1.05 pp 收窄至 -0.85 pp → **-0.81 pp**）。
 
 ### `obgm/libcoap` v4.3.5（`coap_pdu.c`，UDP，无校验和，20s）
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0
+
+### Added
+- **Native `charset` on `bytes` plus `alnum` and `hex` charsets**: `FieldKind::Bytes` now accepts optional `"charset"` (`"any"` default / `"ascii"` / `"printable"` / `"alnum"` / `"hex"`), enforced across parsing, strict validation, JSON Schema, generation, and mutation (`tests/test_frame_spec.cpp`, `tests/test_mutator.cpp`, `tests/test_schema_parity.py`).
+- **Real-world findings section**: documented public upstream fixes found with MutForge (`COVESA/vsomeip` PR #1084 and `nanomq/NanoNNG` PR #1748) in `README.md` and `README.zh-CN.md`.
+
+### Changed
+- **Refined `c-ares` benchmark (`benchmarks/c-ares/cares_dns.spec.json`)**: replaced per-character `repeat` DNS labels/strings with native `length_of` + `bytes` (`charset: "alnum"` / `"printable"`). In paired 3×60s runs on `c-ares v1.34.9`, MutForge throughput improved from **29,261 to 35,973 exec/s (+22.9%)** and median branch coverage improved from **55.67% to 55.88%** (-0.85 pp → -0.81 pp vs Plain LibFuzzer).
+- Bumped project version, `mutforge init` SDK requirement, and MCP server version to `0.6.0`.
+
+### Fixed
+- **Multi-job `crash_found` coverage fallback (`9288ada`)**: extracted `merge_and_analyze_profraws()` in `src/cli/campaign_runner.cpp`; when a multi-job campaign produces a non-empty coordinator `.profraw` with zero executed target counters despite `total_runs > 0`, MutForge now falls back to corpus+artifact replay and accurately reports `coverage_scope` / `coverage_complete` (with regression coverage in `tests/test_cli_contracts.py`).
+
 ## 0.5.0
 
 ### Added

@@ -117,7 +117,7 @@ jobs:
           cat > /tmp/mf_consumer/CMakeLists.txt << 'EOF'
           cmake_minimum_required(VERSION 3.20)
           project(consumer LANGUAGES CXX)
-          find_package(mutforge 0.5 REQUIRED)
+          find_package(mutforge 0.6 REQUIRED)
           add_executable(consumer_rt main_rt.cpp)
           target_link_libraries(consumer_rt PRIVATE mutforge::fuzzer_rt)
           add_executable(consumer_core main_core.cpp)

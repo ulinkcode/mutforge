@@ -5,7 +5,7 @@
 #include <vector>
 
 #ifndef MUTFORGE_VERSION
-#define MUTFORGE_VERSION "0.5.0"
+#define MUTFORGE_VERSION "0.6.0"
 #endif
 
 namespace {

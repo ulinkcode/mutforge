@@ -385,7 +385,7 @@ def main() -> int:
         assert Path(init_json["spec_path"]).is_file()
         assert Path(init_json["harness_path"]).is_file()
         assert Path(init_json["cmake_path"]).is_file()
-        assert "find_package(mutforge 0.5 REQUIRED)" in Path(init_json["cmake_path"]).read_text(encoding="utf-8")
+        assert "find_package(mutforge 0.6 REQUIRED)" in Path(init_json["cmake_path"]).read_text(encoding="utf-8")
         assert run_cli([mutforge, "validate", init_json["spec_path"]], caller).returncode == 0
 
         # Round 3: `mutforge init --symbol` rejects invalid C identifiers, and `mutforge draft` warns on

@@ -139,7 +139,7 @@ std::string make_cmake(const std::string& proto) {
     oss << "cmake_minimum_required(VERSION 3.20)\n"
         << "project(fuzz_" << proto << " LANGUAGES C CXX)\n\n"
         << "set(CMAKE_CXX_STANDARD 20)\n"
-        << "find_package(mutforge 0.5 REQUIRED)\n\n"
+        << "find_package(mutforge 0.6 REQUIRED)\n\n"
         << "set(FUZZ_FLAGS -fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping -g -O1)\n\n"
         << "add_executable(fuzz_" << proto << "_plain fuzz_" << proto << ".cpp)\n"
         << "target_compile_options(fuzz_" << proto << "_plain PRIVATE ${FUZZ_FLAGS})\n"
