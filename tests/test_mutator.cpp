@@ -427,4 +427,35 @@ MF_TEST(mutator_config_from_env_strict_rejects_bad_dict) {
     unsetenv("MUTFORGE_DICT");
 }
 
+MF_TEST(bytes_charset_preserved_during_generate_and_mutate) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "bytes_charset_mut",
+      "max_frame_size": 128,
+      "fields": [
+        { "name": "label_len", "type": "length_of", "width": 1, "target": "label" },
+        { "name": "label", "type": "bytes", "length_field": "label_len", "min_len": 1, "max_len": 16, "charset": "alnum" },
+        { "name": "hex_id", "type": "bytes", "min_len": 4, "max_len": 4, "charset": "hex" }
+      ]
+    })"));
+    MutatorConfig cfg;
+    cfg.bad_length_percent = 0;
+    cfg.bad_checksum_percent = 0;
+    cfg.raw_fallback_percent = 0;
+    StructureMutator mut(spec, cfg);
+
+    for (uint32_t seed = 1; seed <= 100; ++seed) {
+        auto gen = mut.generate_bytes(seed, 128);
+        std::string reason;
+        MF_EXPECT(validate_sample_strict(spec, gen, &reason));
+    }
+
+    std::vector<uint8_t> buf(128, 0);
+    size_t sz = 0;
+    for (uint32_t seed = 1; seed <= 200; ++seed) {
+        sz = mut.mutate(buf.data(), sz, buf.size(), seed);
+        std::string reason;
+        MF_EXPECT(validate_sample_strict(spec, {buf.data(), sz}, &reason));
+    }
+}
+
 int main() { return mutforge::test::run_all(); }

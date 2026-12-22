@@ -25,9 +25,11 @@ enum class VarIntEncoding {
 };
 
 enum class StringCharset {
-    Any,       // Any byte except terminator
-    Ascii,     // 0x01..0x7F excluding terminator
-    Printable, // 0x20..0x7E excluding terminator
+    Any,       // Any byte (for cstring: excluding terminator)
+    Ascii,     // 0x01..0x7F (for cstring: excluding terminator)
+    Printable, // 0x20..0x7E (for cstring: excluding terminator)
+    Alnum,     // [0-9A-Za-z]
+    Hex,       // [0-9a-fA-F]
 };
 
 enum class FieldKind {

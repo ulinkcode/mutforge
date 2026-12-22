@@ -120,6 +120,20 @@ bool check_values_constraints(const CompiledSpec& plan, std::span<const FieldVal
                          std::to_string(f.min_len) + ", " + std::to_string(f.max_len) + "]";
                 return false;
             }
+            if (f.charset != StringCharset::Any) {
+                for (uint8_t b : val.bytes_val) {
+                    const bool ok = (f.charset == StringCharset::Printable && b >= 0x20U && b <= 0x7EU) ||
+                                    (f.charset == StringCharset::Ascii && b >= 0x01U && b <= 0x7FU) ||
+                                    (f.charset == StringCharset::Alnum &&
+                                     ((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z'))) ||
+                                    (f.charset == StringCharset::Hex &&
+                                     ((b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')));
+                    if (!ok) {
+                        reason = "bytes field '" + f.name + "' contains byte outside configured charset";
+                        return false;
+                    }
+                }
+            }
             break;
         case FieldKind::CString:
             if (val.bytes_val.size() < f.min_len || val.bytes_val.size() > f.max_len) {
@@ -132,12 +146,15 @@ bool check_values_constraints(const CompiledSpec& plan, std::span<const FieldVal
                     reason = "cstring field '" + f.name + "' contains embedded terminator byte";
                     return false;
                 }
-                if (f.charset == StringCharset::Printable && (b < 0x20U || b > 0x7EU)) {
-                    reason = "cstring field '" + f.name + "' contains non-printable byte";
-                    return false;
-                }
-                if (f.charset == StringCharset::Ascii && (b == 0x00U || b > 0x7FU)) {
-                    reason = "cstring field '" + f.name + "' contains non-ASCII byte";
+                const bool ok = (f.charset == StringCharset::Any) ||
+                                (f.charset == StringCharset::Printable && b >= 0x20U && b <= 0x7EU) ||
+                                (f.charset == StringCharset::Ascii && b >= 0x01U && b <= 0x7FU) ||
+                                (f.charset == StringCharset::Alnum &&
+                                 ((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z'))) ||
+                                (f.charset == StringCharset::Hex &&
+                                 ((b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')));
+                if (!ok) {
+                    reason = "cstring field '" + f.name + "' contains byte outside configured charset";
                     return false;
                 }
             }

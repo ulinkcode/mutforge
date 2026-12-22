@@ -209,6 +209,30 @@ def main() -> int:
             False,
             {"name": "bad_cnt", "fields": [{"name": "c", "type": "count_of", "width": 1}]},
         ),
+        (
+            "valid_bytes_charset_alnum",
+            True,
+            {
+                "name": "ok_bytes_cs",
+                "fields": [
+                    {"name": "len", "type": "length_of", "width": 1, "target": "label"},
+                    {"name": "label", "type": "bytes", "length_field": "len", "min_len": 1, "max_len": 8, "charset": "alnum"},
+                ],
+            },
+        ),
+        (
+            "valid_cstring_charset_hex",
+            True,
+            {
+                "name": "ok_cstr_cs",
+                "fields": [{"name": "tok", "type": "cstring", "min_len": 2, "max_len": 8, "charset": "hex"}],
+            },
+        ),
+        (
+            "invalid_bytes_charset",
+            False,
+            {"name": "bad_bytes_cs", "fields": [{"name": "b", "type": "bytes", "charset": "latin1"}]},
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="mf_schema_parity_") as tmp:

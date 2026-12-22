@@ -43,10 +43,16 @@ StringCharset parse_string_charset(std::string_view s) {
     if (s == "ascii") {
         return StringCharset::Ascii;
     }
+    if (s == "alnum") {
+        return StringCharset::Alnum;
+    }
+    if (s == "hex") {
+        return StringCharset::Hex;
+    }
     if (s == "any") {
         return StringCharset::Any;
     }
-    throw std::runtime_error("invalid cstring charset: " + std::string(s));
+    throw std::runtime_error("invalid charset: " + std::string(s));
 }
 
 bool is_scalar_source_kind(FieldKind k) noexcept {
@@ -429,8 +435,10 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                                          ") != width*8 (" + std::to_string(f.width * 8) + ")");
             }
         } else if (type == "bytes") {
-            check_allowed_keys(fj, {"name", "type", "description", "min_len", "max_len", "length_field"}, fctx);
+            check_allowed_keys(fj, {"name", "type", "description", "min_len", "max_len", "length_field", "charset"},
+                               fctx);
             f.kind = FieldKind::Bytes;
+            f.charset = StringCharset::Any;
             if (const auto* mn = fj.find("min_len")) {
                 f.min_len = static_cast<size_t>(mn->as_uint());
             }
@@ -439,6 +447,9 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             }
             if (f.min_len > f.max_len) {
                 throw std::runtime_error("bytes field min_len > max_len: " + f.name);
+            }
+            if (const auto* cs = fj.find("charset")) {
+                f.charset = parse_string_charset(cs->as_string());
             }
             if (const auto* lf = fj.find("length_field")) {
                 f.length_field = lf->as_string();
@@ -494,6 +505,7 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 fj, {"name", "type", "description", "min_len", "max_len", "terminator", "charset", "length_field"},
                 fctx);
             f.kind = FieldKind::CString;
+            f.charset = StringCharset::Printable;
             f.min_len = 0;
             f.max_len = 64;
             if (const auto* mn = fj.find("min_len")) {

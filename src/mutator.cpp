@@ -153,37 +153,58 @@ uint64_t random_varint_for_field(const FieldSpec& f, Rng& rng, bool strict_valid
     return rng.range(lo, hi);
 }
 
+bool byte_matches_charset(uint8_t b, StringCharset charset) noexcept {
+    switch (charset) {
+    case StringCharset::Any:
+        return true;
+    case StringCharset::Ascii:
+        return b >= 0x01U && b <= 0x7FU;
+    case StringCharset::Printable:
+        return b >= 0x20U && b <= 0x7EU;
+    case StringCharset::Alnum:
+        return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z');
+    case StringCharset::Hex:
+        return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f');
+    }
+    return true;
+}
+
+uint8_t random_charset_byte(StringCharset charset, Rng& rng) noexcept {
+    static constexpr char kAlnum[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    static constexpr char kHex[] = "0123456789abcdefABCDEF";
+    switch (charset) {
+    case StringCharset::Printable:
+        return static_cast<uint8_t>(0x20U + rng.uniform(0x5FU));
+    case StringCharset::Ascii:
+        return static_cast<uint8_t>(1U + rng.uniform(127U));
+    case StringCharset::Alnum:
+        return static_cast<uint8_t>(kAlnum[rng.uniform(sizeof(kAlnum) - 1)]);
+    case StringCharset::Hex:
+        return static_cast<uint8_t>(kHex[rng.uniform(sizeof(kHex) - 1)]);
+    case StringCharset::Any:
+        return static_cast<uint8_t>(rng.uniform(256U));
+    }
+    return static_cast<uint8_t>(rng.uniform(256U));
+}
+
 uint8_t random_cstring_byte(StringCharset charset, uint8_t term, Rng& rng) noexcept {
     for (int tries = 0; tries < 8; ++tries) {
-        uint8_t b = 0;
-        if (charset == StringCharset::Printable) {
-            b = static_cast<uint8_t>(0x20U + rng.uniform(0x5FU));
-        } else if (charset == StringCharset::Ascii) {
-            b = static_cast<uint8_t>(1U + rng.uniform(127U));
-        } else {
-            b = static_cast<uint8_t>(rng.uniform(256U));
-        }
+        const uint8_t b = random_charset_byte(charset, rng);
         if (b != term) {
             return b;
         }
     }
-    if (term != static_cast<uint8_t>('a')) {
+    if (term != static_cast<uint8_t>('a') && byte_matches_charset(static_cast<uint8_t>('a'), charset)) {
         return static_cast<uint8_t>('a');
     }
-    return static_cast<uint8_t>('b');
+    if (term != static_cast<uint8_t>('0') && byte_matches_charset(static_cast<uint8_t>('0'), charset)) {
+        return static_cast<uint8_t>('0');
+    }
+    return static_cast<uint8_t>('1');
 }
 
 bool cstring_byte_allowed(uint8_t b, StringCharset charset, uint8_t term) noexcept {
-    if (b == term) {
-        return false;
-    }
-    if (charset == StringCharset::Printable) {
-        return b >= 0x20U && b <= 0x7EU;
-    }
-    if (charset == StringCharset::Ascii) {
-        return b >= 0x01U && b <= 0x7FU;
-    }
-    return true;
+    return b != term && byte_matches_charset(b, charset);
 }
 
 void maybe_apply_dict_token(std::vector<uint8_t>& buf, size_t min_len, size_t max_len,
@@ -267,7 +288,51 @@ void mutate_cstring_vec(std::vector<uint8_t>& buf, const FieldSpec& f, const std
 }
 
 void mutate_bytes_vec(std::vector<uint8_t>& buf, size_t min_len, size_t max_len, Rng& rng, RawMutateFn raw_mutator,
-                      std::vector<uint8_t>& raw_scratch, const std::vector<std::vector<uint8_t>>& dict) {
+                      std::vector<uint8_t>& raw_scratch, const std::vector<std::vector<uint8_t>>& dict,
+                      StringCharset charset = StringCharset::Any) {
+    if (charset != StringCharset::Any) {
+        if (!dict.empty() && max_len > 0 && rng.uniform(5) == 0) {
+            std::vector<uint8_t> tmp = buf;
+            maybe_apply_dict_token(tmp, min_len, max_len, dict, rng);
+            bool ok = tmp.size() >= min_len && tmp.size() <= max_len;
+            for (uint8_t b : tmp) {
+                if (!byte_matches_charset(b, charset)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                buf = std::move(tmp);
+                return;
+            }
+        }
+        const uint64_t action = rng.uniform(5);
+        if (action == 0 && !buf.empty()) {
+            buf[static_cast<size_t>(rng.uniform(buf.size()))] = random_charset_byte(charset, rng);
+        } else if (action == 1 && !buf.empty()) {
+            const size_t pos = static_cast<size_t>(rng.uniform(buf.size()));
+            const size_t span = std::min(buf.size() - pos, static_cast<size_t>(1 + rng.uniform(4)));
+            for (size_t i = 0; i < span; ++i) {
+                buf[pos + i] = random_charset_byte(charset, rng);
+            }
+        } else if (action == 2 && buf.size() < max_len) {
+            const size_t add = std::min(max_len - buf.size(), static_cast<size_t>(1 + rng.uniform(8)));
+            for (size_t i = 0; i < add; ++i) {
+                buf.push_back(random_charset_byte(charset, rng));
+            }
+        } else if (action == 3 && buf.size() > min_len) {
+            const size_t drop = static_cast<size_t>(1 + rng.uniform(buf.size() - min_len));
+            buf.resize(buf.size() - drop);
+        } else {
+            const size_t target = static_cast<size_t>(rng.range(min_len, std::min<size_t>(max_len, 32)));
+            buf.resize(target);
+            for (auto& b : buf) {
+                b = random_charset_byte(charset, rng);
+            }
+        }
+        return;
+    }
+
     if (!dict.empty() && max_len > 0 && rng.uniform(5) == 0) {
         maybe_apply_dict_token(buf, min_len, max_len, dict, rng);
         return;
@@ -475,8 +540,14 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
             const size_t cap = std::min<size_t>(f.max_len, std::max<size_t>(f.min_len, 32));
             const size_t len = static_cast<size_t>(rng.range(f.min_len, cap));
             val.bytes_val.resize(len);
-            for (auto& b : val.bytes_val) {
-                b = static_cast<uint8_t>(rng.uniform(256));
+            if (f.charset != StringCharset::Any) {
+                for (auto& b : val.bytes_val) {
+                    b = random_charset_byte(f.charset, rng);
+                }
+            } else {
+                for (auto& b : val.bytes_val) {
+                    b = static_cast<uint8_t>(rng.uniform(256));
+                }
             }
             break;
         }
@@ -607,7 +678,7 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
         break;
     }
     case FieldKind::Bytes:
-        mutate_bytes_vec(val.bytes_val, f.min_len, f.max_len, rng, raw_mutator, raw_scratch, dict);
+        mutate_bytes_vec(val.bytes_val, f.min_len, f.max_len, rng, raw_mutator, raw_scratch, dict, f.charset);
         break;
     case FieldKind::CString:
         mutate_cstring_vec(val.bytes_val, f, dict, rng);

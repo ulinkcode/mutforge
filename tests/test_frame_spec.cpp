@@ -695,4 +695,39 @@ MF_TEST(inspect_frame_preserves_wire_offsets_when_varint_length_width_changes) {
     MF_EXPECT(rep.fields[3].matches_repaired);
 }
 
+MF_TEST(bytes_native_charset_validation) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "bytes_charset_test",
+      "max_frame_size": 128,
+      "fields": [
+        { "name": "label_len", "type": "length_of", "width": 1, "target": "label" },
+        { "name": "label", "type": "bytes", "length_field": "label_len", "min_len": 1, "max_len": 16, "charset": "alnum" },
+        { "name": "digest", "type": "bytes", "min_len": 4, "max_len": 4, "charset": "hex" }
+      ]
+    })"));
+
+    const uint8_t good[] = {0x04, 'a', 'Z', '0', '9', 'a', 'B', '0', 'F'};
+    std::string reason;
+    MF_EXPECT(validate_sample_strict(spec, good, &reason));
+
+    const uint8_t bad_alnum[] = {0x04, 'a', '-', '0', '9', 'a', 'B', '0', 'F'};
+    MF_EXPECT(!validate_sample_strict(spec, bad_alnum, &reason));
+    MF_EXPECT(reason.find("charset") != std::string::npos);
+
+    const uint8_t bad_hex[] = {0x04, 'a', 'Z', '0', '9', 'g', 'B', '0', 'F'};
+    MF_EXPECT(!validate_sample_strict(spec, bad_hex, &reason));
+    MF_EXPECT(reason.find("charset") != std::string::npos);
+
+    bool threw = false;
+    try {
+        (void)FrameSpec::from_json(Json::parse(R"({
+          "name": "bad_cs",
+          "fields": [{ "name": "x", "type": "bytes", "charset": "latin1" }]
+        })"));
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    MF_EXPECT(threw);
+}
+
 int main() { return mutforge::test::run_all(); }

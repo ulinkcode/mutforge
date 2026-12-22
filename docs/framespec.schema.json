@@ -29,6 +29,7 @@
     "width": { "type": "integer", "enum": [1, 2, 4, 8] },
     "varint_encoding": { "type": "string", "enum": ["uleb128", "mqtt", "vlq"] },
     "length_encoding": { "type": "string", "enum": ["fixed", "uleb128", "mqtt", "vlq"] },
+    "charset": { "type": "string", "enum": ["any", "ascii", "printable", "alnum", "hex"] },
     "checksum_algo": {
       "type": "string",
       "enum": ["crc32_ieee", "crc32", "crc16_modbus", "adler32", "sum16", "inet_csum16", "xor8"]
@@ -186,6 +187,7 @@
               "name": {}, "type": {}, "description": {},
               "min_len": { "type": "integer", "minimum": 0 },
               "max_len": { "type": "integer", "minimum": 0 },
+              "charset": { "$ref": "#/$defs/charset" },
               "length_field": { "type": "string" }
             }
           }
@@ -199,7 +201,7 @@
               "min_len": { "type": "integer", "minimum": 0 },
               "max_len": { "type": "integer", "minimum": 0 },
               "terminator": { "type": "integer", "minimum": 0, "maximum": 255 },
-              "charset": { "type": "string", "enum": ["printable", "ascii", "any"] },
+              "charset": { "$ref": "#/$defs/charset" },
               "length_field": { "type": "string" }
             }
           }

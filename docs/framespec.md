@@ -32,10 +32,10 @@ MSB-to-LSB packed bit sub-fields inside an integer of `width` (`1|2|4|8`) bytes.
 Each part supports: `name`, `bits` (1–64), `const`, `min`, `max`, `enum`, `length_of` (auto-repaired byte length of a target field), `count_of` (auto-repaired item count of a `repeat`/`tlv_list`/`chunk_list` field), `bias`.
 
 ### `bytes`
-Variable-length byte slice (`min_len`, `max_len`, optional `length_field` referencing an earlier `uint`/`length_of`/`count_of`/`varint` or `bitfield` part).
+Variable-length byte slice (`min_len`, `max_len`, optional `charset`: `"any"` default / `"ascii"` / `"printable"` / `"alnum"` / `"hex"`, optional `length_field` referencing an earlier `uint`/`length_of`/`count_of`/`varint` or `bitfield` part).
 
 ### `cstring`
-Terminated string (`min_len`, `max_len`, `terminator`: `0..255` default `0`, `charset`: `"printable"` default / `"ascii"` / `"any"`, optional `length_field`).
+Terminated string (`min_len`, `max_len`, `terminator`: `0..255` default `0`, `charset`: `"printable"` default / `"ascii"` / `"alnum"` / `"hex"` / `"any"`, optional `length_field`).
 
 ### `length_of`
 Automatically recomputed byte length:
