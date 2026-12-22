@@ -5,44 +5,17 @@
   "max_frame_size": 1024,
   "$defs": {
     "dns_name": [
-      { "name": "label_len", "type": "count_of", "width": 1, "target": "chars" },
-      {
-        "name": "chars",
-        "type": "repeat",
-        "count_field": "label_len",
-        "min_items": 1,
-        "max_items": 6,
-        "item_fields": [
-          { "name": "ch", "type": "u8", "min": 97, "max": 122 }
-        ]
-      },
+      { "name": "label_len", "type": "length_of", "width": 1, "target": "chars" },
+      { "name": "chars", "type": "bytes", "length_field": "label_len", "min_len": 1, "max_len": 6, "charset": "alnum" },
       { "name": "root", "type": "const_bytes", "hex": "00" }
     ],
     "dns_txt_str": [
-      { "name": "tlen", "type": "count_of", "width": 1, "target": "tchars" },
-      {
-        "name": "tchars",
-        "type": "repeat",
-        "count_field": "tlen",
-        "min_items": 0,
-        "max_items": 8,
-        "item_fields": [
-          { "name": "ch", "type": "u8", "min": 32, "max": 126 }
-        ]
-      }
+      { "name": "tlen", "type": "length_of", "width": 1, "target": "tchars" },
+      { "name": "tchars", "type": "bytes", "length_field": "tlen", "min_len": 0, "max_len": 8, "charset": "printable" }
     ],
     "dns_nonempty_str": [
-      { "name": "slen", "type": "count_of", "width": 1, "target": "schars" },
-      {
-        "name": "schars",
-        "type": "repeat",
-        "count_field": "slen",
-        "min_items": 1,
-        "max_items": 6,
-        "item_fields": [
-          { "name": "ch", "type": "u8", "min": 97, "max": 122 }
-        ]
-      }
+      { "name": "slen", "type": "length_of", "width": 1, "target": "schars" },
+      { "name": "schars", "type": "bytes", "length_field": "slen", "min_len": 1, "max_len": 6, "charset": "alnum" }
     ],
     "dns_question": [
       { "name": "qname", "type": "ref", "ref": "dns_name" },
