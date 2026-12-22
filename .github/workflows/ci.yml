@@ -35,7 +35,7 @@ jobs:
 
       - name: Validate FrameSpecs, JSON Schema parity, CLI contracts, and Python syntax
         run: |
-          python3 -m py_compile mcp/mutforge_mcp.py tests/test_mcp.py tests/test_schema_parity.py tests/test_cli_contracts.py benchmarks/run_mutator_evidence.py benchmarks/libmodbus/run_evidence.py
+          python3 -m py_compile mcp/mutforge_mcp.py tests/test_mcp.py tests/test_schema_parity.py tests/test_cli_contracts.py benchmarks/run_mutator_evidence.py benchmarks/libmodbus/run_evidence.py benchmarks/c-ares/run_evidence.py
           setarch x86_64 -R python3 tests/test_schema_parity.py build/mutforge
           setarch x86_64 -R python3 tests/test_cli_contracts.py \
             build/mutforge build/demo_fuzzer_plain build/demo_fuzzer_mutforge targets/demo_proto/demo_proto.spec.json

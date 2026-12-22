@@ -183,6 +183,17 @@ LibFuzzer stops upon its first crash and ASan exits before flushing `.profraw`, 
 | Plain LibFuzzer | 16.0 | `time_budget` | `campaign` | 11,959,481 | 27/74 (36.5%) | 40/103 (38.8%) | 0 |
 | **MutForge** | **0.9** | `crash_found` | `corpus_only` | 77,266 | N/A (`corpus_only`) | N/A (`corpus_only`) | **1** |
 
+### `c-ares/c-ares` v1.34.9 (`ares_dns_*.c`, no checksum, 3× 60s paired runs, identical seeds)
+
+Spec: [benchmarks/c-ares/cares_dns.spec.json](benchmarks/c-ares/cares_dns.spec.json). Reproduce: `setarch x86_64 -R python3 benchmarks/c-ares/run_evidence.py ./build /var/tmp/mf_cares_evidence --duration 60 --runs 3 --seed-base 2000 --overwrite`.
+
+| Engine | Median Branch Coverage | Median Line Coverage | Median exec/s | Wins (3 pairs) | Coverage Scope |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Plain LibFuzzer | **56.52%** | **60.97%** | 78,597 | 3/3 | `campaign` (complete) |
+| MutForge | 55.67% (-0.85 pp) | 60.08% (-0.89 pp) | 29,261 | 0/3 | `campaign` (complete) |
+
+DNS wire parsing in `c-ares` has no checksums or multi-byte magic gates, and `cares_dns.spec.json` does not model DNS compression pointers; `mutforge frontier` guided adding `HINFO`/`SIG`/`TLSA`/`SVCB`/`HTTPS`, ASCII labels, and `flags.z` (narrowing the gap from -1.05 pp to -0.85 pp), while per-character `repeat` labels lowered MutForge's throughput to ~0.37× Plain LibFuzzer.
+
 ### `obgm/libcoap` v4.3.5 (`coap_pdu.c`, UDP, no checksum, 20s)
 
 Spec: [examples/coap.spec.json](examples/coap.spec.json). Reproduce: `./benchmarks/libcoap/run_bench.sh ./build 20`.

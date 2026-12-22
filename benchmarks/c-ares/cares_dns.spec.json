@@ -1,0 +1,242 @@
+{
+  "$schema": "../../docs/framespec.schema.json",
+  "name": "cares_dns_packet",
+  "description": "Multi-section RFC 1035 + EDNS0 + DNSSEC/DANE/SVCB DNS packet spec for c-ares ares_dns_parse()/ares_dns_write() benchmarking ($defs/ref, count_of, repeat, bitfield, length_of, switch, tlv_list). Compression pointers are not modeled.",
+  "max_frame_size": 1024,
+  "$defs": {
+    "dns_name": [
+      { "name": "label_len", "type": "count_of", "width": 1, "target": "chars" },
+      {
+        "name": "chars",
+        "type": "repeat",
+        "count_field": "label_len",
+        "min_items": 1,
+        "max_items": 6,
+        "item_fields": [
+          { "name": "ch", "type": "u8", "min": 97, "max": 122 }
+        ]
+      },
+      { "name": "root", "type": "const_bytes", "hex": "00" }
+    ],
+    "dns_txt_str": [
+      { "name": "tlen", "type": "count_of", "width": 1, "target": "tchars" },
+      {
+        "name": "tchars",
+        "type": "repeat",
+        "count_field": "tlen",
+        "min_items": 0,
+        "max_items": 8,
+        "item_fields": [
+          { "name": "ch", "type": "u8", "min": 32, "max": 126 }
+        ]
+      }
+    ],
+    "dns_nonempty_str": [
+      { "name": "slen", "type": "count_of", "width": 1, "target": "schars" },
+      {
+        "name": "schars",
+        "type": "repeat",
+        "count_field": "slen",
+        "min_items": 1,
+        "max_items": 6,
+        "item_fields": [
+          { "name": "ch", "type": "u8", "min": 97, "max": 122 }
+        ]
+      }
+    ],
+    "dns_question": [
+      { "name": "qname", "type": "ref", "ref": "dns_name" },
+      { "name": "qtype", "type": "u16", "endian": "be", "enum": [1, 2, 5, 6, 12, 13, 15, 16, 24, 28, 33, 35, 41, 52, 64, 65, 99, 255, 256, 257] },
+      { "name": "qclass", "type": "u16", "endian": "be", "enum": [1, 3, 4, 255] }
+    ],
+    "dns_rr": [
+      { "name": "name", "type": "ref", "ref": "dns_name" },
+      { "name": "rtype", "type": "u16", "endian": "be", "enum": [1, 2, 5, 6, 12, 13, 15, 16, 24, 28, 33, 35, 52, 64, 65, 99, 256, 257] },
+      { "name": "rclass", "type": "u16", "endian": "be", "enum": [1, 255] },
+      { "name": "ttl", "type": "u32", "endian": "be" },
+      { "name": "rdlength", "type": "length_of", "width": 2, "endian": "be", "target": "rdata" },
+      {
+        "name": "rdata",
+        "type": "switch",
+        "discriminator": "rtype",
+        "length_field": "rdlength",
+        "cases": [
+          {
+            "when": [1],
+            "fields": [
+              { "name": "addr4", "type": "bytes", "min_len": 4, "max_len": 4 }
+            ]
+          },
+          {
+            "when": [28],
+            "fields": [
+              { "name": "addr6", "type": "bytes", "min_len": 16, "max_len": 16 }
+            ]
+          },
+          {
+            "when": [2, 5, 12],
+            "fields": [
+              { "name": "target", "type": "ref", "ref": "dns_name" }
+            ]
+          },
+          {
+            "when": [13],
+            "fields": [
+              { "name": "cpu", "type": "ref", "ref": "dns_nonempty_str" },
+              { "name": "os", "type": "ref", "ref": "dns_nonempty_str" }
+            ]
+          },
+          {
+            "when": [15],
+            "fields": [
+              { "name": "pref", "type": "u16", "endian": "be" },
+              { "name": "exchange", "type": "ref", "ref": "dns_name" }
+            ]
+          },
+          {
+            "when": [16],
+            "fields": [
+              { "name": "txt", "type": "ref", "ref": "dns_txt_str" }
+            ]
+          },
+          {
+            "when": [24],
+            "fields": [
+              { "name": "type_covered", "type": "u16", "endian": "be" },
+              { "name": "algorithm", "type": "u8" },
+              { "name": "labels", "type": "u8" },
+              { "name": "orig_ttl", "type": "u32", "endian": "be" },
+              { "name": "sig_exp", "type": "u32", "endian": "be" },
+              { "name": "sig_inc", "type": "u32", "endian": "be" },
+              { "name": "key_tag", "type": "u16", "endian": "be" },
+              { "name": "signer", "type": "ref", "ref": "dns_name" },
+              { "name": "sig", "type": "bytes", "min_len": 1, "max_len": 24 }
+            ]
+          },
+          {
+            "when": [6],
+            "fields": [
+              { "name": "mname", "type": "ref", "ref": "dns_name" },
+              { "name": "rname", "type": "ref", "ref": "dns_name" },
+              { "name": "serial", "type": "u32", "endian": "be" },
+              { "name": "refresh", "type": "u32", "endian": "be" },
+              { "name": "retry", "type": "u32", "endian": "be" },
+              { "name": "expire", "type": "u32", "endian": "be" },
+              { "name": "minimum", "type": "u32", "endian": "be" }
+            ]
+          },
+          {
+            "when": [33],
+            "fields": [
+              { "name": "priority", "type": "u16", "endian": "be" },
+              { "name": "weight", "type": "u16", "endian": "be" },
+              { "name": "port", "type": "u16", "endian": "be" },
+              { "name": "target", "type": "ref", "ref": "dns_name" }
+            ]
+          },
+          {
+            "when": [35],
+            "fields": [
+              { "name": "order", "type": "u16", "endian": "be" },
+              { "name": "preference", "type": "u16", "endian": "be" },
+              { "name": "flags", "type": "ref", "ref": "dns_txt_str" },
+              { "name": "service", "type": "ref", "ref": "dns_txt_str" },
+              { "name": "regexp", "type": "ref", "ref": "dns_txt_str" },
+              { "name": "replacement", "type": "ref", "ref": "dns_name" }
+            ]
+          },
+          {
+            "when": [52],
+            "fields": [
+              { "name": "cert_usage", "type": "u8" },
+              { "name": "selector", "type": "u8" },
+              { "name": "matching_type", "type": "u8" },
+              { "name": "cert_data", "type": "bytes", "min_len": 1, "max_len": 32 }
+            ]
+          },
+          {
+            "when": [64, 65],
+            "fields": [
+              { "name": "svc_priority", "type": "u16", "endian": "be" },
+              { "name": "target_name", "type": "ref", "ref": "dns_name" },
+              {
+                "name": "params",
+                "type": "tlv_list",
+                "tag_width": 2,
+                "len_width": 2,
+                "endian": "be",
+                "min_items": 0,
+                "max_items": 3,
+                "max_val_len": 16
+              }
+            ]
+          },
+          {
+            "when": [256],
+            "fields": [
+              { "name": "priority", "type": "u16", "endian": "be" },
+              { "name": "weight", "type": "u16", "endian": "be" },
+              { "name": "target", "type": "bytes", "min_len": 1, "max_len": 32 }
+            ]
+          },
+          {
+            "when": [257],
+            "fields": [
+              { "name": "caa_flags", "type": "u8" },
+              { "name": "tag", "type": "ref", "ref": "dns_nonempty_str" },
+              { "name": "val", "type": "bytes", "min_len": 0, "max_len": 24 }
+            ]
+          }
+        ],
+        "default": [
+          { "name": "raw", "type": "bytes", "min_len": 0, "max_len": 32 }
+        ]
+      }
+    ],
+    "dns_opt_rr": [
+      { "name": "opt_root", "type": "const_bytes", "hex": "00" },
+      { "name": "opt_type", "type": "u16", "endian": "be", "min": 41, "max": 41 },
+      { "name": "udp_size", "type": "u16", "endian": "be", "min": 512, "max": 4096 },
+      { "name": "ext_rcode_flags", "type": "u32", "endian": "be" },
+      { "name": "opt_rdlen", "type": "length_of", "width": 2, "endian": "be", "target": "opt_tlvs" },
+      {
+        "name": "opt_tlvs",
+        "type": "tlv_list",
+        "tag_width": 2,
+        "len_width": 2,
+        "endian": "be",
+        "length_field": "opt_rdlen",
+        "min_items": 0,
+        "max_items": 3,
+        "max_val_len": 16
+      }
+    ]
+  },
+  "fields": [
+    { "name": "txid", "type": "u16", "endian": "be" },
+    {
+      "name": "flags",
+      "type": "bitfield",
+      "width": 2,
+      "endian": "be",
+      "parts": [
+        { "name": "qr", "bits": 1, "enum": [0, 1] },
+        { "name": "opcode", "bits": 4, "enum": [0, 1, 2, 4, 5] },
+        { "name": "aa", "bits": 1, "enum": [0, 1] },
+        { "name": "tc", "bits": 1, "enum": [0, 1] },
+        { "name": "rd", "bits": 1, "enum": [0, 1] },
+        { "name": "ra", "bits": 1, "enum": [0, 1] },
+        { "name": "z", "bits": 3, "min": 0, "max": 7 },
+        { "name": "rcode", "bits": 4, "enum": [0, 1, 2, 3, 4, 5] }
+      ]
+    },
+    { "name": "qdcount", "type": "count_of", "width": 2, "endian": "be", "target": "questions" },
+    { "name": "ancount", "type": "count_of", "width": 2, "endian": "be", "target": "answers" },
+    { "name": "nscount", "type": "count_of", "width": 2, "endian": "be", "target": "authority" },
+    { "name": "arcount", "type": "count_of", "width": 2, "endian": "be", "target": "additional" },
+    { "name": "questions", "type": "repeat", "count_field": "qdcount", "min_items": 1, "max_items": 2, "item_ref": "dns_question" },
+    { "name": "answers", "type": "repeat", "count_field": "ancount", "min_items": 0, "max_items": 3, "item_ref": "dns_rr" },
+    { "name": "authority", "type": "repeat", "count_field": "nscount", "min_items": 0, "max_items": 2, "item_ref": "dns_rr" },
+    { "name": "additional", "type": "repeat", "count_field": "arcount", "min_items": 0, "max_items": 2, "item_ref": "dns_opt_rr" }
+  ]
+}

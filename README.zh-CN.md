@@ -183,6 +183,17 @@ LibFuzzer 触发首个崩溃后会提前终止且 ASan 退出前未刷新 `.prof
 | Plain LibFuzzer | 16.0 | `time_budget` | `campaign` | 11,959,481 | 27/74 (36.5%) | 40/103 (38.8%) | 0 |
 | **MutForge** | **0.9** | `crash_found` | `corpus_only` | 77,266 | N/A (`corpus_only`) | N/A (`corpus_only`) | **1** |
 
+### `c-ares/c-ares` v1.34.9（`ares_dns_*.c`，无校验和，3 轮 × 60s 配对实验，同种子）
+
+协议描述：[benchmarks/c-ares/cares_dns.spec.json](benchmarks/c-ares/cares_dns.spec.json)。复现：`setarch x86_64 -R python3 benchmarks/c-ares/run_evidence.py ./build /var/tmp/mf_cares_evidence --duration 60 --runs 3 --seed-base 2000 --overwrite`。
+
+| 引擎 | 中位分支覆盖率 | 中位行覆盖率 | 中位 exec/s | 胜场（3 组） | 覆盖范围 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Plain LibFuzzer | **56.52%** | **60.97%** | 78,597 | 3/3 | `campaign`（完整） |
+| MutForge | 55.67% (-0.85 pp) | 60.08% (-0.89 pp) | 29,261 | 0/3 | `campaign`（完整） |
+
+`c-ares` DNS 报文没有校验和或多字节魔数门禁，且 `cares_dns.spec.json` 未建模压缩指针；首轮用 `mutforge frontier` 补齐 `HINFO`/`SIG`/`TLSA`/`SVCB`/`HTTPS`、合法 ASCII 标签及 `flags.z` 后，分支差距从 -1.05 pp 收窄到 -0.85 pp，但逐字符 `repeat` 拉低了吞吐（约为 Plain 的 0.37×）。
+
 ### `obgm/libcoap` v4.3.5（`coap_pdu.c`，UDP，无校验和，20s）
 
 协议描述：[examples/coap.spec.json](examples/coap.spec.json)。复现：`./benchmarks/libcoap/run_bench.sh ./build 20`。
