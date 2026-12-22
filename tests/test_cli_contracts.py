@@ -547,6 +547,35 @@ def main() -> int:
         afl_bad_rep = json.loads(afl_bad.stdout)
         assert afl_bad_rep["stop_reason"] == "runtime_not_loaded", afl_bad_rep
 
+        # Multi-job crashing campaigns must never report coverage_complete=True with 0/N covered.
+        mj_crash_out = tmp / "mj_crash"
+        mj_crash = run_cli(
+            [
+                mutforge,
+                "fuzz",
+                mutforge_fuzzer,
+                "--spec",
+                demo_spec,
+                "--jobs",
+                "2",
+                "--workers",
+                "2",
+                "--time",
+                "10",
+                "--out",
+                str(mj_crash_out),
+            ],
+            caller,
+        )
+        assert mj_crash.returncode == 0, mj_crash.stderr + mj_crash.stdout
+        mj_rep = json.loads(mj_crash.stdout)
+        assert mj_rep["stop_reason"] == "crash_found", mj_rep
+        mj_sum = mj_rep.get("coverage", {}).get("summary", {})
+        if mj_sum.get("lines_covered", 0) == 0 and mj_sum.get("branches_covered", 0) == 0:
+            assert mj_rep["coverage_complete"] is False, mj_rep
+        else:
+            assert mj_rep["coverage_scope"] in ("campaign", "corpus_only", "corpus_and_artifacts"), mj_rep
+
     print("CLI_CONTRACTS_PASS")
     return 0
 

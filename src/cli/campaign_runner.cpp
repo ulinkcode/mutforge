@@ -117,61 +117,9 @@ std::vector<std::string> find_nonempty_campaign_profraws(const fs::path& work_di
     return files;
 }
 
-void collect_campaign_coverage(const CampaignOptions& opt, const ResolvedCampaign& rc, const fs::path& corpus_dir,
-                               const std::vector<fs::path>& artifact_paths, CampaignStats& stats) {
-    const fs::path abs_work_dir = fs::absolute(opt.work_dir).lexically_normal();
-    const fs::path profdata = opt.work_dir / "campaign.profdata";
-    std::vector<std::string> profraw_inputs = find_nonempty_campaign_profraws(opt.work_dir);
-    uint64_t cov_min_hits = 5;
-
-    if (!profraw_inputs.empty()) {
-        stats.coverage_scope = "campaign";
-        stats.coverage_complete = true;
-    } else {
-        const fs::path replay_profraw = abs_work_dir / "replay.profraw";
-        const fs::path abs_corpus_dir = fs::absolute(corpus_dir).lexically_normal();
-        auto replay = run_process({rc.abs_binary, "-runs=0", abs_corpus_dir.string()},
-                                  {{"LLVM_PROFILE_FILE", replay_profraw.string()}, {"ASAN_OPTIONS", "detect_leaks=0"}},
-                                  30, true, true, {}, rc.target_cwd_abs);
-        if (!replay.launch_failed && fs::exists(replay_profraw) && fs::file_size(replay_profraw) > 0) {
-            profraw_inputs.push_back(replay_profraw.string());
-            cov_min_hits = 1;
-        }
-        size_t art_flushed = 0;
-        for (size_t ai = 0; ai < artifact_paths.size(); ++ai) {
-            const fs::path art_profraw = abs_work_dir / ("replay_art_" + std::to_string(ai) + ".profraw");
-            (void)run_process(
-                {rc.abs_binary, fs::absolute(artifact_paths[ai]).lexically_normal().string()},
-                {{"LLVM_PROFILE_FILE", art_profraw.string()}, {"ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0"}}, 10,
-                true, true, {}, rc.target_cwd_abs);
-            if (fs::exists(art_profraw) && fs::file_size(art_profraw) > 0) {
-                profraw_inputs.push_back(art_profraw.string());
-                ++art_flushed;
-            }
-        }
-        if (artifact_paths.empty()) {
-            stats.coverage_scope = profraw_inputs.empty() ? "none" : "corpus_only";
-            stats.coverage_complete = !profraw_inputs.empty();
-        } else if (art_flushed == artifact_paths.size()) {
-            stats.coverage_scope = "corpus_and_artifacts";
-            stats.coverage_complete = true;
-        } else {
-            stats.coverage_scope = profraw_inputs.empty() ? "none" : "corpus_only";
-            stats.coverage_complete = false;
-            stats.coverage_note = "crashing process exited before LLVM profile flush; coverage reflects corpus replay "
-                                  "only and excludes " +
-                                  std::to_string(artifact_paths.size() - art_flushed) + " crashing artifact(s)";
-        }
-    }
-
-    if (profraw_inputs.empty()) {
-        stats.coverage_ok = false;
-        stats.coverage_complete = false;
-        stats.coverage_scope = "none";
-        stats.coverage_error = "no LLVM profile data produced (binary may lack -fcoverage-mapping)";
-        return;
-    }
-
+bool merge_and_analyze_profraws(const fs::path& profdata, const std::vector<std::string>& profraw_inputs,
+                                const std::string& abs_binary, uint64_t cov_min_hits, const std::string& path_filter,
+                                CampaignStats& stats) {
     const std::string profdata_bin = read_env_or("MUTFORGE_LLVM_PROFDATA", "llvm-profdata");
     std::vector<std::string> merge_argv = {profdata_bin, "merge", "-sparse"};
     for (const auto& p : profraw_inputs) {
@@ -186,22 +134,102 @@ void collect_campaign_coverage(const CampaignOptions& opt, const ResolvedCampaig
         stats.coverage_error = profdata_bin + " merge failed (exit=" + std::to_string(merge.exit_code) +
                                "): " + extract_last_nonempty_line(merge.output);
         std::cerr << "[mutforge] warning: " << stats.coverage_error << "\n";
-        return;
+        return false;
     }
 
     try {
         FrontierOptions fopts;
         fopts.min_hits = cov_min_hits;
         fopts.top_k = 10;
-        fopts.path_filter = opt.path_filter;
-        stats.frontier = analyze_profdata(rc.abs_binary, profdata.string(), fopts);
+        fopts.path_filter = path_filter;
+        stats.frontier = analyze_profdata(abs_binary, profdata.string(), fopts);
         stats.coverage_ok = true;
+        stats.coverage_error.clear();
+        return true;
     } catch (const std::exception& e) {
         stats.coverage_ok = false;
         stats.coverage_complete = false;
         stats.coverage_error = std::string("llvm-cov export failed: ") + e.what();
         std::cerr << "[mutforge] warning: " << stats.coverage_error << "\n";
+        return false;
     }
+}
+
+void collect_campaign_coverage(const CampaignOptions& opt, const ResolvedCampaign& rc, const fs::path& corpus_dir,
+                               const std::vector<fs::path>& artifact_paths, CampaignStats& stats) {
+    const fs::path abs_work_dir = fs::absolute(opt.work_dir).lexically_normal();
+    const fs::path profdata = opt.work_dir / "campaign.profdata";
+    std::vector<std::string> profraw_inputs = find_nonempty_campaign_profraws(opt.work_dir);
+    uint64_t cov_min_hits = 5;
+
+    if (!profraw_inputs.empty()) {
+        const bool ok =
+            merge_and_analyze_profraws(profdata, profraw_inputs, rc.abs_binary, cov_min_hits, opt.path_filter, stats);
+        if (!ok) {
+            return;
+        }
+        const auto& summary = stats.frontier.summary;
+        const bool empty_campaign_cov =
+            summary.lines_covered == 0 && summary.branches_covered == 0 && stats.total_runs > 0;
+        if (!empty_campaign_cov) {
+            stats.coverage_scope = "campaign";
+            stats.coverage_complete = true;
+            return;
+        }
+        // In multi-job crash_found runs, worker processes may die before flushing LLVM profiles
+        // while the coordinator still writes a non-empty .profraw with zero executed counters.
+        profraw_inputs.clear();
+        stats.coverage_ok = false;
+        stats.coverage_complete = false;
+        stats.frontier = FrontierReport{};
+    }
+
+    const fs::path replay_profraw = abs_work_dir / "replay.profraw";
+    const fs::path abs_corpus_dir = fs::absolute(corpus_dir).lexically_normal();
+    auto replay = run_process({rc.abs_binary, "-runs=0", abs_corpus_dir.string()},
+                              {{"LLVM_PROFILE_FILE", replay_profraw.string()}, {"ASAN_OPTIONS", "detect_leaks=0"}}, 30,
+                              true, true, {}, rc.target_cwd_abs);
+    if (!replay.launch_failed && fs::exists(replay_profraw) && fs::file_size(replay_profraw) > 0) {
+        profraw_inputs.push_back(replay_profraw.string());
+        cov_min_hits = 1;
+    }
+    size_t art_flushed = 0;
+    for (size_t ai = 0; ai < artifact_paths.size(); ++ai) {
+        const fs::path art_profraw = abs_work_dir / ("replay_art_" + std::to_string(ai) + ".profraw");
+        (void)run_process(
+            {rc.abs_binary, fs::absolute(artifact_paths[ai]).lexically_normal().string()},
+            {{"LLVM_PROFILE_FILE", art_profraw.string()}, {"ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0"}}, 10,
+            true, true, {}, rc.target_cwd_abs);
+        if (fs::exists(art_profraw) && fs::file_size(art_profraw) > 0) {
+            profraw_inputs.push_back(art_profraw.string());
+            ++art_flushed;
+        }
+    }
+    if (artifact_paths.empty()) {
+        stats.coverage_scope = profraw_inputs.empty() ? "none" : "corpus_only";
+        stats.coverage_complete = !profraw_inputs.empty();
+    } else if (art_flushed == artifact_paths.size()) {
+        stats.coverage_scope = "corpus_and_artifacts";
+        stats.coverage_complete = true;
+    } else {
+        stats.coverage_scope = profraw_inputs.empty() ? "none" : "corpus_only";
+        stats.coverage_complete = false;
+        stats.coverage_note = "crashing process exited before LLVM profile flush; coverage reflects corpus replay "
+                              "only and excludes " +
+                              std::to_string(artifact_paths.size() - art_flushed) + " crashing artifact(s)";
+    }
+
+    if (profraw_inputs.empty()) {
+        std::error_code ec;
+        fs::remove(profdata, ec);
+        stats.coverage_ok = false;
+        stats.coverage_complete = false;
+        stats.coverage_scope = "none";
+        stats.coverage_error = "no LLVM profile data produced (binary may lack -fcoverage-mapping)";
+        return;
+    }
+
+    (void)merge_and_analyze_profraws(profdata, profraw_inputs, rc.abs_binary, cov_min_hits, opt.path_filter, stats);
 }
 
 } // namespace
