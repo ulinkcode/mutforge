@@ -428,8 +428,8 @@ CampaignStats run_aflpp_campaign(const CampaignOptions& opt, ResolvedCampaign& r
         {"AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES", "1"},
         {"AFL_NO_UI", "1"},
         {"AFL_NO_AFFINITY", "1"},
-        {"ASAN_OPTIONS", "detect_leaks=0:symbolize=1:abort_on_error=0"},
-        {"UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1"},
+        {"ASAN_OPTIONS", "detect_leaks=0:symbolize=0:abort_on_error=1:allocator_may_return_null=1"},
+        {"UBSAN_OPTIONS", "halt_on_error=1:abort_on_error=1:symbolize=0"},
     };
     if (opt.resume) {
         env.emplace_back("AFL_AUTORESUME", "1");
