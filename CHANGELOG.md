@@ -17,6 +17,14 @@
 - **Release workflow**: added `.github/workflows/release.yml` to build and publish Linux x86_64 release tarballs and `SHA256SUMS.txt` on `v*` tags.
 - Added `dns` and `mqtt` cases to `benchmarks/mutator_microbench.cpp` (5 specs total) and expanded `fuzz_mutforge_parsers` to self-fuzz `mutate`, `crossover`, `repair`, and `inspect_frame`.
 
+### Fixed
+- Clear stale `switch_values` on `Switch` branch fallback in `mutator.cpp`; fail closed on invalid `MUTFORGE_DICT` across LibFuzzer and AFL++ runtimes, and propagate `--dict` to LibFuzzer preflight and campaign env.
+- Persist and validate AFL++ `afl_only`, `target_args`, and `MUTFORGE_AFL_HAVOC_PCT` in `run.json` on `--resume`, and pass AFL++-required `abort_on_error=1:symbolize=0` in `ASAN_OPTIONS`.
+- Tighten UBSan `<file>:<line>[:<col>]: runtime error:` matching, filter TSan secondary stacks (`Previous write/read of size`, `Location is`, `Mutex M`), and add a time-budgeted delta-debugging (`ddmin`) fallback in `minimize_crash_input()` for standalone/AFL++ targets.
+- Separate wire spans (`auto_repair=false`) from repaired spans (`auto_repair=true`) in `inspect_frame()` so variable-width varint `length_of` repairs never shift trailing field offsets.
+- Extract chained single-character magic sequences and FourCC literals in `mutforge dict` and `cov_frontier`, filter common CRC polynomials in `dict`, and distinguish `llvm-cov` launch failures vs timeouts.
+- Reject unpaired UTF-16 low surrogates and overflowing float literals in `Json::parse`, warn on zero-width bitfield barriers and unnamed/anonymous nested fields in `mutforge draft`, validate `--symbol` as a C identifier in `mutforge init`, and strictly validate all MCP tool argument types.
+
 ## 0.4.0
 
 ### Architecture & Performance
