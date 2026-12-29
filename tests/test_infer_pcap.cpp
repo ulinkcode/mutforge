@@ -215,6 +215,54 @@ MF_TEST(redact_local_paths_scrubs_home_users_mnt_root) {
     MF_EXPECT(red.find("baz.cpp:99") != std::string::npos);
 }
 
+MF_TEST(pcap_sll2_and_socketcan_extract_payloads) {
+    // LINKTYPE_LINUX_SLL2 (276): 20-byte header with BE ethertype at offset 0.
+    const std::vector<uint8_t> payload = {0x11, 0x22, 0x33, 0x44};
+    auto eth = make_eth_ipv4_udp(5020, payload);
+    std::vector<uint8_t> sll2_pkt;
+    push_u16_be(sll2_pkt, 0x0800); // IPv4
+    sll2_pkt.resize(20, 0);
+    sll2_pkt.insert(sll2_pkt.end(), eth.begin() + 14, eth.end());
+
+    std::vector<uint8_t> sll2_pcap;
+    push_u32_le(sll2_pcap, 0xa1b2c3d4U);
+    push_u16_le(sll2_pcap, 2);
+    push_u16_le(sll2_pcap, 4);
+    push_u32_le(sll2_pcap, 0);
+    push_u32_le(sll2_pcap, 0);
+    push_u32_le(sll2_pcap, 65535);
+    push_u32_le(sll2_pcap, 276); // LINKTYPE_LINUX_SLL2
+    push_u32_le(sll2_pcap, 0);
+    push_u32_le(sll2_pcap, 0);
+    push_u32_le(sll2_pcap, static_cast<uint32_t>(sll2_pkt.size()));
+    push_u32_le(sll2_pcap, static_cast<uint32_t>(sll2_pkt.size()));
+    sll2_pcap.insert(sll2_pcap.end(), sll2_pkt.begin(), sll2_pkt.end());
+
+    const auto sll2_out = parse_pcap_bytes(sll2_pcap, 5020, "udp");
+    MF_EXPECT(sll2_out.size() == 1);
+    MF_EXPECT(sll2_out[0] == payload);
+
+    // LINKTYPE_CAN_SOCKETCAN (227): raw CAN frame emitted directly.
+    const std::vector<uint8_t> can_frame = {0x00, 0x00, 0x01, 0x23, 0x04, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF};
+    std::vector<uint8_t> can_pcap;
+    push_u32_le(can_pcap, 0xa1b2c3d4U);
+    push_u16_le(can_pcap, 2);
+    push_u16_le(can_pcap, 4);
+    push_u32_le(can_pcap, 0);
+    push_u32_le(can_pcap, 0);
+    push_u32_le(can_pcap, 65535);
+    push_u32_le(can_pcap, 227); // LINKTYPE_CAN_SOCKETCAN
+    push_u32_le(can_pcap, 0);
+    push_u32_le(can_pcap, 0);
+    push_u32_le(can_pcap, static_cast<uint32_t>(can_frame.size()));
+    push_u32_le(can_pcap, static_cast<uint32_t>(can_frame.size()));
+    can_pcap.insert(can_pcap.end(), can_frame.begin(), can_frame.end());
+
+    const auto can_out = parse_pcap_bytes(can_pcap);
+    MF_EXPECT(can_out.size() == 1);
+    MF_EXPECT(can_out[0] == can_frame);
+}
+
 } // namespace
 
 int main() { return mutforge::test::run_all(); }

@@ -45,15 +45,16 @@ Terminated string (`min_len`, `max_len`, `terminator`: `0..255` default `0`, `ch
 Automatically recomputed byte length:
 - `encoding`: `"fixed"` (default, requires `width` `1|2|4|8` and optional `endian`), `"uleb128"`, `"mqtt"`, or `"vlq"` (varint encodings disallow `width`/`endian` and adjust frame offsets automatically).
 - `target`: field name or array of field names (omit to measure all remaining bytes after this field)
-- `bias`: signed offset added to byte length (e.g. `+4` for header-inclusive length, `-1` for N-1 encodings)
+- `bias`: signed offset in `[-1048576, 1048576]` added to byte length (e.g. `+4` for header-inclusive length, `-1` for N-1 encodings)
+- `scale_mul`, `scale_div`: optional positive integers in `[1, 64]` (default `1`). Wire value encodes `floor(raw_len * scale_mul / scale_div) + bias`; single-target `bytes` fields automatically align length to `scale_div` during generation and mutation so round-trips remain valid (e.g. Modbus FC16 `quantity = length_of(reg_bytes) / 2`).
 
 ### `count_of`
-Fixed-width integer (`width`, `endian`, required `target`, optional `bias`) automatically recomputed to the item count of a `repeat`, `tlv_list`, or `chunk_list` field.
+Fixed-width integer (`width`, `endian`, required `target`, optional `bias` in `[-1048576, 1048576]`, optional `scale_mul`/`scale_div` in `[1, 64]`) automatically recomputed to the item count of a `repeat`, `tlv_list`, or `chunk_list` field.
 
 ### `checksum`
 Automatically recomputed over inclusive field range `[from .. to]` (defaults: first field through previous field). If the range covers the checksum field itself (e.g. ICMP/IPv4 `inet_csum16`), its bytes are zeroed before hashing.
-- `algo`: `crc32_ieee` (4B), `crc16_modbus` (2B), `adler32` (4B), `sum16` (2B), `inet_csum16` (2B), `xor8` (1B)
-- `endian`: `"be"` (default) or `"le"`
+- `algo`: `crc32_ieee` (4B), `crc32c` (4B Castagnoli), `crc16_modbus` (2B), `adler32` (4B), `sum16` (2B), `inet_csum16` (2B), `xor8` (1B), `sha256` (32B; not supported on `chunk_list`)
+- `endian`: `"be"` (default) or `"le"` (ignored for `sha256` / `xor8`)
 
 ### `tlv_list` / `chunk_list`
 Repeated structured items (`min_items`, `max_items`, `min_val_len`, `max_val_len`, `tag_width`, `len_width`, `endian`, `tags`, `tags_ascii`, optional `length_field`).
@@ -84,7 +85,7 @@ Fixed-width integer (`width`, `endian`) automatically backpatched in Pass 2 to `
 Syntax-preserving JSON metadata block (`min_len >= 2`, `max_len`, optional `length_field`, optional `template` object/array). Mutates JSON AST values (boundary integers, strings, arrays, object keys) while guaranteeing valid RFC-8259 output.
 
 ### `transform: "zlib"` (v3)
-Optional on `bytes` and `chunk_list`. Wraps mutated payloads in zero-dependency RFC 1950 zlib stored blocks (`0x78 0x01`, `BTYPE=00`, Adler-32 trailer) so parsers like `libspng` pass straight into image decoding.
+Optional on `bytes` and `chunk_list`. Wraps mutated payloads in zero-dependency RFC 1950 zlib stored blocks (`0x78 0x01`, `BTYPE=00`, Adler-32 trailer) so parsers accept them as valid streams. Existing real compressed streams (e.g. Huffman/LZ77 deflate) parsed from seed corpora stay in `raw_transform_passthrough` and are not double-wrapped during mutation.
 
 ### Session Mode (`mode: "session"`, v3, experimental)
 Models stateful multi-frame protocols inside `StructureMutator::mutate()` / `generate_bytes()` (`parse_frame`, `serialize_frame`, and `inspect_frame` reject `FrameMode::Session` explicitly):
@@ -120,7 +121,7 @@ To bootstrap a skeleton from C/C++ source structs (`draft` is a heuristic wire-s
 | `MUTFORGE_OVERLAY` | *(unset)* | Optional `MutatorOverlay` JSON emitted by `mutforge fuzz --evolve` (supports `extra_dict_tokens_hex`) |
 | `MUTFORGE_SCHEDULER` | `adaptive` (in bridges) | `adaptive` (`OH-CRA` + 3-arm `D-UCB`) or `fixed` |
 | `MUTFORGE_INPLACE` | `1` | Enable (`1`/`true`/`on`) or disable (`0`/`false`/`off`) `SpanTape` in-place leaf fast path |
-| `MUTFORGE_STATS_OUT` | *(unset)* | Optional path to atomically dump `OH-CRA` / arm telemetry JSON on exit/deinit |
+| `MUTFORGE_STATS_OUT` | *(unset)* | Optional path to atomically dump `OH-CRA` / arm telemetry JSON on exit/deinit (set `MUTFORGE_STATS_PER_PID=1` to suffix `.<pid>` for `-jobs=N`) |
 | `MUTFORGE_BAD_LENGTH_PCT` | `3` | Percentage (`0..100`) of mutations that intentionally corrupt a `length_of`/`count_of` field to test error paths |
 | `MUTFORGE_BAD_CHECKSUM_PCT` | `3` | Percentage (`0..100`) of mutations that intentionally corrupt a checksum field |
 | `MUTFORGE_RAW_FALLBACK_PCT` | `5` | Percentage (`0..100`) of mutations delegated directly to raw `LLVMFuzzerMutate` |

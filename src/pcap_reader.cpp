@@ -1,7 +1,9 @@
 #include <mutforge/sample_infer.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -84,6 +86,18 @@ void extract_l4_payload(std::span<const uint8_t> pkt, uint32_t linktype, uint16_
         ethertype = r16(pkt, 14, false);
         off = 16;
         have_ethertype = true;
+    } else if (linktype == 276) { // Linux cooked SLL2 (default for `tcpdump -i any`)
+        if (pkt.size() < 20) {
+            return;
+        }
+        ethertype = r16(pkt, 0, false);
+        off = 20;
+        have_ethertype = true;
+    } else if (linktype == 227) { // SocketCAN (16B header or raw CAN payload)
+        if (pkt.size() >= 8 && (proto_filter.empty() || proto_filter == "can")) {
+            out.emplace_back(pkt.begin(), pkt.end());
+        }
+        return;
     } else if (linktype == 101) { // Raw IP
         off = 0;
     } else {
@@ -201,6 +215,10 @@ void extract_l4_payload(std::span<const uint8_t> pkt, uint32_t linktype, uint16_
             return;
         }
         if (off < pkt.size()) {
+            static std::atomic<bool> warned_tcp{false};
+            if (!warned_tcp.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "[mutforge pcap] note: TCP segments extracted without stream reassembly\n");
+            }
             out.emplace_back(pkt.begin() + static_cast<std::ptrdiff_t>(off), pkt.end());
         }
     }

@@ -1,6 +1,7 @@
 #include "test_framework.hpp"
 #include <mutforge/checksum.hpp>
 #include <mutforge/frame_spec.hpp>
+#include <mutforge/mutator.hpp>
 
 using namespace mutforge;
 
@@ -772,6 +773,111 @@ MF_TEST(repeat_zero_byte_item_amplification_rejected) {
     const uint8_t wire[4] = {0x00, 0x01, 0x86, 0xA0}; // 100,000 items claimed in 4 bytes
     FrameInstance inst;
     MF_EXPECT(!parse_frame(spec, wire, inst));
+    StructureMutator mut(spec);
+    uint8_t buf[4] = {0x00, 0x01, 0x86, 0xA0};
+    MF_EXPECT(!mut.mutate_in_place(buf, sizeof(buf), 1));
+}
+
+MF_TEST(bitfield_bias_out_of_range_rejected) {
+    bool threw = false;
+    try {
+        (void)FrameSpec::from_json(Json::parse(R"({
+          "name": "bad_bias",
+          "fields": [
+            {
+              "name": "hdr",
+              "type": "bitfield",
+              "width": 1,
+              "parts": [
+                { "name": "len", "bits": 8, "length_of": "body", "bias": 9223372036854775807 }
+              ]
+            },
+            { "name": "body", "type": "bytes", "length_field": "len", "min_len": 0, "max_len": 16 }
+          ]
+        })"));
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    MF_EXPECT(threw);
+}
+
+MF_TEST(length_of_scale_div_and_mul_roundtrip) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "scaled_len",
+      "max_frame_size": 128,
+      "fields": [
+        { "name": "word_cnt", "type": "length_of", "width": 1, "target": "regs", "scale_div": 2 },
+        { "name": "regs", "type": "bytes", "length_field": "word_cnt", "min_len": 2, "max_len": 16 }
+      ]
+    })"));
+    FrameInstance inst;
+    inst.values.resize(2);
+    inst.values[1].bytes_val = {0x00, 0x01, 0x00, 0x02, 0x00, 0x03};
+    auto ser = serialize_frame(spec, inst, true);
+    MF_EXPECT_EQ(ser.bytes.size(), size_t{7});
+    MF_EXPECT_EQ(ser.bytes[0], uint8_t{3}); // 6 bytes / 2 = 3 words
+    MF_EXPECT(validate_sample_strict(spec, ser.bytes));
+
+    auto bad = ser.bytes;
+    bad[0] = 2; // mismatch: 2*2=4 != 6
+    MF_EXPECT(!validate_sample_strict(spec, bad));
+
+    // Reject scale_mul == 0
+    bool threw = false;
+    try {
+        (void)FrameSpec::from_json(Json::parse(R"({
+          "name": "bad_scale",
+          "fields": [
+            { "name": "n", "type": "length_of", "width": 1, "target": "b", "scale_mul": 0 },
+            { "name": "b", "type": "bytes", "length_field": "n" }
+          ]
+        })"));
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    MF_EXPECT(threw);
+}
+
+MF_TEST(crc32c_and_sha256_checksum_roundtrip) {
+    const uint8_t check_vec[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    MF_EXPECT_EQ(compute_checksum(ChecksumKind::Crc32c, check_vec), uint64_t{0xE3069283U});
+
+    auto crc_spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "crc32c_frame",
+      "max_frame_size": 128,
+      "fields": [
+        { "name": "payload", "type": "bytes", "min_len": 1, "max_len": 32 },
+        { "name": "crc", "type": "checksum", "algo": "crc32c", "endian": "le", "from": "payload", "to": "payload" }
+      ]
+    })"));
+    FrameInstance cinst;
+    cinst.values.resize(2);
+    cinst.values[0].bytes_val.assign(check_vec, check_vec + sizeof(check_vec));
+    auto cser = serialize_frame(crc_spec, cinst, true);
+    MF_EXPECT_EQ(cser.bytes.size(), size_t{13});
+    MF_EXPECT(validate_sample_strict(crc_spec, cser.bytes));
+    cser.bytes.back() ^= 1U;
+    MF_EXPECT(!validate_sample_strict(crc_spec, cser.bytes));
+
+    auto sha_spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "sha256_frame",
+      "max_frame_size": 128,
+      "fields": [
+        { "name": "payload", "type": "bytes", "min_len": 1, "max_len": 32 },
+        { "name": "digest", "type": "checksum", "algo": "sha256", "from": "payload", "to": "payload" }
+      ]
+    })"));
+    FrameInstance sinst;
+    sinst.values.resize(2);
+    sinst.values[0].bytes_val = {'a', 'b', 'c'};
+    auto sser = serialize_frame(sha_spec, sinst, true);
+    MF_EXPECT_EQ(sser.bytes.size(), size_t{35});
+    MF_EXPECT(validate_sample_strict(sha_spec, sser.bytes));
+    auto rep = inspect_frame(sha_spec, sser.bytes);
+    MF_EXPECT(rep.parsed);
+    MF_EXPECT(rep.strict_valid);
+    sser.bytes[10] ^= 0x40U;
+    MF_EXPECT(!validate_sample_strict(sha_spec, sser.bytes));
 }
 
 int main() { return mutforge::test::run_all(); }

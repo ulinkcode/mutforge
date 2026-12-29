@@ -14,8 +14,10 @@ UNINSTALL=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --prefix)
+      [ "$#" -ge 2 ] || { echo "Error: --prefix requires a directory argument" >&2; exit 2; }
       PREFIX="$2"; shift 2 ;;
     --version)
+      [ "$#" -ge 2 ] || { echo "Error: --version requires a tag argument" >&2; exit 2; }
       VERSION="$2"; shift 2 ;;
     --uninstall)
       UNINSTALL=1; shift ;;
@@ -48,8 +50,10 @@ case "${OS}-${ARCH}" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-  TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
-  if [ -z "$TAG" ]; then
+  # Resolve via HTTP 302 redirect (avoids unauthenticated api.github.com 60/hr rate limit).
+  LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  TAG="${LATEST_URL##*/}"
+  if [ -z "$TAG" ] || [ "$TAG" = "latest" ]; then
     echo "Failed to resolve latest release tag from GitHub." >&2
     exit 1
   fi

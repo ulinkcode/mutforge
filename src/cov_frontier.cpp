@@ -1,5 +1,5 @@
+#include "process.hpp"
 #include <mutforge/cov_frontier.hpp>
-#include <mutforge/process.hpp>
 
 #include <algorithm>
 #include <cctype>

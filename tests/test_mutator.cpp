@@ -127,9 +127,9 @@ MF_TEST(mutator_semantic_golden_trajectory) {
         uint64_t expected;
     };
     const GoldenCase cases[] = {
-        {"specs/network/modbus_rtu.spec.json", 0xb8b3bb48fb6d8bc7ULL},
-        {"specs/files/png.spec.json", 0x1ee2f9b9d72824cbULL},
-        {"targets/demo_proto/demo_proto.spec.json", 0x811d6b7bad4f2158ULL},
+        {"specs/network/modbus_rtu.spec.json", 0xcb79e900d1b2229bULL},
+        {"specs/files/png.spec.json", 0x0c9c0da6021c1d1eULL},
+        {"targets/demo_proto/demo_proto.spec.json", 0xdc668b81d4315ed9ULL},
     };
     for (const auto& c : cases) {
         const FrameSpec spec = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/" + c.relative_path);
@@ -498,6 +498,51 @@ MF_TEST(session_empty_serialization_no_ubsan_memcpy) {
         const size_t n = mut.mutate(buf, 0, sizeof(buf), seed);
         MF_EXPECT(n <= sizeof(buf));
     }
+}
+
+MF_TEST(varint_full_u64_range_not_stuck_at_zero) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "varint_range",
+      "max_frame_size": 64,
+      "fields": [
+        { "name": "v", "type": "varint", "encoding": "uleb128" }
+      ]
+    })"));
+    StructureMutator mut(spec);
+    size_t nonzero = 0;
+    for (uint32_t seed = 1; seed <= 100; ++seed) {
+        auto gen = mut.generate_bytes(seed, 64);
+        if (!gen.empty() && !(gen.size() == 1 && gen[0] == 0)) {
+            ++nonzero;
+        }
+    }
+    MF_EXPECT(nonzero >= 80);
+}
+
+MF_TEST(zlib_real_compressed_seed_not_double_wrapped) {
+    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/specs/files/zlib.spec.json";
+    auto spec = FrameSpec::load_file(spec_path);
+    MutatorConfig cfg;
+    cfg.bad_length_percent = 0;
+    cfg.bad_checksum_percent = 0;
+    cfg.raw_fallback_percent = 0;
+    cfg.adaptive_scheduler = false;
+    StructureMutator mut(spec, cfg);
+
+    // Real zlib deflate stream (BTYPE=01 fixed Huffman, CMF=0x78 FLG=0x9c) for "hello hello hello".
+    const std::vector<uint8_t> real_zlib = {0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57,
+                                            0xc8, 0x40, 0x90, 0x00, 0x3b, 0x01, 0x06, 0x99};
+    std::vector<uint8_t> buf(128, 0);
+    std::copy(real_zlib.begin(), real_zlib.end(), buf.begin());
+    size_t sz = real_zlib.size();
+    bool saw_double_wrap = false;
+    for (uint32_t seed = 1; seed <= 32; ++seed) {
+        sz = mut.mutate(buf.data(), sz, buf.size(), seed);
+        if (sz >= 4 && buf[0] == 0x78 && buf[1] == 0x01 && buf[2] == 0x01) {
+            saw_double_wrap = true;
+        }
+    }
+    MF_EXPECT(!saw_double_wrap);
 }
 
 int main() { return mutforge::test::run_all(); }

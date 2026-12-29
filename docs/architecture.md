@@ -2,12 +2,23 @@
 
 MutForge separates offline protocol/coverage analysis (CLI or optional MCP) from native C++20 mutation inside the fuzzing loop.
 
+```mermaid
+flowchart LR
+    Spec["FrameSpec JSON / PCAP / C Struct"] --> Engine["mutforge::engine (PIC, zero-dep)"]
+    Engine --> Core["mutforge::core (CLI analysis & prover)"]
+    Engine --> FuzzerRT["mutforge::fuzzer_rt (LibFuzzer)"]
+    Engine --> AflSO["mutforge::afl (libmutforge_afl.so)"]
+    FuzzerRT --> Target["Instrumented Target (ASan/UBSan)"]
+    AflSO --> Target
+    Target --> Core
+```
+
 ## Library Layering
 
-- **`mutforge::engine`** (compiled once as PIC static library): zero-dependency runtime engine (`json.cpp`, `checksum.cpp`, `frame_spec_parse.cpp`, `frame_wire.cpp`, `frame_validate.cpp`, `frame_v3.cpp`, `mutator.cpp`). Hosts `register_embedded_spec()` and `resolve_builtin_spec_path()`, and is shared by `mutforge::core`, `mutforge::fuzzer_rt`, and `libmutforge_afl.so` without duplicate compilation or ODR conflicts.
-- **`mutforge::core`** (PIC static library): links `PUBLIC mutforge::engine` and adds POSIX process control (`process.cpp`), `llvm-cov` frontier analysis (`cov_frontier.cpp`), sanitizer crash proving & evidence bundles (`crash_prover.cpp`), Clang AST extraction (`proto_extract.cpp`), zero-dep PCAP/PCAPNG reading (`pcap_reader.cpp`), statistical format inference (`sample_infer.cpp`), and frontier-driven overlay synthesis (`evolve.cpp`).
-- **`mutforge::fuzzer_rt`** (PIC static library): links `PUBLIC mutforge::engine` and exports `LLVMFuzzerCustomMutator` / `LLVMFuzzerCustomCrossOver` (`fuzzer_bridge.cpp`) with `try/catch` ABI boundaries, linker `-Wl,-u` retention flags, deterministic splice fallback when unconfigured, eager fail-closed startup loading for `MUTFORGE_SPEC` (supporting built-in short names), and per-PID atomic SHA-256 handshakes (`src/handshake_internal.hpp`).
-- **`libmutforge_afl.so` / `.dylib`**: shared library implementing the AFL++ custom mutator C ABI (`afl_bridge.cpp`: `afl_custom_init`, `afl_custom_fuzz`, `afl_custom_havoc_mutation_probability`, `afl_custom_havoc_mutation`, `afl_custom_post_process` [opt-in via `MUTFORGE_AFL_POST_PROCESS=1`], `afl_custom_queue_new_entry`, `afl_custom_deinit`) with `try/catch` ABI boundaries, atomic stats flushing, and shared SHA-256 handshake reporting.
+- **`mutforge::engine`** (compiled once as PIC static library): zero-dependency runtime engine (`json.cpp`, `checksum.cpp`, `frame_spec_parse.cpp`, `frame_wire.cpp`, `frame_validate.cpp`, `frame_v3.cpp`, `mutator.cpp`). Hosts `register_embedded_spec()` and `resolve_builtin_spec_path()`, links `Threads::Threads PUBLIC`, and is shared by `mutforge::core`, `mutforge::fuzzer_rt`, and `mutforge::afl` (`libmutforge_afl.so`) without duplicate compilation or ODR conflicts.
+- **`mutforge::core`** (PIC static library): links `PUBLIC mutforge::engine` and adds private POSIX process control (`src/process.hpp` / `process.cpp`), `llvm-cov` frontier analysis (`cov_frontier.cpp`), sanitizer crash proving & evidence bundles (`crash_prover.cpp`), Clang AST extraction (`proto_extract.cpp`), zero-dep PCAP/PCAPNG reading (`pcap_reader.cpp`, incl. SLL2 `276` & SocketCAN `227`), statistical format inference (`sample_infer.cpp`), and frontier-driven overlay synthesis (`evolve.cpp`).
+- **`mutforge::fuzzer_rt`** (PIC static library): links `PUBLIC mutforge::engine` and exports `LLVMFuzzerCustomMutator` / `LLVMFuzzerCustomCrossOver` (`fuzzer_bridge.cpp`) with `try/catch` ABI boundaries, linker `-Wl,-u` retention flags, deterministic splice fallback when unconfigured, eager fail-closed startup loading for `MUTFORGE_SPEC` (supporting built-in short names), `MUTFORGE_STATS_PER_PID=1` suffix support, and per-PID atomic SHA-256 handshakes (`src/handshake_internal.hpp`).
+- **`mutforge::afl` (`libmutforge_afl.so` / `.dylib`)**: shared library implementing the AFL++ custom mutator C ABI (`afl_bridge.cpp`: `afl_custom_init`, `afl_custom_fuzz`, `afl_custom_havoc_mutation_probability`, `afl_custom_havoc_mutation`, `afl_custom_post_process` [opt-in via `MUTFORGE_AFL_POST_PROCESS=1`], `afl_custom_splice_optout`, `afl_custom_queue_new_entry` [FNV-1a attribution verification], `afl_custom_deinit`) with an internal `afl_raw_mutate` callback activating Arm 2, periodic `out_buf` shrinking, `try/catch` ABI boundaries, atomic stats flushing, and shared SHA-256 handshake reporting.
 
 ## Core Modules
 

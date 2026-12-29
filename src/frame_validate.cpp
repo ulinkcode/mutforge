@@ -346,13 +346,17 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
             break;
         }
         case FieldKind::Checksum: {
-            const uint64_t rep_v = (in_rep && rep_sz == f.width) ? read_uint(rep_span, 0, f.width, f.endian) : 0;
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), "%.*s wire=0x%llx expected=0x%llx",
-                          static_cast<int>(checksum_kind_name(f.checksum_kind).size()),
-                          checksum_kind_name(f.checksum_kind).data(), static_cast<unsigned long long>(val.uint_val),
-                          static_cast<unsigned long long>(rep_v));
-            info.summary = buf;
+            if (f.checksum_kind == ChecksumKind::Sha256) {
+                info.summary = "sha256 (32B)";
+            } else {
+                const uint64_t rep_v = (in_rep && rep_sz == f.width) ? read_uint(rep_span, 0, f.width, f.endian) : 0;
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "%.*s wire=0x%llx expected=0x%llx",
+                              static_cast<int>(checksum_kind_name(f.checksum_kind).size()),
+                              checksum_kind_name(f.checksum_kind).data(), static_cast<unsigned long long>(val.uint_val),
+                              static_cast<unsigned long long>(rep_v));
+                info.summary = buf;
+            }
             break;
         }
         case FieldKind::BitField: {

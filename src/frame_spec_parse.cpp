@@ -7,6 +7,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <unistd.h>
@@ -511,6 +512,9 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 }
                 if (const auto* b = pj.find("bias")) {
                     bp.length_bias = b->as_int();
+                    if (bp.length_bias < -1048576 || bp.length_bias > 1048576) {
+                        throw std::runtime_error("bitfield part 'bias' out of range [-1048576, 1048576]: " + bp.name);
+                    }
                 }
                 f.bit_parts.push_back(std::move(bp));
             }
@@ -603,7 +607,9 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 f.json_template = Json::object();
             }
         } else if (type == "length_of") {
-            check_allowed_keys(fj, {"name", "type", "description", "width", "endian", "encoding", "target", "bias"},
+            check_allowed_keys(fj,
+                               {"name", "type", "description", "width", "endian", "encoding", "target", "bias",
+                                "scale_mul", "scale_div"},
                                fctx);
             f.kind = FieldKind::LengthOf;
             if (const auto* enc = fj.find("encoding")) {
@@ -635,9 +641,28 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             }
             if (const auto* b = fj.find("bias")) {
                 f.length_bias = b->as_int();
+                if (f.length_bias < -1048576 || f.length_bias > 1048576) {
+                    throw std::runtime_error("length_of 'bias' out of range [-1048576, 1048576]: " + f.name);
+                }
+            }
+            if (const auto* sm = fj.find("scale_mul")) {
+                const uint64_t v = sm->as_uint();
+                if (v < 1 || v > 64) {
+                    throw std::runtime_error("length_of 'scale_mul' must be in [1..64]: " + f.name);
+                }
+                f.scale_mul = static_cast<uint32_t>(v);
+            }
+            if (const auto* sd = fj.find("scale_div")) {
+                const uint64_t v = sd->as_uint();
+                if (v < 1 || v > 64) {
+                    throw std::runtime_error("length_of 'scale_div' must be in [1..64]: " + f.name);
+                }
+                f.scale_div = static_cast<uint32_t>(v);
             }
         } else if (type == "count_of") {
-            check_allowed_keys(fj, {"name", "type", "description", "width", "endian", "target", "bias"}, fctx);
+            check_allowed_keys(
+                fj, {"name", "type", "description", "width", "endian", "target", "bias", "scale_mul", "scale_div"},
+                fctx);
             f.kind = FieldKind::CountOf;
             f.width = parse_width(static_cast<size_t>(fj.at("width").as_uint()));
             const std::string target = fj.at("target").as_string();
@@ -647,6 +672,23 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             f.targets.push_back(target);
             if (const auto* b = fj.find("bias")) {
                 f.length_bias = b->as_int();
+                if (f.length_bias < -1048576 || f.length_bias > 1048576) {
+                    throw std::runtime_error("count_of 'bias' out of range [-1048576, 1048576]: " + f.name);
+                }
+            }
+            if (const auto* sm = fj.find("scale_mul")) {
+                const uint64_t v = sm->as_uint();
+                if (v < 1 || v > 64) {
+                    throw std::runtime_error("count_of 'scale_mul' must be in [1..64]: " + f.name);
+                }
+                f.scale_mul = static_cast<uint32_t>(v);
+            }
+            if (const auto* sd = fj.find("scale_div")) {
+                const uint64_t v = sd->as_uint();
+                if (v < 1 || v > 64) {
+                    throw std::runtime_error("count_of 'scale_div' must be in [1..64]: " + f.name);
+                }
+                f.scale_div = static_cast<uint32_t>(v);
             }
         } else if (type == "cstring") {
             check_allowed_keys(
@@ -790,6 +832,9 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 if (const auto* cs = fj.find("checksum")) {
                     if (!parse_checksum_kind(cs->as_string(), f.chunk_checksum_kind)) {
                         throw std::runtime_error("unknown chunk checksum algo: " + cs->as_string());
+                    }
+                    if (f.chunk_checksum_kind == ChecksumKind::Sha256) {
+                        throw std::runtime_error("sha256 is not supported as chunk_list checksum: " + f.name);
                     }
                     f.chunk_has_checksum = true;
                 }
@@ -1543,6 +1588,23 @@ std::shared_ptr<const CompiledSpec> CompiledSpec::compile(FrameSpec spec_in) {
             }
             if (!plan->has_inplace_safe && cf.switch_default_plan && cf.switch_default_plan->has_inplace_safe) {
                 plan->has_inplace_safe = true;
+            }
+        }
+    }
+
+    // Propagate length_align_step from single-target LengthOf fields with scale_div > 1.
+    for (size_t i = 0; i < n; ++i) {
+        const auto& sf = spec.fields[i];
+        const auto& scf = plan->fields[i];
+        if (sf.kind == FieldKind::LengthOf && sf.scale_div > 1 && scf.length_targets.size() == 1) {
+            const size_t tidx = scf.length_targets[0];
+            if (tidx < n) {
+                const uint32_t cur = plan->fields[tidx].length_align_step;
+                const uint64_t g = std::gcd(cur, sf.scale_div);
+                const uint64_t l = (static_cast<uint64_t>(cur) / g) * sf.scale_div;
+                if (l > 0 && l <= 4096) {
+                    plan->fields[tidx].length_align_step = static_cast<uint32_t>(l);
+                }
             }
         }
     }

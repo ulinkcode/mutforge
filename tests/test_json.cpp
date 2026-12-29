@@ -1,4 +1,5 @@
 #include "test_framework.hpp"
+#include <clocale>
 #include <mutforge/json.hpp>
 
 using namespace mutforge;
@@ -138,6 +139,23 @@ MF_TEST(rejects_unpaired_low_surrogate_and_overflow_float) {
         }
         MF_EXPECT(threw);
     }
+}
+
+MF_TEST(float_roundtrip_locale_independent) {
+    const char* prev = std::setlocale(LC_NUMERIC, nullptr);
+    const std::string saved = prev ? prev : "C";
+    (void)std::setlocale(LC_NUMERIC, "de_DE.UTF-8");
+    const std::string raw = R"({"pi": 3.141592653589793, "neg": -0.00025, "sci": 1.25e6})";
+    auto j = Json::parse(raw);
+    const double pi = j.at("pi").as_double();
+    MF_EXPECT(pi > 3.14159 && pi < 3.14160);
+    const std::string dumped = j.dump();
+    MF_EXPECT(dumped.find("3.14159") != std::string::npos);
+    MF_EXPECT(dumped.find(',') == dumped.find("\",") || dumped.find("3,14") == std::string::npos);
+    auto j2 = Json::parse(dumped);
+    MF_EXPECT(j2.at("neg").as_double() < -0.00024 && j2.at("neg").as_double() > -0.00026);
+    MF_EXPECT(j2.at("sci").as_double() > 1249999.0 && j2.at("sci").as_double() < 1250001.0);
+    (void)std::setlocale(LC_NUMERIC, saved.c_str());
 }
 
 int main() { return mutforge::test::run_all(); }

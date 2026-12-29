@@ -18,6 +18,8 @@ using AflFuzzFn = size_t (*)(void*, uint8_t*, size_t, uint8_t**, uint8_t*, size_
 using AflHavocProbFn = unsigned int (*)(void*);
 using AflHavocMutFn = size_t (*)(void*, uint8_t*, size_t, uint8_t**, size_t);
 using AflPostFn = size_t (*)(void*, uint8_t*, size_t, uint8_t**);
+using AflSpliceOptoutFn = void (*)(void*);
+using AflQueueNewFn = uint8_t (*)(void*, const uint8_t*, const uint8_t*);
 using AflDeinitFn = void (*)(void*);
 
 MF_TEST(afl_bridge_dlopen_fuzz_havoc_handshake_and_post_process) {
@@ -39,13 +41,18 @@ MF_TEST(afl_bridge_dlopen_fuzz_havoc_handshake_and_post_process) {
     auto havoc_prob_fn = reinterpret_cast<AflHavocProbFn>(dlsym(handle, "afl_custom_havoc_mutation_probability"));
     auto havoc_mut_fn = reinterpret_cast<AflHavocMutFn>(dlsym(handle, "afl_custom_havoc_mutation"));
     auto post_fn = reinterpret_cast<AflPostFn>(dlsym(handle, "afl_custom_post_process"));
+    auto splice_optout_fn = reinterpret_cast<AflSpliceOptoutFn>(dlsym(handle, "afl_custom_splice_optout"));
+    auto queue_new_fn = reinterpret_cast<AflQueueNewFn>(dlsym(handle, "afl_custom_queue_new_entry"));
     auto deinit_fn = reinterpret_cast<AflDeinitFn>(dlsym(handle, "afl_custom_deinit"));
     MF_EXPECT(init_fn != nullptr);
     MF_EXPECT(fuzz_fn != nullptr);
     MF_EXPECT(havoc_prob_fn != nullptr);
     MF_EXPECT(havoc_mut_fn != nullptr);
     MF_EXPECT(post_fn != nullptr);
+    MF_EXPECT(splice_optout_fn != nullptr);
+    MF_EXPECT(queue_new_fn != nullptr);
     MF_EXPECT(deinit_fn != nullptr);
+    splice_optout_fn(nullptr);
 
     void* state = init_fn(nullptr, 1337U);
     MF_EXPECT(state != nullptr);
@@ -114,6 +121,17 @@ MF_TEST(afl_bridge_dlopen_fuzz_havoc_handshake_and_post_process) {
     MF_EXPECT_EQ(wire, static_cast<uint64_t>(calc));
     unsetenv("MUTFORGE_AFL_POST_PROCESS");
 
+    // queue_new_entry must ignore unrelated files whose hash does not match last_out_hash.
+    const std::string unrelated_path = "/tmp/mutforge_test_afl_unrelated.bin";
+    {
+        std::ofstream ofs(unrelated_path, std::ios::binary);
+        ofs << "unrelated_afl_native_havoc_sample";
+    }
+    MF_EXPECT_EQ(queue_new_fn(state, reinterpret_cast<const uint8_t*>(unrelated_path.c_str()),
+                              reinterpret_cast<const uint8_t*>("orig_seed")),
+                 uint8_t{0});
+    std::remove(unrelated_path.c_str());
+
     // Fail closed: invalid MUTFORGE_DICT must return nullptr.
     setenv("MUTFORGE_SPEC", spec_path.c_str(), 1);
     setenv("MUTFORGE_DICT", "/definitely/missing_dict.dict", 1);
@@ -128,6 +146,25 @@ MF_TEST(afl_bridge_dlopen_fuzz_havoc_handshake_and_post_process) {
     unsetenv("MUTFORGE_HANDSHAKE_NONCE");
     unsetenv("MUTFORGE_AFL_HAVOC_PCT");
     deinit_fn(state);
+
+    // Verify Arm 2 raw fallback activates when MUTFORGE_RAW_FALLBACK_PCT=50.
+    setenv("MUTFORGE_SPEC", spec_path.c_str(), 1);
+    setenv("MUTFORGE_RAW_FALLBACK_PCT", "50", 1);
+    void* raw_state = init_fn(nullptr, 42U);
+    MF_EXPECT(raw_state != nullptr);
+    size_t non_magic = 0;
+    std::vector<uint8_t> rseed = seed;
+    for (int i = 0; i < 64; ++i) {
+        uint8_t* rp = nullptr;
+        const size_t rl = fuzz_fn(raw_state, rseed.data(), rseed.size(), &rp, nullptr, 0, 1024);
+        MF_EXPECT(rp != nullptr && rl > 0);
+        if (rl < 4 || rp[0] != 'M' || rp[1] != 'F' || rp[2] != 'P' || rp[3] != '1') {
+            ++non_magic;
+        }
+    }
+    MF_EXPECT(non_magic > 0);
+    unsetenv("MUTFORGE_RAW_FALLBACK_PCT");
+    deinit_fn(raw_state);
     dlclose(handle);
 }
 

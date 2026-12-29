@@ -1,7 +1,7 @@
 #include "cli_common.hpp"
 
+#include "../process.hpp"
 #include <mutforge/json.hpp>
-#include <mutforge/process.hpp>
 
 #include <cstdlib>
 #include <fstream>

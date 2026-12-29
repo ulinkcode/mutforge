@@ -134,10 +134,11 @@
             },
             {
               "name": "quantity",
-              "type": "u16",
+              "type": "length_of",
+              "width": 2,
               "endian": "be",
-              "min": 1,
-              "max": 16
+              "target": "reg_bytes",
+              "scale_div": 2
             },
             {
               "name": "byte_count",

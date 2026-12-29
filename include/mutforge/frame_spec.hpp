@@ -128,9 +128,11 @@ struct FieldSpec {
     size_t max_len = 256;
     std::string length_field; // optional: earlier UInt/LengthOf field or BitField sub-part name
 
-    // LengthOf target
+    // LengthOf / CountOf target & scaling
     std::vector<std::string> targets; // field names, or empty -> remaining bytes after this field
-    int64_t length_bias = 0;          // added to computed byte length (e.g. header-inclusive length)
+    int64_t length_bias = 0;          // added to computed byte length/count (e.g. header-inclusive length)
+    uint32_t scale_mul = 1;           // wire = (raw * scale_mul) / scale_div + bias
+    uint32_t scale_div = 1;           // default 1 (1..64)
 
     // Checksum
     ChecksumKind checksum_kind = ChecksumKind::Crc32Ieee;

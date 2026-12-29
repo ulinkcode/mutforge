@@ -1,8 +1,8 @@
 #include "campaign.hpp"
 
+#include "../process.hpp"
 #include <mutforge/crash_prover.hpp>
 #include <mutforge/mutator.hpp>
-#include <mutforge/process.hpp>
 
 #include <unistd.h>
 #ifdef __APPLE__
@@ -325,10 +325,9 @@ std::optional<std::string> locate_afl_mutator_lib() {
     if (have_exe) {
         const fs::path exe_dir = fs::path(exe_buf).parent_path();
         const fs::path candidates[] = {
-            exe_dir / "libmutforge_afl.so",
-            exe_dir / "../lib/libmutforge_afl.so",
-            exe_dir / "libmutforge_afl.dylib",
-            exe_dir / "../lib/libmutforge_afl.dylib",
+            exe_dir / "libmutforge_afl.so",           exe_dir / "../lib/libmutforge_afl.so",
+            exe_dir / "../lib64/libmutforge_afl.so",  exe_dir / "libmutforge_afl.dylib",
+            exe_dir / "../lib/libmutforge_afl.dylib", exe_dir / "../lib64/libmutforge_afl.dylib",
         };
         for (const auto& c : candidates) {
             if (fs::exists(c) && fs::is_regular_file(c)) {

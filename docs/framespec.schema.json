@@ -66,7 +66,7 @@
     "charset": { "type": "string", "enum": ["any", "ascii", "printable", "alnum", "hex"] },
     "checksum_algo": {
       "type": "string",
-      "enum": ["crc32_ieee", "crc32", "crc16_modbus", "adler32", "sum16", "inet_csum16", "xor8"]
+      "enum": ["crc32_ieee", "crc32", "crc32c", "crc16_modbus", "adler32", "sum16", "inet_csum16", "xor8", "sha256"]
     },
     "bit_part": {
       "type": "object",
@@ -82,7 +82,7 @@
         "enum": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
         "length_of": { "type": "string", "minLength": 1 },
         "count_of": { "type": "string", "minLength": 1 },
-        "bias": { "type": "integer" }
+        "bias": { "type": "integer", "minimum": -1048576, "maximum": 1048576 }
       }
     },
     "switch_case": {
@@ -271,7 +271,9 @@
                   { "type": "array", "items": { "type": "string" } }
                 ]
               },
-              "bias": { "type": "integer" }
+              "bias": { "type": "integer", "minimum": -1048576, "maximum": 1048576 },
+              "scale_mul": { "type": "integer", "minimum": 1, "maximum": 64 },
+              "scale_div": { "type": "integer", "minimum": 1, "maximum": 64 }
             },
             "if": { "properties": { "encoding": { "enum": ["uleb128", "mqtt", "vlq"] } }, "required": ["encoding"] },
             "then": { "not": { "anyOf": [{ "required": ["width"] }, { "required": ["endian"] }] } },
@@ -288,7 +290,9 @@
               "width": { "$ref": "#/$defs/width" },
               "endian": { "$ref": "#/$defs/endian" },
               "target": { "type": "string", "minLength": 1 },
-              "bias": { "type": "integer" }
+              "bias": { "type": "integer", "minimum": -1048576, "maximum": 1048576 },
+              "scale_mul": { "type": "integer", "minimum": 1, "maximum": 64 },
+              "scale_div": { "type": "integer", "minimum": 1, "maximum": 64 }
             }
           }
         },

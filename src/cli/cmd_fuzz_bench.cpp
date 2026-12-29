@@ -483,6 +483,12 @@ int cmd_bench(const std::vector<std::string>& args) {
 
     auto fmt_cov_cell = [&](const CampaignStats& s, uint64_t cov, uint64_t tot) -> std::string {
         if (!s.coverage_complete) {
+            if (tot > 0 && cov > 0) {
+                std::ostringstream oss;
+                oss << ">=" << cov << "/" << tot << " (" << std::fixed << std::setprecision(1) << pct(cov, tot)
+                    << "%*)";
+                return oss.str();
+            }
             return "N/A (" + s.coverage_scope + ")";
         }
         std::ostringstream oss;
@@ -562,19 +568,57 @@ int cmd_bench(const std::vector<std::string>& args) {
 
     std::cout << "Run directory: " << base_dir.string() << " | Budget: " << duration
               << "s | Initial seeds: " << plain_st.initial_seeds << " (identical for both engines)\n";
-    if (!plain_st.coverage_complete) {
-        std::cout << "Note (Plain): " << plain_st.coverage_note
-                  << " (partial corpus_only: " << plain_st.frontier.summary.branches_covered << "/"
-                  << plain_st.frontier.summary.branches_total << " branches, "
-                  << plain_st.frontier.summary.lines_covered << "/" << plain_st.frontier.summary.lines_total
-                  << " lines)\n";
+    if (!is_stdout_tty()) {
+        if (!plain_st.coverage_complete) {
+            std::cout << "Note (Plain): " << plain_st.coverage_note
+                      << " (partial corpus_only: " << plain_st.frontier.summary.branches_covered << "/"
+                      << plain_st.frontier.summary.branches_total << " branches, "
+                      << plain_st.frontier.summary.lines_covered << "/" << plain_st.frontier.summary.lines_total
+                      << " lines)\n";
+        }
+        if (!mf_st.coverage_complete) {
+            std::cout << "Note (MutForge): " << mf_st.coverage_note
+                      << " (partial corpus_only: " << mf_st.frontier.summary.branches_covered << "/"
+                      << mf_st.frontier.summary.branches_total << " branches, " << mf_st.frontier.summary.lines_covered
+                      << "/" << mf_st.frontier.summary.lines_total << " lines)\n";
+        }
     }
-    if (!mf_st.coverage_complete) {
-        std::cout << "Note (MutForge): " << mf_st.coverage_note
-                  << " (partial corpus_only: " << mf_st.frontier.summary.branches_covered << "/"
-                  << mf_st.frontier.summary.branches_total << " branches, " << mf_st.frontier.summary.lines_covered
-                  << "/" << mf_st.frontier.summary.lines_total << " lines)\n";
+    if (is_stdout_tty()) {
+        auto pad_r = [](std::string s, size_t w) {
+            if (s.size() < w) {
+                s.append(w - s.size(), ' ');
+            }
+            return s;
+        };
+        auto fmt_num = [](double v) {
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(1) << v;
+            return oss.str();
+        };
+        const std::string p_br = fmt_cov_cell(plain_st, plain_st.frontier.summary.branches_covered,
+                                              plain_st.frontier.summary.branches_total);
+        const std::string p_ln =
+            fmt_cov_cell(plain_st, plain_st.frontier.summary.lines_covered, plain_st.frontier.summary.lines_total);
+        const std::string m_br =
+            fmt_cov_cell(mf_st, mf_st.frontier.summary.branches_covered, mf_st.frontier.summary.branches_total);
+        const std::string m_ln =
+            fmt_cov_cell(mf_st, mf_st.frontier.summary.lines_covered, mf_st.frontier.summary.lines_total);
+        std::cout << "\n  " << pad_r("Engine", 17) << pad_r("Time", 8) << pad_r("Stop", 13) << pad_r("Execs", 11)
+                  << pad_r("Branches", 19) << pad_r("Lines", 19) << "Crashes\n";
+        std::cout << "  " << std::string(94, '-') << "\n";
+        std::cout << "  " << pad_r("Plain LibFuzzer", 17) << pad_r(fmt_num(plain_st.elapsed_sec) + "s", 8)
+                  << pad_r(plain_st.stop_reason, 13) << pad_r(std::to_string(plain_st.total_runs), 11)
+                  << pad_r(p_br, 19) << pad_r(p_ln, 19) << fmt_crashes(plain_st) << "\n";
+        std::cout << "  " << pad_r("MutForge", 17) << pad_r(fmt_num(mf_st.elapsed_sec) + "s", 8)
+                  << pad_r(mf_st.stop_reason, 13) << pad_r(std::to_string(mf_st.total_runs), 11) << pad_r(m_br, 19)
+                  << pad_r(m_ln, 19) << fmt_crashes(mf_st) << "\n";
+        if (!plain_st.coverage_complete || !mf_st.coverage_complete) {
+            std::cout << "  * Lower bound from corpus replay (crashing process exited before profraw flush).\n";
+        }
+        std::cout << "\n";
+        return 0;
     }
+
     std::cout << std::fixed << std::setprecision(1);
     std::cout << "\n| Engine | Elapsed (s) | Stop Reason | Coverage Scope | Execs | Branch Coverage | Line Coverage | "
                  "Unique Crashes |\n";

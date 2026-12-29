@@ -25,14 +25,18 @@ void dump_stats_now() {
         return;
     }
     try {
-        const std::string tmp = g_stats_out_path + ".tmp." + std::to_string(::getpid());
+        const char* per_pid_env = std::getenv("MUTFORGE_STATS_PER_PID");
+        const bool per_pid =
+            per_pid_env && (std::string_view(per_pid_env) == "1" || std::string_view(per_pid_env) == "true");
+        const std::string target = per_pid ? (g_stats_out_path + "." + std::to_string(::getpid())) : g_stats_out_path;
+        const std::string tmp = target + ".tmp." + std::to_string(::getpid());
         {
             std::ofstream ofs(tmp, std::ios::trunc);
             if (ofs) {
                 ofs << g_mutator_raw->stats_snapshot().to_json().dump(2) << "\n";
             }
         }
-        std::rename(tmp.c_str(), g_stats_out_path.c_str());
+        std::rename(tmp.c_str(), target.c_str());
     } catch (...) {
         // Best effort telemetry dump at exit.
     }

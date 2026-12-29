@@ -104,6 +104,11 @@ clang++ "${CXXFLAGS[@]}" -c "$SCRIPT_DIR/stubs.cpp" -o "$OBJ_DIR/z_stubs.o"
 clang++ "${CXXFLAGS[@]}" -c "$SCRIPT_DIR/fuzz_someip_sd.cpp" -o "$OBJ_DIR/fuzz_someip_sd.o"
 OBJS+=("$OBJ_DIR/z_stubs.o" "$OBJ_DIR/fuzz_someip_sd.o")
 
+BIN_PLAIN="$WORK_DIR/fuzz_someip_sd_plain"
+clang++ -std=c++20 -g -O1 -fsanitize=fuzzer,address,undefined \
+  "${OBJS[@]}" \
+  -o "$BIN_PLAIN"
+
 BIN_MF="$WORK_DIR/fuzz_someip_sd_mutforge"
 clang++ -std=c++20 -g -O1 -fsanitize=fuzzer,address,undefined \
   "${OBJS[@]}" \
@@ -113,13 +118,26 @@ clang++ -std=c++20 -g -O1 -fsanitize=fuzzer,address,undefined \
 
 RUN_OUT="$WORK_DIR/run_out"
 rm -rf "$RUN_OUT"
+mkdir -p "$RUN_OUT/plain/corpus" "$RUN_OUT/mutforge"
 setarch_prefix=()
 if command -v setarch >/dev/null 2>&1 && grep -qi microsoft /proc/version 2>/dev/null; then
   setarch_prefix=(setarch "$(uname -m)" -R)
 fi
 
+echo "=== Plain LibFuzzer (${DURATION}s budget, 0 seeds) ==="
+set +e
+"${setarch_prefix[@]}" "$BIN_PLAIN" -max_total_time="$DURATION" -seed=1337 \
+  -artifact_prefix="$RUN_OUT/plain/" "$RUN_OUT/plain/corpus" >"$RUN_OUT/plain.log" 2>&1
+PLAIN_RC=$?
+set -e
+PLAIN_CRASHES="$(find "$RUN_OUT/plain" -maxdepth 1 -name 'crash-*' | wc -l | tr -d ' ')"
+PLAIN_SUMMARY="$(grep -E 'SUMMARY:|Done [0-9]+ runs|stat::number_of_executed_units:' "$RUN_OUT/plain.log" | tail -n 3 || true)"
+echo "plain_rc=$PLAIN_RC plain_crashes=$PLAIN_CRASHES"
+echo "$PLAIN_SUMMARY"
+
+echo "=== MutForge (${DURATION}s budget, 0 seeds) ==="
 "${setarch_prefix[@]}" "$BUILD_DIR/mutforge" fuzz "$BIN_MF" \
   --spec "$SCRIPT_DIR/someip_sd.spec.json" \
   --time "$DURATION" \
   --jobs 1 --workers 1 \
-  --out "$RUN_OUT"
+  --out "$RUN_OUT/mutforge"

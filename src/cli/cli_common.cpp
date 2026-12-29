@@ -249,10 +249,22 @@ bool is_stdout_tty() { return ::isatty(STDOUT_FILENO) != 0; }
 
 std::optional<fs::path> find_share_subdir(std::string_view subdir) {
     const fs::path exe_dir = get_executable_dir();
-    std::vector<fs::path> roots = {
-        exe_dir / ".." / "share" / "mutforge",
-        exe_dir,
-    };
+    std::vector<fs::path> roots;
+    if (subdir == "specs") {
+        if (const char* env_specs = std::getenv("MUTFORGE_SPECS_DIR"); env_specs && *env_specs) {
+            std::error_code ec;
+            const fs::path p(env_specs);
+            if (fs::exists(p, ec) && fs::is_directory(p, ec)) {
+                return p.lexically_normal();
+            }
+        }
+    }
+    roots.emplace_back(exe_dir / ".." / "share" / "mutforge");
+    roots.emplace_back(exe_dir);
+    roots.emplace_back("/usr/local/share/mutforge");
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        roots.emplace_back(fs::path(home) / ".local" / "share" / "mutforge");
+    }
 #ifdef MUTFORGE_SOURCE_DIR
     roots.emplace_back(MUTFORGE_SOURCE_DIR);
 #endif
