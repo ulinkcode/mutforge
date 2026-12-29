@@ -1,6 +1,34 @@
 # Changelog
 
-## 0.6.0
+## 0.7.0 (2026-12-29)
+
+### Added
+- **6-verb CLI surface** (`mutate`, `fuzz`/`run`, `prove`, `verify`/`verify-patch`, `spec`, `setup`: `build|init|doctor`) while preserving existing subcommands (`frontier`, `bench`, `init`, `extract`, `draft`, `dict`, `validate`, `inspect`, `seed`, `verify-patch`). Verified `--json` output across 22 CLI invocations in `tests/test_cli_contracts.py`.
+- **Zero-config `mutforge mutate` & PCAP/sample inference** (`src/pcap_reader.cpp`, `src/sample_infer.cpp`, `src/cli/cmd_mutate.cpp`): infers magic bytes, enums, `length_of`, and trailing checksums (including 4-byte `adler32`) from sample directories or `.pcap`/`.pcapng` captures; uses `mkstemp`, default error-injection rates `3/3/5` (with `--strict` and override flags), `--exec`, `--stdin`, `-- @@`, and explicitly documents flat `header+payload+checksum` inference limits (`inferred_topology`, `infer_limitation`).
+- **Universal crash prover & evidence bundles** (`src/crash_prover.cpp`, `src/cli/cmd_analysis.cpp`): supports `argv[1]`, `--stdin`, and `-- <args @@>`; structure-aware minimization before `ddmin`; `--bundle` (`min_poc.bin`, shell-quoted `repro.sh` / standalone `repro.c`, `evidence.json`, `verify.sh`, local-path-redacted `advisory.md`); `PatchStatus::Regression` and `verify --corpus`.
+- **Single-source `specs/` registry (13 validated specs)**: consolidated all specs into `specs/{ai_infra,automotive,files,network}/` with `$schema` normalized on every file; verified `safetensors` (`json.loads` + `data_offsets` bounds checks), single-frame AUTOSAR `someip_sd`, and RFC 1950 `transform: "zlib"` (`zlib.decompress()`).
+- **Standalone real-world crash reproducer** (`benchmarks/real_crashes/vsomeip/`): reproduces public `COVESA/vsomeip` commit `ac38f68` (Issue `#1083` / PR `#1084`) in 0.12s (`2,347` execs) without vendoring upstream code or requiring Boost.
+- **FrameSpec v3** (`src/frame_v3.{hpp,cpp}`, `docs/framespec.schema.json`, `docs/framespec.md`): `align`, `offset_of`, `json_block`, zero-dep `TransformKind::Zlib` (stored blocks + Adler-32), and experimental `mode: "session"` (with explicit API guards on single-frame helpers).
+- **Adaptive fast-path engine & `--evolve`** (`SpanTape`, `OH-CRA`, `D-UCB`, `MutatorOverlay`, `src/evolve.{hpp,cpp}`): zero-allocation `SpanTape` in-place leaf fast path, atomic `OH-CRA` field attribution (512B head+tail hash, O(1) direct-mapped recent table), 3-arm `D-UCB` scheduler with cached scores and strict `raw_fallback_percent` cap, `MUTFORGE_OVERLAY` (`extra_dict_tokens_hex`), `MUTFORGE_STATS_OUT`, and closed-loop `--evolve` waves (`--waves`, `--wave-time`, LibFuzzer only; fails closed on `--engine aflpp`).
+- **Embedded SDK & supply-chain hardening**: `mutforge::register_embedded_spec()` (in `mutforge::engine`), `MUTFORGE_SPEC` built-in short-name resolution, `scripts/install.sh` (fail-closed SHA-256 verification), 3-platform `.github/workflows/release.yml` (`ubuntu-22.04` Linux x86_64, arm64, macOS arm64, least-privilege `contents: read` with `contents: write` scoped to `publish`), `.github/workflows/codeql.yml`, `.github/dependabot.yml`, SHA-pinned actions and Docker base image digest, `persist-credentials: false` across all checkouts, `SECURITY.md`, `NOTICE`, and `.github/PULL_REQUEST_TEMPLATE.md`.
+
+### Changed
+- Replaced `LICENSE` with verbatim official 201-line Apache-2.0 text and moved copyright notice to `NOTICE`.
+- Trimmed non-core bloat: moved `mcp/` and `skills/` to `contrib/agent/` (no longer installed by CMake), removed `setup skill`, `setup ci-init`, `mutate --send` raw socket sender, `uds_session.spec.json`, `examples/`, `benchmarks/gguf/`, `benchmarks/someip/`, `benchmarks/run_mutator_evidence.py`, `packaging/homebrew/mutforge.rb`, `gguf.spec.json`, and `png_zlib.spec.json`.
+- Updated CMake: removed hardcoded `-O2` (Release now uses `-O3`), wrapped sanitizer flags in `$<BUILD_INTERFACE:...>`, added PIC on `mutforge_core`/`mutforge_fuzzer_rt`, linked `Threads::Threads`, added `MUTFORGE_EMBED_SOURCE_DIR` (disabled in releases), and changed package version compatibility to `SameMajorVersion`.
+- Made `afl_custom_post_process()` opt-in via `MUTFORGE_AFL_POST_PROCESS=1` so `SpanTape` speed and intentional bad-checksum mutations are preserved by default; added `try/catch` ABI boundaries and deterministic splice fallback on unconfigured `LLVMFuzzerCustomCrossOver`.
+- Updated `benchmarks/mutator_microbench.cpp` to default to production `adaptive_scheduler = true` and report per-arm shares (`inplace_pct`, `structural_pct`, `raw_pct`) and `sampled_valid_pct`.
+- Updated `benchmarks/c-ares/run_evidence.py` and `benchmarks/libmodbus/run_evidence.py` with `--initial-seeds`, `--shared-dict`, and exact two-sided permutation `p_value`, matching `benchmarks/run_ablation.py`.
+- Replaced `docs/assets/demo.svg` with verbatim native PTY capture (`script -qec`) of `demo_proto` `bench`, `prove --bundle`, and `verify`.
+- Updated CI (`.github/workflows/ci.yml`) with `clang-format --dry-run --Werror`, `mutforge spec check-all`, TSan concurrency job, `macos-14` build/test job, `setup build` mixed `.c`+`.cpp` smoke, `prove --bundle`, `verify`, `mutate`, and `setup doctor`.
+
+### Fixed
+- **Thread safety**: replaced `OhcraState::field_gains` vector with `std::atomic<uint64_t>[]` (verified 0 races under Clang TSan).
+- **Security & DoS resistance**: fixed shell injection in generated `repro.sh`, forwarded `argv_template` in `verify.sh`, replaced predictable temp path with `mkstemp` in `mutate`, removed fail-open checksum bypasses in `scripts/install.sh`, made `process.cpp` pre-fork env/argv setup async-signal-safe with `EINTR` retry and deadline-aware `WNOHANG` reaping, added `kMaxTotalExpandedFields = 4096` `$defs` DAG expansion budget, and blocked zero-byte `repeat` amplification attacks in `frame_wire.cpp`.
+- **Engine, UBSan & wire correctness**: stopped D-UCB from leaking 34% calls into `RawHavoc` on zero-gain plateaus (both in `select_arm()` and the `parse_values_compiled()` fallback), guarded all `std::memcpy` calls against zero length (eliminating empty-session UBSan), guarded all `StructureMutator` methods against moved-from `!impl_`, accounted for 11-byte zlib overhead during `generate_values_into()`, excluded `length_field`/`count_field` sources from `is_inplace_safe`, prevented `D-UCB` lock-in via `record_failed_inplace()`, wired `field_boosts`/`global_enums`/`boundary_values` into Arm 1, decoded hex literals into binary tokens in `evolve.cpp`, merged `wave_N.dict` into `opt.dict_path`, expanded `kInterestingUints` to 16/32/64-bit boundaries, fixed `OffsetOf` recomputation after varint `LengthOf` expansion with ISO C++20 saturating arithmetic (0 GCC `-Wpedantic` warnings), added bounds/width guards to `read_uint`/`write_uint`, removed SafeTensors `kCommonDtypes` hardcoding and signed overflow in `frame_v3.cpp`, raised `safetensors.spec.json` `tensors.min_len` to `16`, threw explicit errors on `FrameMode::Session` in `parse_frame`/`serialize_frame`/`inspect_frame`, and fixed `emit_evidence_bundle()` self-copy (`File exists`).
+- **Portability, SDK & CLI**: moved `register_embedded_spec()` into `mutforge::engine`, added `resolve_builtin_spec_path()` short-name lookup across CLI/LibFuzzer/AFL++, added constrained `std::integral` constructors to `Json` for AppleClang macOS arm64, fixed IWYU headers, fixed `setup build` separate C compilation and `--json` handling, fixed `setup doctor` (`llvm-profdata show --help` + real LibFuzzer probe), fixed `init` AFL++ build command (`afl-clang-fast++` + `AFL_USE_ASAN=1`), and fixed `--json` output across `seed`, `spec infer`, `spec repair`, `draft`, and `dict`.
+
+## 0.6.0 (2026-12-22)
 
 ### Added
 - **Native `charset` on `bytes` plus `alnum` and `hex` charsets**: `FieldKind::Bytes` now accepts optional `"charset"` (`"any"` default / `"ascii"` / `"printable"` / `"alnum"` / `"hex"`), enforced across parsing, strict validation, JSON Schema, generation, and mutation (`tests/test_frame_spec.cpp`, `tests/test_mutator.cpp`, `tests/test_schema_parity.py`).
@@ -13,7 +41,7 @@
 ### Fixed
 - **Multi-job `crash_found` coverage fallback (`9288ada`)**: extracted `merge_and_analyze_profraws()` in `src/cli/campaign_runner.cpp`; when a multi-job campaign produces a non-empty coordinator `.profraw` with zero executed target counters despite `total_runs > 0`, MutForge now falls back to corpus+artifact replay and accurately reports `coverage_scope` / `coverage_complete` (with regression coverage in `tests/test_cli_contracts.py`).
 
-## 0.5.0
+## 0.5.0 (2026-12-22)
 
 ### Added
 - **FrameSpec v2 primitives**: `cstring` (configurable `terminator` and `printable`/`ascii`/`any` charset), `varint` (`uleb128`, `mqtt`, `vlq`), varint `length_of` (reverse-order convergence with automatic span shifting), `count_of`, `bitfield` part `count_of`, `repeat` (struct arrays / multi-frame streams with self-delimiting validation), `struct`, and root `$defs` / `ref` / `item_ref` reuse with cycle detection.
@@ -38,7 +66,7 @@
 - Extract chained single-character magic sequences and FourCC literals in `mutforge dict` and `cov_frontier`, filter common CRC polynomials in `dict`, and distinguish `llvm-cov` launch failures vs timeouts.
 - Reject unpaired UTF-16 low surrogates and overflowing float literals in `Json::parse`, warn on zero-width bitfield barriers and unnamed/anonymous nested fields in `mutforge draft`, validate `--symbol` as a C identifier in `mutforge init`, and strictly validate all MCP tool argument types.
 
-## 0.4.0
+## 0.4.0 (2026-12-22)
 
 ### Architecture & Performance
 - Separated pure public `FrameSpec`/`FieldSpec` declarations from private `CompiledSpec` execution plans and explicit per-instance workspaces (eliminating public API cache fields and global `thread_local` mutable buffers).
@@ -63,14 +91,14 @@
 - Wave-scaled multi-job timeout, `BlockingIOError` guard, bounded cancellation tracking, and `id: null` JSON-RPC handling in `mcp/mutforge_mcp.py`.
 - Fixed shebangs and hardcoded run/timeout limits in benchmark runner scripts; removed raw local benchmark logs from git history in favor of Release attachments.
 
-## 0.3.0
+## 0.3.0 (2026-12-22)
 
 - Added `switch` conditional tagged-union primitive (nesting depth 4), `crc16_modbus`, `adler32`, five protocol specs, formal JSON Schema (`docs/framespec.schema.json`), `mutforge draft`, strict `validate --sample`, fast startup runtime handshake, SHA-256 `run.json` provenance manifests, and race-free streaming MCP cancellation.
 
-## 0.2.0
+## 0.2.0 (2026-12-21)
 
 - Added `bitfield` and `chunk_list` primitives, `libmutforge_afl.so` C ABI bridge, `compile_commands.json` support, `fuzz_mutforge_parsers` self-fuzzer, CMake install/export package, and `libspng` / `libcoap` benchmarks.
 
-## 0.1.0
+## 0.1.0 (2026-12-21)
 
 - Initial release: C++20 `FrameSpec` serializer/mutator, LibFuzzer runtime (`mutforge_fuzzer_rt`), Clang AST extractor, `llvm-cov` frontier analyzer, ASan/UBSan crash prover, and stdio MCP wrapper.

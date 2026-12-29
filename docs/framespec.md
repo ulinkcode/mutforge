@@ -8,7 +8,11 @@ A FrameSpec is a strict JSON file describing the wire layout of a binary message
 | :--- | :--- | :--- | :--- |
 | `name` | string | no | Spec identifier (default `"unnamed_frame"`) |
 | `max_frame_size` | uint > 0 | no | Maximum generated frame bytes (default `4096`) |
-| `fields` | array | yes | Ordered list of field objects |
+| `fields` | array | yes (frame mode) | Ordered list of field objects |
+| `mode` | string | no | `"frame"` (default) or `"session"` (requires `frames` instead of `fields`) |
+| `session_framing` | string | no | Session mode framing: `"raw"` (default), `"u16_be"`, `"u32_be"`, `"u32_le"` |
+| `frames` | object | yes (session mode) | Map of frame name to field array |
+| `sequence` | object | no | Session sequencing: `min_frames`, `max_frames`, `initial`, `bindings` |
 | `$defs` | object | no | Reusable named field arrays referenced by `ref` or `repeat.item_ref` |
 | `$schema`, `description` | string | no | Optional editor/documentation metadata |
 
@@ -70,6 +74,26 @@ When `count_field` is set or `max_items > 1` without `length_field`, the item la
 ### `struct` / `ref`
 Nested record grouping (`struct` with inline `fields`; `ref` expanding a named entry from root `$defs` with cycle detection), optionally bounded by `length_field`.
 
+### `align` (v3)
+Power-of-two alignment padding (`alignment`: `2..4096`, optional `fill`: `0..255` default `0`). Pads `(alignment - (offset % alignment)) % alignment` bytes. Cannot follow a variable-width `length_of`.
+
+### `offset_of` (v3)
+Fixed-width integer (`width`, `endian`) automatically backpatched in Pass 2 to `offset(target) - offset(relative_to) + bias` (`relative_to` optional, defaults to byte `0`).
+
+### `json_block` (v3)
+Syntax-preserving JSON metadata block (`min_len >= 2`, `max_len`, optional `length_field`, optional `template` object/array). Mutates JSON AST values (boundary integers, strings, arrays, object keys) while guaranteeing valid RFC-8259 output.
+
+### `transform: "zlib"` (v3)
+Optional on `bytes` and `chunk_list`. Wraps mutated payloads in zero-dependency RFC 1950 zlib stored blocks (`0x78 0x01`, `BTYPE=00`, Adler-32 trailer) so parsers like `libspng` pass straight into image decoding.
+
+### Session Mode (`mode: "session"`, v3, experimental)
+Models stateful multi-frame protocols inside `StructureMutator::mutate()` / `generate_bytes()` (`parse_frame`, `serialize_frame`, and `inspect_frame` reject `FrameMode::Session` explicitly):
+- `session_framing`: `"raw"` (default), `"u16_be"`, `"u32_be"`, or `"u32_le"`
+- `frames`: map of frame name to field array (non-overlapping discriminators required for unambiguous parsing)
+- `sequence`: `{ "min_frames", "max_frames", "initial": [...], "bindings": [{ "to": "frameB.field", "from": "frameA.field" }] }`
+
+Note: `$defs` / `ref` / `item_ref` expansion enforces a total expanded-field budget of `4096` to reject DAG expansion bombs, and `repeat` `count_field` rejects zero-byte item amplification (`target_cnt > input.size() + 64` or `> 64` consecutive zero-byte items).
+
 ## Validating Against Real Samples
 
 `docs/framespec.schema.json` provides structural and type pre-checks for editors and CI; full semantic validation (bitfield bit sums, cross-field references, `$defs` cycle checks, `min_encoded_size <= max_frame_size`, and strict sample verification) is enforced by `mutforge validate`.
@@ -91,9 +115,16 @@ To bootstrap a skeleton from C/C++ source structs (`draft` is a heuristic wire-s
 
 | Variable | Default | Description |
 | :--- | ---: | :--- |
-| `MUTFORGE_SPEC` | *(required)* | Path to FrameSpec JSON (fails closed at process startup if invalid) |
+| `MUTFORGE_SPEC` | *(optional if embedded)* | File path or built-in short name (e.g. `png`, `modbus_rtu`; fails closed at startup if invalid) |
 | `MUTFORGE_DICT` | *(unset)* | Optional LibFuzzer/AFL++ `.dict` file injected into `bytes`/`cstring`/TLV mutations |
+| `MUTFORGE_OVERLAY` | *(unset)* | Optional `MutatorOverlay` JSON emitted by `mutforge fuzz --evolve` (supports `extra_dict_tokens_hex`) |
+| `MUTFORGE_SCHEDULER` | `adaptive` (in bridges) | `adaptive` (`OH-CRA` + 3-arm `D-UCB`) or `fixed` |
+| `MUTFORGE_INPLACE` | `1` | Enable (`1`/`true`/`on`) or disable (`0`/`false`/`off`) `SpanTape` in-place leaf fast path |
+| `MUTFORGE_STATS_OUT` | *(unset)* | Optional path to atomically dump `OH-CRA` / arm telemetry JSON on exit/deinit |
 | `MUTFORGE_BAD_LENGTH_PCT` | `3` | Percentage (`0..100`) of mutations that intentionally corrupt a `length_of`/`count_of` field to test error paths |
 | `MUTFORGE_BAD_CHECKSUM_PCT` | `3` | Percentage (`0..100`) of mutations that intentionally corrupt a checksum field |
 | `MUTFORGE_RAW_FALLBACK_PCT` | `5` | Percentage (`0..100`) of mutations delegated directly to raw `LLVMFuzzerMutate` |
 | `MUTFORGE_AFL_HAVOC_PCT` | `50` | Percentage (`0..100`) returned by `afl_custom_havoc_mutation_probability` |
+| `MUTFORGE_AFL_POST_PROCESS` | `0` | Set to `1` to opt into `afl_custom_post_process()` repair (disabled by default to preserve `SpanTape` speed and intentional bad-checksum mutations) |
+
+For zero-env LibFuzzer integration (e.g., OSS-Fuzz), call `mutforge::register_embedded_spec(spec_json)` before fuzzing starts.

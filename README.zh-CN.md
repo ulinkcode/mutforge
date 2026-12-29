@@ -4,227 +4,186 @@
 
 [English](README.md) | 简体中文
 
-零第三方依赖的 C++20 结构感知变异器、覆盖率卡点分支分析器与崩溃验真工具，面向 LibFuzzer 与 AFL++（附带 stdio MCP 服务）。
+零第三方依赖的 C++20 声明式结构感知变异器（接入 LibFuzzer / AFL++），附带 Sanitizer 崩溃验真与最小化工具。
 
-## 简介
+只需编写（或推断）一份 JSON [FrameSpec](docs/framespec.md)，MutForge 就能在 LibFuzzer / AFL++ 热路径中以数百万 ops/s 维护长度、计数、位域与校验和（`crc32_ieee`、`crc16_modbus`、`adler32`、`sum16`、`inet_csum16`、`xor8`），通过 ASan/UBSan/MSan/TSan/LSan 导出本地路径脱敏的证据包，并对补丁做回归语料验证。
 
-MutForge 通过声明式 JSON（[FrameSpec 参考文档](docs/framespec.md)）描述二进制协议帧或多帧流结构（`const_bytes`、`uint`、`varint`、`bitfield`、`bytes`（支持可选 `charset`）、`cstring`、`length_of`、`count_of`、`checksum`、`tlv_list`、`chunk_list`、`switch`、`repeat`、`struct`、`$defs`/`ref`），在原生 C++20 变异热路径中自动维护长度（定长/变长）、条目计数、位域与校验和（`crc32_ieee`、`crc16_modbus`、`adler32`、`sum16`、`inet_csum16`、`xor8`）。
+![demo_proto 原生 PTY 终端输出](docs/assets/demo.svg)
 
-核心组件：
-- `mutforge::fuzzer_rt` — 静态库，导出 `LLVMFuzzerCustomMutator` 与 `LLVMFuzzerCustomCrossOver`（`MUTFORGE_SPEC` 无效时进程启动即 fail-closed 退出，并写入按 PID 隔离的原子 SHA-256 握手标记供 `fuzz --spec` / `bench` 校验）
-- `mutforge::core` / `mutforge::engine` — 可复用的 C++20 SDK，涵盖 FrameSpec 解析、线格式编解码、递归结构变异/交叉、字典注入、覆盖率卡点分析（含阻塞类型提示与字面量提取）与 ASan/UBSan/MSan/TSan/LSan/信号崩溃验真
-- `libmutforge_afl.so` — AFL++ 自定义变异 C ABI 共享库（导出 `afl_custom_init`、`afl_custom_fuzz`、`afl_custom_havoc_mutation_probability`、`afl_custom_havoc_mutation`、`afl_custom_post_process`、`afl_custom_deinit`），支持原子 SHA-256 握手与快速 `repair()`，并集成于 `mutforge fuzz --engine aflpp`
-- `mutforge` CLI — `init`、`extract`、`draft`、`dict`、`validate`、`inspect`、`seed`、`fuzz`、`frontier`、`prove`、`verify-patch`、`bench`
-- `mcp/mutforge_mcp.py` — 仅依赖 Python 标准库的 stdio MCP 服务（封装 10 个 CLI 工具，支持 `notifications/progress` 流式进度与无竞态 `notifications/cancelled` 取消）
+## 适用边界与选型对比
 
-无第三方 C++/Python 依赖。详见 [docs/framespec.md](docs/framespec.md)、[docs/framespec.schema.json](docs/framespec.schema.json) 和 [docs/architecture.md](docs/architecture.md)。
+| 工具 | 最适合的场景 | 取舍 |
+| :--- | :--- | :--- |
+| **MutForge** | 含校验和、嵌套长度/计数链、位域或 `switch` PDU 的二进制协议（不想手写 C++ 自定义变异器） | 需要 FrameSpec；无校验和薄协议头会引入单次变异开销 |
+| **AFL++ CMPLOG / RedQueen** | 无校验和的薄协议头、魔数比较、字符串解析器 | 无需写协议描述，但无法稳定穿透 CRC 或跨字段长度链 |
+| **`libprotobuf-mutator`** | 已使用 Protobuf 或愿意编写 C++ AST 转换胶水的项目 | 构建与依赖更重，仍需维护 wire 序列化代码 |
+| **Radamsa** | 零配置的黑盒 CLI / 文件变异 | 字节级启发式会直接破坏校验和与长度约束 |
 
-## 快速体验（Docker）
+## 构建与安装
 
-无需配置本地工具链，直接对未修改的 `stephane/libmodbus v3.1.11` 跑一次 60 秒 Plain LibFuzzer vs MutForge 对比：
+**依赖**：CMake 3.20+、Ninja、Clang 14+（或 GCC 11+ 并加 `-DMUTFORGE_BUILD_DEMO_FUZZERS=OFF`）。Ubuntu/Debian 上请同时安装 `llvm` 以获取 `llvm-cov` 与 `llvm-profdata`（`sudo apt-get install -y clang llvm ninja-build cmake`）。
+
+```bash
+CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DMUTFORGE_BUILD_DEMO_FUZZERS=ON
+cmake --build build -j"$(nproc)"
+ctest --test-dir build --output-on-failure
+```
+
+安装 CLI、C++20 SDK（`mutforge::engine`、`mutforge::core`、`mutforge::fuzzer_rt`）、`libmutforge_afl.so`、头文件与内置 `specs/`：
+
+```bash
+cmake --install build --prefix /usr/local
+```
+
+**预编译安装脚本**（Linux x86_64/arm64、macOS arm64；SHA-256 强制 fail-closed 校验，默认安装至 `~/.local`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ulinkcode/mutforge/main/scripts/install.sh | sh
+```
+
+**Docker 快速体验**（已固定 `ubuntu:22.04` digest，直接对未修改的 `stephane/libmodbus v3.1.11` 跑 A/B 对比）：
 
 ```bash
 docker build -f benchmarks/libmodbus/Dockerfile -t mutforge-libmodbus .
 docker run --rm mutforge-libmodbus
 ```
 
-## 平台支持
+> **平台说明**：支持 Linux x86_64/arm64 与 WSL2（ASan 与 ASLR 冲突时加 `setarch x86_64 -R`）。macOS arm64 上 AppleClang 可编译核心 CLI 与单测，但不含 `-fsanitize=fuzzer`；如需 LibFuzzer 请安装 Homebrew LLVM（`brew install llvm`）并设置 `MUTFORGE_CLANGXX=/opt/homebrew/opt/llvm/bin/clang++`。不支持原生 Windows MSVC/MinGW（依赖 POSIX `fork`/进程组/`dlopen`）。
 
-| 平台 | 支持状态 | 说明 |
-| :--- | :--- | :--- |
-| Linux x86_64 | 支持 | Clang 14+ 支持 LibFuzzer / `extract` / `draft`；GCC 11+ 支持核心 CLI 与单测 |
-| Windows WSL2 (Linux) | 支持 | 若内核 ASLR 与 ASan 冲突，运行前加 `setarch x86_64 -R` |
-| 原生 Windows (MSVC/MinGW) | 不支持 | 进程管理与 AFL 桥接依赖 POSIX `fork`、进程组与 `dlopen` |
-
-## 构建与安装
-
-需要 CMake 3.20+、Ninja 与 Clang（用于 LibFuzzer 示例靶标、`extract` 及 `draft`）。核心 CLI、单元测试与 `libmutforge_afl.so` 也支持 GCC 11+（`-DMUTFORGE_BUILD_DEMO_FUZZERS=OFF`）。
+## 快速上手（`demo_proto`，构建后可直接复制运行）
 
 ```bash
-CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DMUTFORGE_BUILD_DEMO_FUZZERS=ON
-cmake --build build -j"$(nproc)"
-ctest --test-dir build --output-on-failure
-```
-
-安装可执行文件、C++ SDK（`mutforge::engine`、`mutforge::core`、`mutforge::fuzzer_rt`）、`libmutforge_afl.so`、头文件、MCP 脚本、JSON Schema 与示例协议：
-
-```bash
-cmake --install build --prefix /usr/local
-```
-
-## 使用
-
-### 编写与调试 FrameSpec
-
-一键初始化双模靶标工程，提取字典，批量校验真实抓包并逐字段解码/修复报文：
-
-```bash
-# 初始化包含 spec、双模 LibFuzzer/AFL++ harness 与 CMakeLists 的工程
-./build/mutforge init --name my_proto -o /tmp/my_proto_fuzz --source targets/demo_proto/demo_proto.c --struct DemoFrameHeader
-
-# 提取 Clang AST 摘要与 .dict 字典
-./build/mutforge extract targets/demo_proto/demo_proto.c --symbol demo_proto_parse
-./build/mutforge dict targets/demo_proto/demo_proto.c -o /tmp/my_proto.dict
-
-# 生成样本、按目录批量严格校验（含失败聚类）并解码/修复单帧
-./build/mutforge seed targets/demo_proto/demo_proto.spec.json -o /tmp/demo_seeds --count 4
-./build/mutforge validate targets/demo_proto/demo_proto.spec.json --sample-dir /tmp/demo_seeds
-./build/mutforge inspect targets/demo_proto/demo_proto.spec.json /tmp/demo_seeds/seed_00000.bin
-```
-
-### LibFuzzer 集成
-
-通过 `find_package(mutforge)` 链接 `mutforge::fuzzer_rt`，无需修改 `LLVMFuzzerTestOneInput`：
-
-```cmake
-find_package(mutforge 0.6 REQUIRED)
-target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
-```
-
-```bash
-MUTFORGE_SPEC=examples/png.spec.json ./my_fuzzer corpus/
-```
-
-默认变异配置会主动注入少量异常帧以覆盖解析器错误处理路径：`MUTFORGE_BAD_LENGTH_PCT=3`、`MUTFORGE_BAD_CHECKSUM_PCT=3`、`MUTFORGE_RAW_FALLBACK_PCT=5`。若需严格只生成完全修复的合法帧，可将上述环境变量设为 `0`。可选 `MUTFORGE_DICT=/path/to/proto.dict` 可向 `bytes`/`cstring`/TLV 字段注入字典 token。
-
-### AFL++ 集成
-
-推荐直接通过统一 CLI 启动（自动管理 `AFL_CUSTOM_MUTATOR_LIBRARY`、自动生成初始种子、校验 SHA-256 握手、解析 `fuzzer_stats` 与崩溃去重）：
-
-```bash
-AFL_USE_ASAN=1 AFL_USE_UBSAN=1 afl-clang-fast++ -DMUTFORGE_AFL_STANDALONE \
-  -std=c++20 targets/demo_proto/fuzz_demo.cpp targets/demo_proto/demo_proto.c -o demo_afl
-./build/mutforge fuzz ./demo_afl --engine aflpp \
-  --spec targets/demo_proto/demo_proto.spec.json --time 30
-```
-
-也可手动加载 `libmutforge_afl.so`：
-
-```bash
-AFL_CUSTOM_MUTATOR_LIBRARY=./build/libmutforge_afl.so \
-MUTFORGE_SPEC=examples/png.spec.json \
-afl-fuzz -i in/ -o out/ -- ./my_target @@
-```
-
-### CLI 基本流程（`demo_proto`）
-
-所有子命令支持 `mutforge <command> --help`。`fuzz` 与 `bench` 在 `./mutforge_runs/` 下创建独立运行目录并记录 SHA-256 `run.json` 溯源清单；续跑已有实验可直接执行 `mutforge fuzz --resume --out <run_dir> --time 60`（自动从 `run.json` 恢复配置并校验一致性）。外部工具路径可通过 `MUTFORGE_CLANG`、`MUTFORGE_CLANGXX`、`MUTFORGE_LLVM_PROFDATA`、`MUTFORGE_LLVM_COV` 覆写。
-
-```bash
+# 1. 在 targets/demo_proto 上对比 Plain LibFuzzer 与 MutForge（10s，0 初始种子）
 ./build/mutforge bench \
   --plain ./build/demo_fuzzer_plain \
   --mutforge ./build/demo_fuzzer_mutforge \
   --spec targets/demo_proto/demo_proto.spec.json \
-  --filter demo_proto.c --time 15 --out ./bench_demo
+  --filter demo_proto.c --time 10 --seed 2000 --out ./bench_demo --overwrite
 
-./build/mutforge frontier \
-  --binary ./build/demo_fuzzer_plain \
-  --profdata ./bench_demo/plain/campaign.profdata \
-  --filter demo_proto.c --top 5
-
+# 2. 崩溃验真、最小化并导出路径脱敏证据包（min_poc.bin / repro.c / advisory.md）
 CRASH=$(find ./bench_demo/mutforge/artifacts -type f | head -n 1)
-./build/mutforge prove --binary ./build/demo_fuzzer_mutforge --crash "$CRASH" \
-  --minimize min_poc.bin --emit-repro repro.c --target-fn demo_proto_parse
+./build/mutforge prove ./build/demo_fuzzer_mutforge "$CRASH" \
+  --spec targets/demo_proto/demo_proto.spec.json \
+  --target-fn demo_proto_parse --bundle ./bundle --runs 5
 
-./build/mutforge verify-patch \
-  --before ./build/demo_fuzzer_plain \
-  --after ./build/demo_fuzzer_patched \
-  --poc min_poc.bin
+# 3. 验证补丁是否干净修复 PoC
+./build/mutforge verify ./build/demo_fuzzer_plain ./build/demo_fuzzer_patched ./bundle/min_poc.bin
 ```
 
-### MCP 接入
+零配置从样本或 `.pcap`/`.pcapng` 推断并变异：
 
-```json
-{
-  "mcpServers": {
-    "mutforge": {
-      "command": "python3",
-      "args": ["/path/to/mutforge/mcp/mutforge_mcp.py"],
-      "env": {
-        "MUTFORGE_BIN": "/path/to/mutforge/build/mutforge"
-      }
-    }
-  }
-}
+```bash
+./build/mutforge spec seed modbus_rtu -o /tmp/seeds --count 5
+./build/mutforge mutate /tmp/seeds -n 50 -o /tmp/mut_out --save-spec /tmp/inferred.spec.json
 ```
 
-提供工具：`mutforge_extract_ir`、`mutforge_draft_spec`、`mutforge_extract_dict`、`mutforge_validate_spec`、`mutforge_inspect_sample`、`mutforge_repair_sample`、`mutforge_run_fuzz`、`mutforge_stuck_branches`、`mutforge_prove_crash`、`mutforge_verify_patch`。
+注意：`mutate` 只推断扁平 `header+payload+checksum` 结构（不会恢复协议 `switch` PDU），详见 `--json` 输出中的 `inferred_topology` 与 `infer_limitation`。
+
+全部 CLI 子命令均已接受 `--json`（由 `tests/test_cli_contracts.py` 的 22 条扫测验证）。核心 6 个动词：`mutate`、`fuzz`/`run`、`prove`、`verify`/`verify-patch`、`spec`（`list|infer|validate|inspect|repair|seed|scan|check-all`）、`setup`（`build|init|doctor`）。原有子命令保留兼容：`frontier`、`bench`、`init`、`extract`、`draft`、`dict`、`validate`、`inspect`、`seed`、`verify-patch`。
+
+## SDK 集成（LibFuzzer 与 AFL++）
+
+**LibFuzzer**（无需修改 `LLVMFuzzerTestOneInput`）：
+
+```cmake
+find_package(mutforge 0.7 REQUIRED)
+target_link_libraries(my_fuzzer PRIVATE mutforge::fuzzer_rt)
+```
+
+`MUTFORGE_SPEC` 支持文件路径或内置短名（依次查找 `MUTFORGE_SPECS_DIR`、可执行文件相对路径 `../share/mutforge/specs`、`/usr/local/share/mutforge/specs`、`~/.local/share/mutforge/specs`）：
+
+```bash
+MUTFORGE_SPEC=png ./my_fuzzer corpus/
+```
+
+如需零环境变量集成（如 OSS-Fuzz），可调用 `mutforge::register_embedded_spec(spec_json)`（实现位于 `mutforge::engine`，链接 `mutforge::core` 或 `mutforge::fuzzer_rt` 均可使用）。
+
+**AFL++**（直接加载 `libmutforge_afl.so`）：
+
+```bash
+AFL_CUSTOM_MUTATOR_LIBRARY=/usr/local/lib/libmutforge_afl.so \
+MUTFORGE_SPEC=mqtt afl-fuzz -i in/ -o out/ -- ./my_target @@
+```
+
+`afl_custom_post_process()` 默认直通以保留 `SpanTape` 性能与主动注入的错校验和；如需开启修复请设 `MUTFORGE_AFL_POST_PROCESS=1`。常用环境变量：`MUTFORGE_BAD_LENGTH_PCT=3`、`MUTFORGE_BAD_CHECKSUM_PCT=3`、`MUTFORGE_RAW_FALLBACK_PCT=5`、`MUTFORGE_DICT`、`MUTFORGE_SCHEDULER=adaptive|fixed`、`MUTFORGE_INPLACE=1|0`、`MUTFORGE_OVERLAY`、`MUTFORGE_STATS_OUT`。
+
+## 内置协议库（13 份，全部通过 `mutforge spec check-all`）
+
+| 领域 | 协议规范（`specs/<领域>/<名称>.spec.json`） |
+| :--- | :--- |
+| `ai_infra` | `safetensors`（`json_block` 头部通过 Python `json.loads` 与 `data_offsets` 越界检查） |
+| `automotive` | `doip`、`someip`、`someip_sd`（单帧 AUTOSAR `entries_len`/`options_len`）、`uds` |
+| `files` | `png`、`zlib`（`transform: "zlib"` stored blocks，通过 Python `zlib.decompress` 校验） |
+| `network` | `coap`、`dns`、`icmp`、`modbus_rtu`、`modbus_tcp`、`mqtt` |
+
+详见 [docs/framespec.md](docs/framespec.md)、[docs/framespec.schema.json](docs/framespec.schema.json) 与 [docs/architecture.md](docs/architecture.md)。
 
 ## 实战发现
 
-- **`COVESA/vsomeip` v3.8.1**（`ac38f68`）— `deserializer::look_ahead()` 全部 3 个重载存在 off-by-one 1B 堆越界读与 `size_t` 溢出（独立 SOME/IP-SD harness 0.10s 命中）；修复已提交 [PR #1084](https://github.com/COVESA/vsomeip/pull/1084)（关联 `#1083`）。
-- **`nanomq/NanoNNG`**（`87c4034`）— 3 处属性校验器对空 MQTT v5 `RESPONSE_TOPIC` 向 `memchr()` 传入 `NULL`（4.05s 命中）；修复已提交 [PR #1748](https://github.com/nanomq/NanoNNG/pull/1748)。
+- **`COVESA/vsomeip` v3.8.1**（`ac38f68`）— `deserializer::look_ahead()` 全部 3 个重载存在 1B 堆越界读与 `size_t` 溢出；修复已提交 [PR #1084](https://github.com/COVESA/vsomeip/pull/1084)（关联 `#1083`）。**仓内独立复现器**：[`benchmarks/real_crashes/vsomeip/`](benchmarks/real_crashes/vsomeip/)（**0.12s / 2,347 次执行**命中 `crash_found`）。
+- **`nanomq/NanoNNG`**（`87c4034`）— 3 处属性校验器对空 MQTT v5 `RESPONSE_TOPIC` 向 `memchr()` 传入 `NULL`（4.05s 命中）；修复已于 `2026-12-28` **合入** [PR #1748](https://github.com/nanomq/NanoNNG/pull/1748)。
 - 另有发现正处于协调披露流程中。
 
-## 实测数据
+## 实测基准（全部在 v0.7.0 实跑刷新）
 
-环境：Linux x86_64（WSL2），Clang 14（`-fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping`）。对比双方均从 **0 个初始种子**（完全空目录）出发，时间预算相同。多轮基准原始数据随 GitHub Release 附件归档，不直接提交进代码仓。
+环境：Linux x86_64（WSL2），Clang 14 Release（`mutforge::engine` 启用 `-O3`）。多轮原始数据不提交进代码仓。
 
-### `stephane/libmodbus` v3.1.11（`modbus.c`，3 轮 × 5 分钟配对实验，同种子）
+### `mutator_microbench` — v0.7.0（200k 次迭代，`raw_fallback_percent=5`）
 
-协议描述：[examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json)。复现：`python3 benchmarks/libmodbus/run_evidence.py ./build /tmp/modbus-evidence --duration 300 --runs 3` 或 `./benchmarks/libmodbus/run_bench.sh ./build 60`。
+| 协议 | Base 全树 | 仅 `SpanTape` | 生产态 (`adaptive=true`) | 三臂占比 (in / st / raw) | 抽样合法率 (200) |
+| :--- | ---: | ---: | ---: | :--- | ---: |
+| `modbus_rtu` | 182.64 ns/op (76.0%) | **144.11 ns/op** (81.0%) | 179.89 ns/op (5.56M ops/s) | 47.9% / 47.9% / 5.0% | 75.5% |
+| `png` | 310.90 ns/op (44.0%) | **206.30 ns/op** (53.5%) | 287.17 ns/op (3.48M ops/s) | 48.2% / 48.2% / 5.1% | 46.5% |
+| `demo_proto` | 264.50 ns/op (42.5%) | **181.75 ns/op** (51.0%) | 239.23 ns/op (4.18M ops/s) | 48.0% / 48.0% / 5.0% | 41.5% |
+| `dns` | 644.86 ns/op (15.0%) | **452.92 ns/op** (24.5%) | 528.95 ns/op (1.89M ops/s) | 48.1% / 48.1% / 5.1% | 21.5% |
+| `mqtt` | 625.87 ns/op (28.0%) | **397.23 ns/op** (25.0%) | 494.58 ns/op (2.02M ops/s) | 48.6% / 48.6% / 5.1% | 29.5% |
 
-| 引擎 | 中位分支覆盖率 | 胜场（3 组） | 覆盖范围 |
-| :--- | ---: | ---: | :--- |
-| Plain LibFuzzer | 21.5% | 0/3 | `campaign`（完整） |
-| **MutForge** | **28.2%** (+6.7 pp) | **3/3** | `campaign`（完整） |
+生产态 `adaptive=true` 现已在零收益平台期将 Arm 2（`RawHavoc`）严格限制在 `raw_fallback_percent`（`5.0%–5.1%`）。开启 OH-CRA + D-UCB 相比仅 `SpanTape` 会带来约 17–39% 的调度开销，但 5 个协议全部仍快于全树重建（抽样合法率包含默认连续注入的 `3%` 错长度 + `3%` 错校验和 + `5%` 裸翻转）。
 
-### `randy408/libspng` v0.7.4（`spng.c`，`SPNG_CRC_ERROR`，30s）
+### `stephane/libmodbus` v3.1.11 — v0.7.0 公平配对（同 1 个合法种子，无 dict，3×30s，seeds 1000–1002）
 
-协议描述：[examples/png.spec.json](examples/png.spec.json)。复现：`./benchmarks/libspng/run_bench.sh ./build 30`。
+| 引擎 | 中位分支覆盖率 | 中位行覆盖率 | 中位 exec/s | 配对分支差 (胜/平/负) | 精确双侧 p 值 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Plain LibFuzzer | 14.09% | 19.16% | 421,925 | — | — |
+| **MutForge v0.7.0** | **28.19%** | **34.69%** | 58,854 (0.14×) | **+14.09 pp** (3/0/0) | `0.2000` |
 
-| 引擎 | 耗时 (s) | 停止原因 | 执行次数 | 分支覆盖率 | 行覆盖率 |
-| :--- | ---: | :--- | ---: | ---: | ---: |
-| Plain LibFuzzer | 31.0 | `time_budget` | 8,472,041 | 656/3,164 (20.7%) | 1,048/4,392 (23.9%) |
-| **MutForge** | 31.0 | `time_budget` | 1,724,600 | **913/3,164 (28.9%)** | **1,364/4,392 (31.1%)** |
+吞吐结论：**未达标**（`58,854` vs 脚本目标 `120,000 exec/s`），但合法 `crc16_modbus` 帧在 30s 内直接将分支覆盖率翻倍（`n=3` 时精确双侧最小可达 `p=0.10`）。复现命令：
 
-### `targets/demo_proto` — 崩溃发现（魔数 + 长度 + CRC32 + 有状态 TLV，15s 预算）
+```bash
+setarch x86_64 -R python3 benchmarks/libmodbus/run_evidence.py \
+  ./build ./out_modbus --duration 30 --runs 3 --seed-base 1000 --initial-seeds 1 --overwrite --allow-performance-miss
+```
 
-LibFuzzer 触发首个崩溃后会提前终止且 ASan 退出前未刷新 `.profraw`，因此不完整侧在对比表中标记为 `N/A (corpus_only)`，避免与跑满预算的 Plain 做不等价对比。
+### `c-ares` v1.34.9 — v0.7.0 公平配对（同 1 个合法种子 + 同 64-token 字典，5×30s，seeds 2000–2004）
 
-| 引擎 | 耗时 (s) | 停止原因 | 覆盖范围 | 执行次数 | 分支覆盖率 | 行覆盖率 | 唯一崩溃 |
-| :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |
-| Plain LibFuzzer | 16.0 | `time_budget` | `campaign` | 11,959,481 | 27/74 (36.5%) | 40/103 (38.8%) | 0 |
-| **MutForge** | **0.9** | `crash_found` | `corpus_only` | 77,266 | N/A (`corpus_only`) | N/A (`corpus_only`) | **1** |
+| 引擎 | 中位分支覆盖率 | 中位行覆盖率 | 中位 exec/s | 配对分支差 (胜/平/负) | 精确双侧 p 值 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Plain LibFuzzer** | **55.51%** | 59.75% | **75,600** | — | — |
+| MutForge v0.7.0 | 55.11% | **59.77%** | 36,797 (0.49×) | -0.45 pp (0/0/5) | `0.0476` |
 
-### `c-ares/c-ares` v1.34.9（`ares_dns_*.c`，无校验和，3 轮 × 60s 配对实验，同种子）
+`c-ares` DNS 无校验和；在相同合法种子 + 64-token 字典下，Plain LibFuzzer 吞吐快 **2.05×** 且中位分支高 **+0.41 pp**（`p = 0.0476`，行覆盖 `-0.02 pp`）。对于无校验和薄头协议，请优先使用 AFL++ CMPLOG 或带种子+字典的 LibFuzzer。复现命令：
 
-协议描述：[benchmarks/c-ares/cares_dns.spec.json](benchmarks/c-ares/cares_dns.spec.json)。复现：`setarch x86_64 -R python3 benchmarks/c-ares/run_evidence.py ./build /var/tmp/mf_cares_evidence --duration 60 --runs 3 --seed-base 2000 --overwrite`。
+```bash
+setarch x86_64 -R python3 benchmarks/c-ares/run_evidence.py \
+  ./build ./out_cares --duration 30 --runs 5 --seed-base 2000 --initial-seeds 1 --shared-dict --max-dict-tokens 64 --overwrite
+```
 
-| 引擎 | 中位分支覆盖率 | 中位行覆盖率 | 中位 exec/s | 胜场（3 组） | 覆盖范围 |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| Plain LibFuzzer | **56.69%** | **61.19%** | 69,340 | 3/3 | `campaign`（完整） |
-| MutForge | 55.88% (-0.81 pp) | 60.24% (-0.94 pp) | 35,973 | 0/3 | `campaign`（完整） |
+### `targets/demo_proto` — v0.7.0 端到端崩溃发现（10s，0 种子，seed 2000）
 
-`c-ares` DNS 报文没有校验和或多字节魔数门禁，且 `cares_dns.spec.json` 未建模压缩指针。将标签从逐字符 `repeat` 替换为原生 `bytes` + `charset`（`alnum`/`printable`）后，MutForge 吞吐从 **29,261 提升至 35,973 exec/s（+22.9%，由 Plain 的 0.37× 升至 0.52×）**，中位分支覆盖率从 **55.67% 升至 55.88%**（与 Plain 的差距从最初 -1.05 pp 收窄至 -0.85 pp → **-0.81 pp**）。
+| 引擎 | 耗时 (s) | 停止原因 | 覆盖范围 | 执行次数 | 分支覆盖率 | 唯一崩溃 |
+| :--- | ---: | :--- | :--- | ---: | ---: | ---: |
+| Plain LibFuzzer | 11.0 | `time_budget` | `campaign` | 11,149,399 | 27/74 (36.5%) | 0 |
+| **MutForge v0.7.0** | **0.3** | `crash_found` | `corpus_only` | 42,686 | N/A (`corpus_only`) | **1** |
 
-### `obgm/libcoap` v4.3.5（`coap_pdu.c`，UDP，无校验和，20s）
+`prove --bundle` 将崩溃最小化至 **62 B**（`heap-buffer-overflow`，`stack_hash=301352e0f382176a`），`verify` 在 `demo_fuzzer_patched` 上输出 `[FIXED] before=sanitizer_crash after=clean_exit`。
 
-协议描述：[examples/coap.spec.json](examples/coap.spec.json)。复现：`./benchmarks/libcoap/run_bench.sh ./build 20`。
+## 可选集成（`contrib/agent/`，默认不随核心安装）
 
-| 引擎 | 耗时 (s) | 停止原因 | 执行次数 | 分支覆盖率 | 行覆盖率 |
-| :--- | ---: | :--- | ---: | ---: | ---: |
-| Plain LibFuzzer | 21.0 | `time_budget` | 1,289,831 | 291/742 (39.2%) | 482/1,191 (40.5%) |
-| MutForge | 21.1 | `time_budget` | 1,239,868 | 276/742 (37.2%) | 475/1,191 (39.9%) |
+- **MCP 服务**（纯标准库，4 个高层工具：`mutforge_forge_spec`、`mutforge_run_fuzz`、`mutforge_analyze_frontier`、`mutforge_prove_and_verify`）：设置 `MUTFORGE_BIN=/path/to/mutforge` 运行 `python3 contrib/agent/mcp/mutforge_mcp.py`。
+- **Agent Skill**：[contrib/agent/skills/mutforge-fuzz/SKILL.md](contrib/agent/skills/mutforge-fuzz/SKILL.md)。
+- **消融脚本**：[benchmarks/run_ablation.py](benchmarks/run_ablation.py)（默认 `--runs 10`，小样本精确双侧置换检验）。
 
-对于 CoAP UDP 这类无校验和的薄协议头，字节级 LibFuzzer 本身就容易穿透，两者覆盖率接近；结构感知变异的收益主要体现在含校验和、长度绑定与多块帧头的协议解析器上。
+## 贡献与协议
 
-## 示例协议
-
-- [examples/png.spec.json](examples/png.spec.json) — PNG（`IHDR` + 逐块 CRC32 的 `chunk_list` + `IEND`）
-- [examples/modbus_rtu.spec.json](examples/modbus_rtu.spec.json) — Modbus RTU（功能码 `switch` + 小端 `crc16_modbus`）
-- [examples/modbus_tcp.spec.json](examples/modbus_tcp.spec.json) — Modbus TCP 多帧 MBAP + PDU 流（`repeat` + `length_of` + `switch`）
-- [examples/mqtt.spec.json](examples/mqtt.spec.json) — MQTT v3.1.1 多包会话流（`repeat` + `length_of` `encoding: "mqtt"` + `switch`）
-- [examples/dns.spec.json](examples/dns.spec.json) — RFC 1035 DNS（`$defs` + `count_of` + `repeat` 问答记录与 RDATA 长度绑定；暂未建模压缩指针）
-- [examples/uds.spec.json](examples/uds.spec.json) — ISO 14229 UDS（车联网诊断服务 `switch`）
-- [examples/icmp.spec.json](examples/icmp.spec.json) — ICMPv4（自覆盖 `inet_csum16` + 类型 `switch`）
-- [examples/coap.spec.json](examples/coap.spec.json) — RFC 7252 CoAP UDP（`bitfield` 与 `tkl` 长度绑定）
-- [examples/someip.spec.json](examples/someip.spec.json) — AUTOSAR SOME/IP 报文头骨架
-- [examples/doip.spec.json](examples/doip.spec.json) — ISO 13400 DoIP 帧
-- [examples/zlib.spec.json](examples/zlib.spec.json) — RFC 1950 zlib **封装骨架**（头部与 `adler32`；deflate 比特流保留为不透明 `bytes`）
-
-## 协议
-
-Apache-2.0。详见 [LICENSE](LICENSE)。
+请见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [SECURITY.md](SECURITY.md)。基于 [Apache-2.0](LICENSE) 开源（版权声明见 [NOTICE](NOTICE)）。
