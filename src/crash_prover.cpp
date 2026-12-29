@@ -3,6 +3,7 @@
 #include <mutforge/frame_spec.hpp>
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
