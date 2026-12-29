@@ -81,14 +81,14 @@ std::vector<uint8_t> read_bytes_file(const std::string& path) {
 }
 
 double monotonic_sec() {
-    struct timespec ts {};
+    timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
 
 fs::path make_default_run_dir(std::string_view prefix) {
     const std::time_t now = std::time(nullptr);
-    struct tm tm_buf {};
+    tm tm_buf{};
     localtime_r(&now, &tm_buf);
     char ts[32];
     std::strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", &tm_buf);
@@ -165,7 +165,7 @@ std::string generate_nonce_hex() {
     if (urand && urand.read(reinterpret_cast<char*>(&v), sizeof(v))) {
         // filled from OS CSPRNG
     } else {
-        struct timespec ts {};
+        timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
         v = static_cast<uint64_t>(ts.tv_nsec) ^ (static_cast<uint64_t>(ts.tv_sec) << 21U) ^
             (static_cast<uint64_t>(getpid()) << 43U);
@@ -184,7 +184,7 @@ std::string read_env_or(const char* name, std::string_view fallback) {
 
 std::string current_utc_iso8601() {
     const std::time_t now = std::time(nullptr);
-    struct tm tm_buf {};
+    tm tm_buf{};
     gmtime_r(&now, &tm_buf);
     char buf[32];
     std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_buf);

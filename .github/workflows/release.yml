@@ -23,7 +23,7 @@ jobs:
             cc: gcc
             cxx: g++
           - platform: macos-arm64
-            os: macos-14
+            os: macos-latest
             cc: clang
             cxx: clang++
     runs-on: ${{ matrix.os }}
