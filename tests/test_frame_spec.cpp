@@ -217,7 +217,7 @@ MF_TEST(fixed_size_bytes_coexists_with_trailing_variable_payload) {
 }
 
 MF_TEST(switch_modbus_rtu_roundtrip_and_crc16) {
-    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/examples/modbus_rtu.spec.json";
+    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/specs/network/modbus_rtu.spec.json";
     auto spec = FrameSpec::load_file(spec_path);
 
     // Modbus RTU Read Holding Registers (fc=3): slave=0x01, fc=0x03, start=0x0000, qty=0x000A -> CRC16 LE 0xCDC5
@@ -599,7 +599,7 @@ MF_TEST(v2_cstring_varint_count_of_repeat_defs_and_varint_length) {
 
     // Validate upgraded dns, mqtt, and modbus_tcp specs load cleanly
     for (const char* name : {"dns.spec.json", "mqtt.spec.json", "modbus_tcp.spec.json"}) {
-        auto s = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/examples/" + name);
+        auto s = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/specs/network/" + name);
         MF_EXPECT(!s.fields.empty());
     }
 }
@@ -728,6 +728,50 @@ MF_TEST(bytes_native_charset_validation) {
         threw = true;
     }
     MF_EXPECT(threw);
+}
+
+MF_TEST(defs_dag_bomb_rejected_within_field_budget) {
+    // Valid nesting depth (<= 4), 80-way fanout across 2 levels = 6,481 fields if unbudgeted.
+    std::string j = R"({"name":"dag_bomb","$defs":{)";
+    j += R"("L1":[)";
+    for (int k = 0; k < 80; ++k) {
+        if (k > 0) {
+            j += ",";
+        }
+        j += R"({"name":"f)" + std::to_string(k) + R"(","type":"u8"})";
+    }
+    j += R"(],"L0":[)";
+    for (int k = 0; k < 80; ++k) {
+        if (k > 0) {
+            j += ",";
+        }
+        j += R"({"name":"r)" + std::to_string(k) + R"(","type":"repeat","min_items":0,"max_items":1,"item_ref":"L1"})";
+    }
+    j += R"(]},"fields":[{"name":"root","type":"repeat","min_items":0,"max_items":1,"item_ref":"L0"}]})";
+    bool threw = false;
+    try {
+        (void)FrameSpec::from_json(Json::parse(j));
+    } catch (const std::exception& e) {
+        threw = true;
+        MF_EXPECT(std::string(e.what()).find("4096") != std::string::npos ||
+                  std::string(e.what()).find("budget") != std::string::npos);
+    }
+    MF_EXPECT(threw);
+}
+
+MF_TEST(repeat_zero_byte_item_amplification_rejected) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "zero_byte_repeat",
+      "max_frame_size": 128,
+      "fields": [
+        { "name": "cnt", "type": "count_of", "width": 4, "endian": "be", "target": "items" },
+        { "name": "items", "type": "repeat", "count_field": "cnt", "min_items": 0, "max_items": 100000,
+          "item_fields": [{ "name": "pad", "type": "align", "alignment": 2, "fill": 0 }] }
+      ]
+    })"));
+    const uint8_t wire[4] = {0x00, 0x01, 0x86, 0xA0}; // 100,000 items claimed in 4 bytes
+    FrameInstance inst;
+    MF_EXPECT(!parse_frame(spec, wire, inst));
 }
 
 int main() { return mutforge::test::run_all(); }

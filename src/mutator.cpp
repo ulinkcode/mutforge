@@ -1,13 +1,16 @@
 #include "frame_internal.hpp"
+#include "frame_v3.hpp"
 #include <mutforge/mutator.hpp>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 
 namespace mutforge {
@@ -48,8 +51,35 @@ class Rng {
     uint64_t state_;
 };
 
-constexpr std::array<uint64_t, 16> kInterestingUints = {
-    0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 64, 127, 128, 255, 256,
+constexpr std::array<uint64_t, 28> kInterestingUints = {
+    0,
+    1,
+    2,
+    3,
+    4,
+    7,
+    8,
+    15,
+    16,
+    31,
+    32,
+    64,
+    127,
+    128,
+    255,
+    256,
+    512,
+    1024,
+    4096,
+    32767,
+    32768,
+    65534,
+    65535,
+    65536,
+    0x7FFFFFFFULL,
+    0x80000000ULL,
+    0xFFFFFFFFULL,
+    0x7FFFFFFFFFFFFFFFULL,
 };
 
 constexpr std::array<uint64_t, 14> kInterestingVarInts = {
@@ -62,6 +92,7 @@ struct MutatorWorkspace {
     std::vector<FieldValue> child;
     SerializeResult serialized;
     SerializeWorkspace ser_ws;
+    internal::SpanTapeWorkspace tape;
     std::vector<uint8_t> raw_scratch;
     uint32_t calls_since_bound = 0;
 
@@ -100,6 +131,7 @@ struct MutatorWorkspace {
             std::vector<uint8_t>().swap(raw_scratch);
         }
         ser_ws.shrink_if_oversized(spec.max_frame_size, spec.fields.size());
+        tape.shrink_if_oversized(spec.max_frame_size, spec.fields.size());
         shrink_values(inst, byte_limit);
         shrink_values(second, byte_limit);
         shrink_values(child, byte_limit);
@@ -527,9 +559,19 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
             break;
         case FieldKind::LengthOf:
         case FieldKind::CountOf:
+        case FieldKind::OffsetOf:
+        case FieldKind::Align:
         case FieldKind::Checksum:
             val.uint_val = 0;
             break;
+        case FieldKind::JsonBlock: {
+            const std::string dumped = f.json_template.is_null() ? "{}" : f.json_template.dump();
+            val.bytes_val.assign(dumped.begin(), dumped.end());
+            if (val.bytes_val.size() > f.max_len) {
+                val.bytes_val = {'{', '}'};
+            }
+            break;
+        }
         case FieldKind::BitField:
             val.bit_parts.resize(f.bit_parts.size());
             for (size_t p = 0; p < f.bit_parts.size(); ++p) {
@@ -537,8 +579,12 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
             }
             break;
         case FieldKind::Bytes: {
-            const size_t cap = std::min<size_t>(f.max_len, std::max<size_t>(f.min_len, 32));
-            const size_t len = static_cast<size_t>(rng.range(f.min_len, cap));
+            const size_t base_cap = (rng.uniform(10) == 0) ? 512 : 32;
+            const size_t wire_max =
+                (f.transform == TransformKind::Zlib) ? ((f.max_len > 11) ? (f.max_len - 11) : 0) : f.max_len;
+            const size_t eff_min = std::min<size_t>(f.min_len, wire_max);
+            const size_t cap = std::min<size_t>(wire_max, std::max<size_t>(eff_min, base_cap));
+            const size_t len = static_cast<size_t>(rng.range(eff_min, cap));
             val.bytes_val.resize(len);
             if (f.charset != StringCharset::Any) {
                 for (auto& b : val.bytes_val) {
@@ -562,7 +608,8 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
         }
         case FieldKind::TlvList:
         case FieldKind::ChunkList: {
-            const size_t cap = std::min<size_t>(f.max_items, std::max<size_t>(f.min_items, 3));
+            const size_t base_cap = (rng.uniform(10) == 0) ? 12 : 3;
+            const size_t cap = std::min<size_t>(f.max_items, std::max<size_t>(f.min_items, base_cap));
             const size_t cnt = static_cast<size_t>(rng.range(f.min_items, cap));
             if (val.tlv_val.size() < cnt) {
                 val.tlv_val.resize(cnt);
@@ -600,7 +647,8 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
             break;
         }
         case FieldKind::Repeat: {
-            const size_t cap = std::min<size_t>(f.max_items, std::max<size_t>(f.min_items, 3));
+            const size_t base_cap = (rng.uniform(10) == 0) ? 12 : 3;
+            const size_t cap = std::min<size_t>(f.max_items, std::max<size_t>(f.min_items, base_cap));
             const size_t cnt = static_cast<size_t>(rng.range(f.min_items, cap));
             val.repeat_values.resize(cnt);
             if (cf.sub_plan) {
@@ -615,24 +663,31 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
 }
 
 // Returns true if this mutation modified a discriminator (either directly or by jumping a Switch branch).
+struct OverlayView {
+    const std::vector<std::vector<uint64_t>>* global_enums = nullptr;
+    const std::vector<uint64_t>* boundary_values = nullptr;
+    bool strict_enum = false;
+};
+
 bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& values, size_t fidx, Rng& rng,
                          RawMutateFn raw_mutator, std::vector<uint8_t>& raw_scratch,
-                         const std::vector<std::vector<uint8_t>>& dict);
+                         const std::vector<std::vector<uint8_t>>& dict, const OverlayView& ov = {});
 
 void mutate_sub_values(const CompiledSpec& plan, std::vector<FieldValue>& values, Rng& rng, RawMutateFn raw_mutator,
-                       std::vector<uint8_t>& raw_scratch, const std::vector<std::vector<uint8_t>>& dict) {
+                       std::vector<uint8_t>& raw_scratch, const std::vector<std::vector<uint8_t>>& dict,
+                       const OverlayView& ov = {}) {
     if (plan.mutable_fields.empty()) {
         return;
     }
     const size_t fidx = plan.mutable_fields[static_cast<size_t>(rng.uniform(plan.mutable_fields.size()))];
-    if (mutate_single_field(plan, values, fidx, rng, raw_mutator, raw_scratch, dict)) {
+    if (mutate_single_field(plan, values, fidx, rng, raw_mutator, raw_scratch, dict, ov)) {
         sync_switch_values(plan, values, rng);
     }
 }
 
 bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& values, size_t fidx, Rng& rng,
                          RawMutateFn raw_mutator, std::vector<uint8_t>& raw_scratch,
-                         const std::vector<std::vector<uint8_t>>& dict) {
+                         const std::vector<std::vector<uint8_t>>& dict, const OverlayView& ov) {
     const auto& f = plan.spec.fields[fidx];
     const auto& cf = plan.fields[fidx];
     auto& val = values[fidx];
@@ -640,15 +695,24 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
 
     switch (f.kind) {
     case FieldKind::UInt: {
-        if (!f.enum_values.empty() && rng.uniform(10) < 8) {
+        const uint64_t mask = width_mask(f.width);
+        const uint16_t gid = cf.global_field_id;
+        if (ov.strict_enum && !f.enum_values.empty()) {
+            val.uint_val = f.enum_values[static_cast<size_t>(rng.uniform(f.enum_values.size()))];
+        } else if (ov.global_enums && gid < ov.global_enums->size() && !(*ov.global_enums)[gid].empty() &&
+                   rng.uniform(10) < 4) {
+            const auto& ev = (*ov.global_enums)[gid];
+            val.uint_val = ev[static_cast<size_t>(rng.uniform(ev.size()))] & mask;
+        } else if (!ov.strict_enum && ov.boundary_values && !ov.boundary_values->empty() && rng.uniform(10) < 2) {
+            val.uint_val = (*ov.boundary_values)[static_cast<size_t>(rng.uniform(ov.boundary_values->size()))] & mask;
+        } else if (!f.enum_values.empty() && rng.uniform(10) < 8) {
             val.uint_val = f.enum_values[static_cast<size_t>(rng.uniform(f.enum_values.size()))];
         } else if (rng.uniform(3) == 0) {
             const int64_t delta = static_cast<int64_t>(rng.uniform(9)) - 4;
-            const uint64_t mask = width_mask(f.width);
             const uint64_t next = (val.uint_val + static_cast<uint64_t>(delta)) & mask;
             val.uint_val = std::clamp(next, f.min_val, f.max_val);
         } else {
-            val.uint_val = random_uint_for_field(f, rng);
+            val.uint_val = random_uint_for_field(f, rng, ov.strict_enum);
         }
         break;
     }
@@ -679,7 +743,33 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
     }
     case FieldKind::Bytes:
         mutate_bytes_vec(val.bytes_val, f.min_len, f.max_len, rng, raw_mutator, raw_scratch, dict, f.charset);
+        if (f.transform == TransformKind::Zlib) {
+            val.raw_transform_passthrough = false;
+        }
         break;
+    case FieldKind::JsonBlock: {
+        Json doc = f.json_template.is_null() ? Json::object() : f.json_template;
+        if (!val.bytes_val.empty()) {
+            try {
+                doc = Json::parse(
+                    std::string_view(reinterpret_cast<const char*>(val.bytes_val.data()), val.bytes_val.size()));
+            } catch (...) {
+            }
+        }
+        internal::mutate_json_ast(doc, rng.next(), dict);
+        const std::string dumped = doc.dump();
+        if (dumped.size() >= f.min_len && dumped.size() <= f.max_len) {
+            val.bytes_val.assign(dumped.begin(), dumped.end());
+        } else {
+            const std::string fallback = f.json_template.is_null() ? "{}" : f.json_template.dump();
+            if (fallback.size() >= f.min_len && fallback.size() <= f.max_len) {
+                val.bytes_val.assign(fallback.begin(), fallback.end());
+            } else {
+                val.bytes_val = {'{', '}'};
+            }
+        }
+        break;
+    }
     case FieldKind::CString:
         mutate_cstring_vec(val.bytes_val, f, dict, rng);
         break;
@@ -692,7 +782,7 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
             if (val.struct_values.size() != cf.sub_plan->spec.fields.size()) {
                 generate_values_into(*cf.sub_plan, val.struct_values, rng, false);
             } else {
-                mutate_sub_values(*cf.sub_plan, val.struct_values, rng, raw_mutator, raw_scratch, dict);
+                mutate_sub_values(*cf.sub_plan, val.struct_values, rng, raw_mutator, raw_scratch, dict, ov);
             }
         }
         break;
@@ -720,7 +810,7 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
             std::swap(items[a], items[b]);
         } else if (!items.empty()) {
             const size_t pos = static_cast<size_t>(rng.uniform(items.size()));
-            mutate_sub_values(*cf.sub_plan, items[pos], rng, raw_mutator, raw_scratch, dict);
+            mutate_sub_values(*cf.sub_plan, items[pos], rng, raw_mutator, raw_scratch, dict, ov);
         } else if (f.max_items > 0) {
             std::vector<FieldValue> fresh;
             generate_values_into(*cf.sub_plan, fresh, rng, false);
@@ -759,7 +849,7 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
             val.switch_values.clear();
             generate_values_into(*branch_plan, val.switch_values, rng, false);
         } else {
-            mutate_sub_values(*branch_plan, val.switch_values, rng, raw_mutator, raw_scratch, dict);
+            mutate_sub_values(*branch_plan, val.switch_values, rng, raw_mutator, raw_scratch, dict, ov);
         }
         break;
     }
@@ -784,6 +874,13 @@ void trim_variable_values(const CompiledSpec& plan, std::vector<FieldValue>& val
                 if (item.value.size() > f.min_val_len) {
                     item.value.resize(f.min_val_len);
                 }
+            }
+        } else if (f.kind == FieldKind::JsonBlock && val.bytes_val.size() > f.min_len) {
+            const std::string fallback = f.json_template.is_null() ? "{}" : f.json_template.dump();
+            if (fallback.size() < val.bytes_val.size() && fallback.size() >= f.min_len) {
+                val.bytes_val.assign(fallback.begin(), fallback.end());
+            } else if (f.min_len <= 2) {
+                val.bytes_val = {'{', '}'};
             }
         } else if ((f.kind == FieldKind::Bytes || f.kind == FieldKind::CString) && val.bytes_val.size() > f.min_len) {
             val.bytes_val.resize(f.min_len);
@@ -934,15 +1031,606 @@ void crossover_values(const CompiledSpec& plan, const std::vector<FieldValue>& a
     sync_switch_values(plan, child, rng);
 }
 
+// Fast 64-bit hash over first 256B + last 256B + length for low-overhead OH-CRA attribution.
+uint64_t fast_hash64(const uint8_t* data, size_t size) noexcept {
+    auto mix_chunk = [](uint64_t h, const uint8_t* p, size_t n) noexcept {
+        size_t i = 0;
+        while (i + 8 <= n) {
+            uint64_t w = 0;
+            std::memcpy(&w, p + i, 8);
+            h ^= w;
+            h *= 0x94D049BB133111EBULL;
+            h ^= h >> 29U;
+            i += 8;
+        }
+        while (i < n) {
+            h ^= static_cast<uint64_t>(p[i++]);
+            h *= 0x100000001B3ULL;
+        }
+        return h;
+    };
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(size) * 0xBF58476D1CE4E5B9ULL);
+    if (size <= 512U) {
+        h = mix_chunk(h, data, size);
+    } else {
+        h = mix_chunk(h, data, 256U);
+        h = mix_chunk(h, data + (size - 256U), 256U);
+    }
+    h ^= h >> 30U;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27U;
+    return h == 0 ? 1ULL : h;
+}
+
+struct OhcraState {
+    static constexpr size_t kSeenSlots = 4096;
+    static constexpr size_t kRecentSlots = 4096; // direct-mapped O(1) lookup by hash
+
+    struct RecentEntry {
+        uint64_t hash = 0;
+        uint8_t arm_mask = 0;
+        uint8_t n_fields = 0;
+        uint16_t fields[4]{};
+    };
+
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    std::array<uint64_t, kSeenSlots> seen_hashes{};
+    std::array<RecentEntry, kRecentSlots> recent{};
+
+    uint64_t last_in_hash = 0;
+    uint64_t last_out_hash = 0;
+    uint8_t chain_arm_mask = 0;
+    uint8_t chain_n_fields = 0;
+    uint16_t chain_fields[4]{};
+    uint8_t last_arm = 0;
+    uint16_t last_field = 0;
+
+    // 3-arm Discounted UCB1 (0=InPlaceLeaf, 1=StructuralTree, 2=RawHavoc)
+    std::array<double, 3> arm_pulls{1.0, 1.0, 1.0};
+    std::array<double, 3> arm_rewards{0.5, 0.5, 0.1};
+    std::array<double, 3> cached_scores{1.0, 1.0, 0.5};
+    double total_pulls = 3.0;
+    uint64_t discount_counter = 0;
+    uint32_t score_refresh_counter = 0;
+    bool scores_dirty = true;
+
+    // Exact telemetry counters
+    uint64_t total_calls = 0;
+    uint64_t inplace_calls = 0;
+    uint64_t structural_calls = 0;
+    uint64_t raw_calls = 0;
+    uint64_t inplace_hits = 0;
+    uint64_t corpus_gains_attributed = 0;
+    std::array<uint64_t, 3> arm_gains{};
+    std::unique_ptr<std::atomic<uint64_t>[]> field_gains;
+    size_t field_gains_size = 0;
+
+    explicit OhcraState(size_t num_global_fields)
+        : field_gains(num_global_fields > 0 ? std::make_unique<std::atomic<uint64_t>[]>(num_global_fields) : nullptr),
+          field_gains_size(num_global_fields) {
+        for (size_t i = 0; i < num_global_fields; ++i) {
+            field_gains[i].store(0, std::memory_order_relaxed);
+        }
+    }
+
+    uint64_t get_field_gain(size_t gid) const noexcept {
+        return (gid < field_gains_size && field_gains) ? field_gains[gid].load(std::memory_order_relaxed) : 0ULL;
+    }
+
+    void mark_seen(uint64_t h) noexcept {
+        if (h == 0) {
+            return;
+        }
+        seen_hashes[static_cast<size_t>(h) & (kSeenSlots - 1U)] = h;
+    }
+
+    bool is_seen(uint64_t h) const noexcept {
+        return h != 0 && seen_hashes[static_cast<size_t>(h) & (kSeenSlots - 1U)] == h;
+    }
+
+    void record_recent(uint64_t h, uint8_t arm_mask, const uint16_t* flds, uint8_t nf) noexcept {
+        if (h == 0) {
+            return;
+        }
+        auto& slot = recent[static_cast<size_t>(h) & (kRecentSlots - 1U)];
+        slot.hash = h;
+        slot.arm_mask = arm_mask;
+        slot.n_fields = nf;
+        for (uint8_t k = 0; k < 4; ++k) {
+            slot.fields[k] = (k < nf) ? flds[k] : 0;
+        }
+    }
+
+    void credit(uint8_t arm_mask, const uint16_t* flds, uint8_t nf) noexcept {
+        ++corpus_gains_attributed;
+        for (size_t a = 0; a < 3; ++a) {
+            if ((arm_mask & (1U << a)) != 0) {
+                arm_rewards[a] += 1.0;
+                ++arm_gains[a];
+            }
+        }
+        for (uint8_t k = 0; k < nf; ++k) {
+            if (flds[k] < field_gains_size && field_gains) {
+                field_gains[flds[k]].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        scores_dirty = true;
+    }
+
+    void observe_input(uint64_t h_in, bool external_credit_only) noexcept {
+        if (h_in == 0) {
+            return;
+        }
+        if (h_in != last_out_hash) {
+            if (!external_credit_only && !is_seen(h_in)) {
+                const auto& e = recent[static_cast<size_t>(h_in) & (kRecentSlots - 1U)];
+                if (e.hash == h_in) {
+                    credit(e.arm_mask, e.fields, e.n_fields);
+                }
+                mark_seen(h_in);
+            }
+            chain_arm_mask = 0;
+            chain_n_fields = 0;
+        }
+        last_in_hash = h_in;
+    }
+
+    void record_failed_inplace() noexcept {
+        ++inplace_calls;
+        arm_pulls[0] += 1.0;
+        total_pulls += 1.0;
+        scores_dirty = true;
+    }
+
+    void observe_output(uint8_t arm, uint16_t fld, uint64_t h_out, bool inplace_ok) noexcept {
+        ++total_calls;
+        if (arm == 0) {
+            ++inplace_calls;
+            if (inplace_ok) {
+                ++inplace_hits;
+            }
+        } else if (arm == 1) {
+            ++structural_calls;
+        } else {
+            ++raw_calls;
+        }
+        last_arm = arm;
+        last_field = fld;
+        arm_pulls[arm] += 1.0;
+        total_pulls += 1.0;
+        if ((++discount_counter & 255U) == 0U) {
+            constexpr double kGamma = 0.995;
+            for (size_t a = 0; a < 3; ++a) {
+                arm_pulls[a] = std::max(1.0, arm_pulls[a] * kGamma);
+                arm_rewards[a] = std::max(0.05, arm_rewards[a] * kGamma);
+            }
+            total_pulls = arm_pulls[0] + arm_pulls[1] + arm_pulls[2];
+            scores_dirty = true;
+        }
+        chain_arm_mask |= static_cast<uint8_t>(1U << arm);
+        if (chain_n_fields < 4 && fld != 0xFFFFU) {
+            chain_fields[chain_n_fields++] = fld;
+        }
+        last_out_hash = h_out;
+        record_recent(h_out, chain_arm_mask, chain_fields, chain_n_fields);
+    }
+
+    void refresh_scores_if_needed() noexcept {
+        if (!scores_dirty && ((++score_refresh_counter & 63U) != 0U)) {
+            return;
+        }
+        const double log_n = std::log(std::max(total_pulls, 2.0));
+        for (size_t a = 0; a < 3; ++a) {
+            const double pulls = std::max(arm_pulls[a], 1.0);
+            cached_scores[a] = (arm_rewards[a] / pulls) + 0.35 * std::sqrt(log_n / pulls);
+        }
+        scores_dirty = false;
+    }
+
+    uint8_t select_arm(bool has_inplace, bool has_raw, uint32_t raw_fallback_pct, Rng& rng) noexcept {
+        const uint8_t start_arm = has_inplace ? 0 : 1;
+        const bool allow_raw = has_raw && raw_fallback_pct > 0;
+        const uint8_t end_arm = allow_raw ? 3 : 2;
+        if (end_arm - start_arm <= 1) {
+            return start_arm;
+        }
+        // Strictly cap Arm 2 (RawHavoc) so zero-gain plateaus never collapse into raw byte flipping.
+        bool raw_under_cap = false;
+        if (allow_raw) {
+            const double base_share = static_cast<double>(std::clamp<uint32_t>(raw_fallback_pct, 1U, 100U)) / 100.0;
+            const double cap = (arm_gains[2] > arm_gains[0] + arm_gains[1]) ? std::max(base_share, 0.15) : base_share;
+            const double cur_share = arm_pulls[2] / std::max(total_pulls, 1.0);
+            raw_under_cap = (cur_share < cap);
+        }
+        const uint8_t struct_arms = static_cast<uint8_t>(2 - start_arm);
+        // Reserve exploration for raw arm strictly proportional to raw_fallback_pct (when under cap).
+        if (allow_raw && raw_under_cap && rng.uniform(100) < raw_fallback_pct) {
+            return 2;
+        }
+        if (struct_arms == 1) {
+            return start_arm;
+        }
+        // 15% uniform exploration floor across structural arms (0=InPlaceLeaf, 1=StructuralTree).
+        if (rng.uniform(100) < 15) {
+            return static_cast<uint8_t>(start_arm + rng.uniform(struct_arms));
+        }
+        refresh_scores_if_needed();
+        uint8_t best = start_arm;
+        double best_score = cached_scores[start_arm];
+        for (uint8_t a = static_cast<uint8_t>(start_arm + 1); a < 2; ++a) {
+            if (cached_scores[a] > best_score) {
+                best_score = cached_scores[a];
+                best = a;
+            }
+        }
+        if (allow_raw && raw_under_cap && cached_scores[2] > best_score && arm_gains[2] > 0) {
+            best = 2;
+        }
+        return best;
+    }
+};
+
+void recompute_chunk_checksum(uint8_t* data, size_t size, const internal::ChunkCsumSpan& cs,
+                              std::vector<uint8_t>& scratch) {
+    if (cs.csum_off + cs.csum_width > size) {
+        return;
+    }
+    uint64_t val = 0;
+    if (cs.scope == ChunkChecksumScope::ValueOnly) {
+        val = compute_checksum(cs.kind, std::span<const uint8_t>(data + cs.val_off, cs.val_end - cs.val_off));
+    } else if (cs.scope == ChunkChecksumScope::HeaderAndValue) {
+        val = compute_checksum(cs.kind, std::span<const uint8_t>(data + cs.start_off, cs.val_end - cs.start_off));
+    } else if (cs.layout == ChunkLayout::Ltv || cs.layout == ChunkLayout::Ltvc) {
+        val = compute_checksum(cs.kind, std::span<const uint8_t>(data + cs.tag_off, cs.val_end - cs.tag_off));
+    } else {
+        scratch.resize(cs.tag_width + (cs.val_end - cs.val_off));
+        std::memcpy(scratch.data(), data + cs.tag_off, cs.tag_width);
+        std::memcpy(scratch.data() + cs.tag_width, data + cs.val_off, cs.val_end - cs.val_off);
+        val = compute_checksum(cs.kind, scratch);
+    }
+    if (cs.endian == Endian::Big) {
+        for (size_t i = 0; i < cs.csum_width; ++i) {
+            data[cs.csum_off + cs.csum_width - 1 - i] = static_cast<uint8_t>((val >> (8U * i)) & 0xFFU);
+        }
+    } else {
+        for (size_t i = 0; i < cs.csum_width; ++i) {
+            data[cs.csum_off + i] = static_cast<uint8_t>((val >> (8U * i)) & 0xFFU);
+        }
+    }
+}
+
+void write_uint_raw(uint8_t* data, size_t off, uint64_t val, size_t width, Endian endian) noexcept {
+    if (endian == Endian::Big) {
+        for (size_t i = 0; i < width; ++i) {
+            data[off + width - 1 - i] = static_cast<uint8_t>((val >> (8U * i)) & 0xFFU);
+        }
+    } else {
+        for (size_t i = 0; i < width; ++i) {
+            data[off + i] = static_cast<uint8_t>((val >> (8U * i)) & 0xFFU);
+        }
+    }
+}
+
+bool apply_inplace_entry(uint8_t* data, size_t size, const internal::SpanEntry& e, const MutatorConfig& cfg,
+                         const std::vector<std::vector<uint8_t>>& merged_dict,
+                         const std::vector<std::vector<uint64_t>>& global_enums, std::vector<uint8_t>& chunk_scratch,
+                         Rng& rng) {
+    if (!e.owner || e.local_idx >= e.owner->spec.fields.size() || e.off + e.len > size) {
+        return false;
+    }
+    const auto& f = e.owner->spec.fields[e.local_idx];
+    const auto& cf = e.owner->fields[e.local_idx];
+    const bool is_chunk_val = (e.flags & internal::kSpanIsChunkVal) != 0;
+
+    if (is_chunk_val || f.kind == FieldKind::Bytes) {
+        if (e.len == 0) {
+            return false;
+        }
+        const StringCharset cs = is_chunk_val ? StringCharset::Any : f.charset;
+        const size_t mode = static_cast<size_t>(rng.uniform(4));
+        if (mode == 0 && !merged_dict.empty()) {
+            const auto& tok = merged_dict[static_cast<size_t>(rng.uniform(merged_dict.size()))];
+            if (!tok.empty() && tok.size() <= e.len) {
+                const size_t pos = static_cast<size_t>(rng.uniform(e.len - tok.size() + 1));
+                bool ok = true;
+                if (cs != StringCharset::Any) {
+                    for (uint8_t b : tok) {
+                        if (!byte_matches_charset(b, cs)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ok) {
+                    std::memcpy(data + e.off + pos, tok.data(), tok.size());
+                } else {
+                    const size_t idx = static_cast<size_t>(rng.uniform(e.len));
+                    data[e.off + idx] = random_charset_byte(cs, rng);
+                }
+            } else {
+                const size_t idx = static_cast<size_t>(rng.uniform(e.len));
+                data[e.off + idx] = random_charset_byte(cs, rng);
+            }
+        } else if (mode == 1) {
+            const size_t ops = static_cast<size_t>(1 + rng.uniform(std::min<size_t>(e.len, 4)));
+            for (size_t k = 0; k < ops; ++k) {
+                const size_t idx = static_cast<size_t>(rng.uniform(e.len));
+                if (cs == StringCharset::Any) {
+                    data[e.off + idx] ^= static_cast<uint8_t>(1U << rng.uniform(8));
+                } else {
+                    data[e.off + idx] = random_charset_byte(cs, rng);
+                }
+            }
+        } else if (mode == 2) {
+            const size_t idx = static_cast<size_t>(rng.uniform(e.len));
+            if (cs == StringCharset::Any) {
+                static constexpr uint8_t kInterestingBytes[] = {0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF};
+                data[e.off + idx] = kInterestingBytes[rng.uniform(6)];
+            } else {
+                data[e.off + idx] = random_charset_byte(cs, rng);
+            }
+        } else {
+            const size_t span = static_cast<size_t>(1 + rng.uniform(std::min<size_t>(e.len, 4)));
+            const size_t start = static_cast<size_t>(rng.uniform(e.len - span + 1));
+            for (size_t k = 0; k < span; ++k) {
+                data[e.off + start + k] =
+                    (cs == StringCharset::Any) ? static_cast<uint8_t>(rng.uniform(256)) : random_charset_byte(cs, rng);
+            }
+        }
+        (void)chunk_scratch;
+        return true;
+    }
+
+    if (f.kind == FieldKind::CString) {
+        if (e.len == 0) {
+            return false;
+        }
+        const size_t idx = static_cast<size_t>(rng.uniform(e.len));
+        data[e.off + idx] = random_cstring_byte(f.charset, f.terminator, rng);
+        return true;
+    }
+
+    if (f.kind == FieldKind::UInt) {
+        const bool strict_enum =
+            (cfg.bad_length_percent == 0 && cfg.bad_checksum_percent == 0 && cfg.raw_fallback_percent == 0);
+        const uint64_t mask = width_mask(f.width);
+        uint64_t cur = read_uint(std::span<const uint8_t>(data, size), e.off, f.width, f.endian);
+        uint64_t next = cur;
+        if (strict_enum && !f.enum_values.empty()) {
+            next = f.enum_values[static_cast<size_t>(rng.uniform(f.enum_values.size()))];
+        } else if (e.global_field_id < global_enums.size() && !global_enums[e.global_field_id].empty() &&
+                   rng.uniform(10) < 4) {
+            const auto& ov = global_enums[e.global_field_id];
+            next = ov[static_cast<size_t>(rng.uniform(ov.size()))] & mask;
+        } else if (!strict_enum && !cfg.overlay.boundary_values.empty() && rng.uniform(10) < 2) {
+            next = cfg.overlay.boundary_values[static_cast<size_t>(rng.uniform(cfg.overlay.boundary_values.size()))] &
+                   mask;
+        } else if (!f.enum_values.empty() && rng.uniform(10) < 8) {
+            next = f.enum_values[static_cast<size_t>(rng.uniform(f.enum_values.size()))];
+        } else if (rng.uniform(3) == 0) {
+            const int64_t delta = static_cast<int64_t>(rng.uniform(9)) - 4;
+            next = std::clamp((cur + static_cast<uint64_t>(delta)) & mask, f.min_val, f.max_val);
+        } else {
+            next = random_uint_for_field(f, rng, strict_enum);
+        }
+        write_uint_raw(data, e.off, next, f.width, f.endian);
+        return true;
+    }
+
+    if (f.kind == FieldKind::BitField) {
+        if (cf.mutable_bit_parts.empty()) {
+            return false;
+        }
+        const bool strict_enum =
+            (cfg.bad_length_percent == 0 && cfg.bad_checksum_percent == 0 && cfg.raw_fallback_percent == 0);
+        uint64_t raw = read_uint(std::span<const uint8_t>(data, size), e.off, f.width, f.endian);
+        const size_t pidx = cf.mutable_bit_parts[static_cast<size_t>(rng.uniform(cf.mutable_bit_parts.size()))];
+        size_t shift = f.width * 8;
+        for (size_t p = 0; p <= pidx; ++p) {
+            shift -= f.bit_parts[p].bits;
+        }
+        const uint64_t pmask = bit_mask(f.bit_parts[pidx].bits);
+        const uint64_t nv = random_bit_part(f.bit_parts[pidx], rng, strict_enum) & pmask;
+        raw = (raw & ~(pmask << shift)) | (nv << shift);
+        write_uint_raw(data, e.off, raw, f.width, f.endian);
+        return true;
+    }
+    return false;
+}
+
+// Lightweight FrameSpec v3 stateful session codec & mutator helpers.
+void append_session_len(std::vector<uint8_t>& out, size_t len, SessionFraming fr) {
+    if (fr == SessionFraming::U16Be) {
+        const uint16_t v = static_cast<uint16_t>(std::min<size_t>(len, 0xFFFFU));
+        out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+        out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    } else if (fr == SessionFraming::U32Be) {
+        const uint32_t v = static_cast<uint32_t>(len);
+        out.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+        out.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+        out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+        out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    } else if (fr == SessionFraming::U32Le) {
+        const uint32_t v = static_cast<uint32_t>(len);
+        out.push_back(static_cast<uint8_t>(v & 0xFFU));
+        out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+        out.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+        out.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+    }
+}
+
+bool read_session_len(std::span<const uint8_t> in, size_t& pos, SessionFraming fr, size_t& out_len) noexcept {
+    if (fr == SessionFraming::U16Be) {
+        if (pos + 2 > in.size())
+            return false;
+        out_len = static_cast<size_t>(read_uint(in, pos, 2, Endian::Big));
+        pos += 2;
+        return pos + out_len <= in.size();
+    }
+    if (fr == SessionFraming::U32Be) {
+        if (pos + 4 > in.size())
+            return false;
+        out_len = static_cast<size_t>(read_uint(in, pos, 4, Endian::Big));
+        pos += 4;
+        return pos + out_len <= in.size();
+    }
+    if (fr == SessionFraming::U32Le) {
+        if (pos + 4 > in.size())
+            return false;
+        out_len = static_cast<size_t>(read_uint(in, pos, 4, Endian::Little));
+        pos += 4;
+        return pos + out_len <= in.size();
+    }
+    out_len = in.size() - pos;
+    return true;
+}
+
+bool parse_session_messages(const CompiledSpec& plan, std::span<const uint8_t> input,
+                            std::vector<std::pair<size_t, std::vector<FieldValue>>>& msgs) {
+    msgs.clear();
+    if (plan.session_frame_plans.empty()) {
+        return false;
+    }
+    size_t pos = 0;
+    while (pos < input.size()) {
+        size_t flen = 0;
+        if (!read_session_len(input, pos, plan.spec.session_framing, flen)) {
+            return false;
+        }
+        bool matched = false;
+        for (size_t fi = 0; fi < plan.session_frame_plans.size(); ++fi) {
+            const auto& fp = *plan.session_frame_plans[fi];
+            std::vector<FieldValue> vals;
+            if (plan.spec.session_framing != SessionFraming::Raw) {
+                if (internal::parse_values_compiled(fp, input.subspan(pos, flen), vals)) {
+                    msgs.emplace_back(fi, std::move(vals));
+                    pos += flen;
+                    matched = true;
+                    break;
+                }
+            } else {
+                size_t used = 0;
+                if (internal::parse_values_prefix_compiled(fp, input.subspan(pos), vals, used) && used > 0) {
+                    msgs.emplace_back(fi, std::move(vals));
+                    pos += used;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched || msgs.size() > plan.spec.session_max_frames) {
+            return false;
+        }
+    }
+    return msgs.size() >= plan.spec.session_min_frames;
+}
+
+void propagate_session_bindings(const CompiledSpec& plan,
+                                std::vector<std::pair<size_t, std::vector<FieldValue>>>& msgs) noexcept {
+    if (plan.session_compiled_bindings.empty()) {
+        return;
+    }
+    for (const auto& b : plan.session_compiled_bindings) {
+        bool have_val = false;
+        uint64_t bound_val = 0;
+        for (auto& [fi, vals] : msgs) {
+            if (fi == b.from_frame_idx && b.from_field_idx < vals.size()) {
+                bound_val = vals[b.from_field_idx].uint_val;
+                have_val = true;
+            }
+            if (have_val && fi == b.to_frame_idx && b.to_field_idx < vals.size()) {
+                const auto& tf = plan.session_frame_plans[fi]->spec.fields[b.to_field_idx];
+                if (tf.kind == FieldKind::UInt || tf.kind == FieldKind::VarInt) {
+                    vals[b.to_field_idx].uint_val =
+                        (tf.kind == FieldKind::UInt) ? (bound_val & width_mask(tf.width)) : bound_val;
+                }
+            }
+        }
+    }
+}
+
+void generate_session_messages(const CompiledSpec& plan, std::vector<std::pair<size_t, std::vector<FieldValue>>>& msgs,
+                               Rng& rng, bool strict_valid) {
+    msgs.clear();
+    if (plan.session_frame_plans.empty()) {
+        return;
+    }
+    if (!plan.session_initial_indices.empty()) {
+        for (size_t fi : plan.session_initial_indices) {
+            if (msgs.size() >= plan.spec.session_max_frames) {
+                break;
+            }
+            std::vector<FieldValue> vals;
+            generate_values_into(*plan.session_frame_plans[fi], vals, rng, strict_valid);
+            msgs.emplace_back(fi, std::move(vals));
+        }
+    } else {
+        const size_t cnt = static_cast<size_t>(
+            rng.range(plan.spec.session_min_frames, std::min(plan.spec.session_max_frames, size_t{3})));
+        for (size_t k = 0; k < cnt; ++k) {
+            const size_t fi = static_cast<size_t>(rng.uniform(plan.session_frame_plans.size()));
+            std::vector<FieldValue> vals;
+            generate_values_into(*plan.session_frame_plans[fi], vals, rng, strict_valid);
+            msgs.emplace_back(fi, std::move(vals));
+        }
+    }
+    propagate_session_bindings(plan, msgs);
+}
+
+std::vector<uint8_t> serialize_session_messages(const CompiledSpec& plan,
+                                                const std::vector<std::pair<size_t, std::vector<FieldValue>>>& msgs,
+                                                SerializeWorkspace& ws) {
+    std::vector<uint8_t> out;
+    SerializeResult sub;
+    for (const auto& [fi, vals] : msgs) {
+        if (fi >= plan.session_frame_plans.size()) {
+            continue;
+        }
+        internal::serialize_values_compiled(*plan.session_frame_plans[fi], vals, true, sub, ws);
+        append_session_len(out, sub.bytes.size(), plan.spec.session_framing);
+        out.insert(out.end(), sub.bytes.begin(), sub.bytes.end());
+    }
+    return out;
+}
+
 } // namespace
 
 struct StructureMutator::Impl {
     std::shared_ptr<const CompiledSpec> plan;
     MutatorConfig cfg;
+    std::vector<std::vector<uint8_t>> merged_dict;
+    std::vector<std::vector<uint64_t>> global_enums;
+    std::vector<double> field_boosts;
+    mutable OhcraState ohcra;
     mutable std::atomic_flag ws_busy = ATOMIC_FLAG_INIT;
     mutable MutatorWorkspace ws;
 
-    Impl(std::shared_ptr<const CompiledSpec> p, MutatorConfig c) : plan(std::move(p)), cfg(c) {}
+    Impl(std::shared_ptr<const CompiledSpec> p, MutatorConfig c)
+        : plan(std::move(p)), cfg(std::move(c)), merged_dict(cfg.dict_tokens),
+          global_enums(plan->global_field_names.size()), field_boosts(plan->global_field_names.size(), 1.0),
+          ohcra(plan->global_field_names.size()) {
+        for (const auto& tok : cfg.overlay.extra_dict_tokens) {
+            if (!tok.empty()) {
+                merged_dict.push_back(tok);
+            }
+        }
+        for (size_t gid = 0; gid < plan->global_field_names.size(); ++gid) {
+            const std::string& full = plan->global_field_names[gid];
+            const size_t dot = full.rfind('.');
+            const std::string leaf = (dot == std::string::npos) ? full : full.substr(dot + 1);
+            if (auto it = cfg.overlay.field_weight_boost.find(full); it != cfg.overlay.field_weight_boost.end()) {
+                field_boosts[gid] = std::max(0.25, std::min(10.0, it->second));
+            } else if (auto it2 = cfg.overlay.field_weight_boost.find(leaf);
+                       it2 != cfg.overlay.field_weight_boost.end()) {
+                field_boosts[gid] = std::max(0.25, std::min(10.0, it2->second));
+            }
+            if (auto it = cfg.overlay.injected_enums.find(full); it != cfg.overlay.injected_enums.end()) {
+                global_enums[gid] = it->second;
+            } else if (auto it2 = cfg.overlay.injected_enums.find(leaf); it2 != cfg.overlay.injected_enums.end()) {
+                global_enums[gid] = it2->second;
+            }
+        }
+    }
 };
 
 namespace {
@@ -951,7 +1639,7 @@ namespace {
 // and transparently falls back to a local stack workspace if another thread invokes the same instance concurrently.
 class WorkspaceLease {
   public:
-    WorkspaceLease(std::atomic_flag& busy_flag, MutatorWorkspace& shared_ws, bool allow_shared) noexcept
+    WorkspaceLease(std::atomic_flag& busy_flag, MutatorWorkspace& shared_ws, bool allow_shared)
         : flag_(busy_flag), shared_(shared_ws) {
         if (allow_shared && !flag_.test_and_set(std::memory_order_acquire)) {
             owns_shared_ = true;
@@ -1067,6 +1755,99 @@ std::vector<std::vector<uint8_t>> load_dict_file(const std::string& path) {
     return tokens;
 }
 
+MutatorOverlay load_overlay_file(const std::string& path) {
+    std::ifstream ifs(path);
+    if (!ifs) {
+        throw std::runtime_error("cannot open overlay file: " + path);
+    }
+    std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const Json j = Json::parse(raw);
+    if (!j.is_object()) {
+        throw std::runtime_error("overlay JSON root must be an object: " + path);
+    }
+    MutatorOverlay ov;
+    if (const auto* w = j.find("wave"); w && w->is_int()) {
+        ov.wave = static_cast<int>(w->as_int());
+    }
+    if (const auto* d = j.find("extra_dict_tokens"); d && d->is_array()) {
+        for (const auto& item : d->as_array()) {
+            if (item.is_string()) {
+                const auto& s = item.as_string();
+                if (!s.empty()) {
+                    ov.extra_dict_tokens.emplace_back(s.begin(), s.end());
+                }
+            }
+        }
+    }
+    if (const auto* dh = j.find("extra_dict_tokens_hex"); dh && dh->is_array()) {
+        auto hex_nib = [](char c) noexcept -> int {
+            if (c >= '0' && c <= '9') {
+                return c - '0';
+            }
+            if (c >= 'a' && c <= 'f') {
+                return 10 + (c - 'a');
+            }
+            if (c >= 'A' && c <= 'F') {
+                return 10 + (c - 'A');
+            }
+            return -1;
+        };
+        for (const auto& item : dh->as_array()) {
+            if (item.is_string()) {
+                const auto& hs = item.as_string();
+                if (hs.empty() || (hs.size() % 2) != 0) {
+                    continue;
+                }
+                std::vector<uint8_t> bytes;
+                bytes.reserve(hs.size() / 2);
+                bool ok = true;
+                for (size_t p = 0; p < hs.size(); p += 2) {
+                    const int hi = hex_nib(hs[p]);
+                    const int lo = hex_nib(hs[p + 1]);
+                    if (hi < 0 || lo < 0) {
+                        ok = false;
+                        break;
+                    }
+                    bytes.push_back(static_cast<uint8_t>((hi << 4) | lo));
+                }
+                if (ok && !bytes.empty()) {
+                    ov.extra_dict_tokens.push_back(std::move(bytes));
+                }
+            }
+        }
+    }
+    if (const auto* wb = j.find("field_weight_boost"); wb && wb->is_object()) {
+        for (const auto& [k, v] : wb->as_object()) {
+            if (v.is_number()) {
+                ov.field_weight_boost[k] = v.as_double();
+            }
+        }
+    }
+    if (const auto* ie = j.find("injected_enums"); ie && ie->is_object()) {
+        for (const auto& [k, v] : ie->as_object()) {
+            if (v.is_array()) {
+                std::vector<uint64_t> vals;
+                for (const auto& e : v.as_array()) {
+                    if (e.is_uint() || e.is_int()) {
+                        vals.push_back(e.as_uint());
+                    }
+                }
+                if (!vals.empty()) {
+                    ov.injected_enums[k] = std::move(vals);
+                }
+            }
+        }
+    }
+    if (const auto* bv = j.find("boundary_values"); bv && bv->is_array()) {
+        for (const auto& e : bv->as_array()) {
+            if (e.is_uint() || e.is_int()) {
+                ov.boundary_values.push_back(e.as_uint());
+            }
+        }
+    }
+    return ov;
+}
+
 MutatorConfig mutator_config_from_env_impl(bool strict_dict) {
     MutatorConfig cfg;
     auto read_pct = [](const char* name, uint32_t def) noexcept -> uint32_t {
@@ -1085,6 +1866,25 @@ MutatorConfig mutator_config_from_env_impl(bool strict_dict) {
     cfg.bad_length_percent = read_pct("MUTFORGE_BAD_LENGTH_PCT", cfg.bad_length_percent);
     cfg.bad_checksum_percent = read_pct("MUTFORGE_BAD_CHECKSUM_PCT", cfg.bad_checksum_percent);
     cfg.raw_fallback_percent = read_pct("MUTFORGE_RAW_FALLBACK_PCT", cfg.raw_fallback_percent);
+    if (const char* sched = std::getenv("MUTFORGE_SCHEDULER"); sched && *sched) {
+        const std::string_view sv(sched);
+        if (sv == "adaptive") {
+            cfg.adaptive_scheduler = true;
+        } else if (sv == "fixed") {
+            cfg.adaptive_scheduler = false;
+        }
+    }
+    if (const char* ip = std::getenv("MUTFORGE_INPLACE"); ip && *ip) {
+        const std::string_view sv(ip);
+        if (sv == "0" || sv == "false" || sv == "off") {
+            cfg.in_place_fast_path = false;
+        } else if (sv == "1" || sv == "true" || sv == "on") {
+            cfg.in_place_fast_path = true;
+        }
+    }
+    if (const char* sout = std::getenv("MUTFORGE_STATS_OUT"); sout && *sout) {
+        cfg.stats_out_path = sout;
+    }
     if (const char* dict_path = std::getenv("MUTFORGE_DICT"); dict_path && *dict_path) {
         if (strict_dict) {
             cfg.dict_tokens = load_dict_file(dict_path);
@@ -1096,7 +1896,58 @@ MutatorConfig mutator_config_from_env_impl(bool strict_dict) {
             }
         }
     }
+    if (const char* ov_path = std::getenv("MUTFORGE_OVERLAY"); ov_path && *ov_path) {
+        if (strict_dict) {
+            cfg.overlay = load_overlay_file(ov_path);
+        } else {
+            try {
+                cfg.overlay = load_overlay_file(ov_path);
+            } catch (...) {
+            }
+        }
+    }
     return cfg;
+}
+
+Json MutatorStatsSnapshot::to_json() const {
+    Json root = Json::object();
+    root["total_calls"] = total_calls;
+    root["inplace_calls"] = inplace_calls;
+    root["structural_calls"] = structural_calls;
+    root["raw_calls"] = raw_calls;
+    root["inplace_hits"] = inplace_hits;
+    root["corpus_gains_attributed"] = corpus_gains_attributed;
+    Json ag = Json::object();
+    ag["inplace_leaf"] = arm_gains[0];
+    ag["structural_tree"] = arm_gains[1];
+    ag["raw_havoc"] = arm_gains[2];
+    root["arm_gains"] = std::move(ag);
+    Json tf = Json::array();
+    for (const auto& [name, count] : top_fields) {
+        Json o = Json::object();
+        o["field"] = name;
+        o["gains"] = count;
+        tf.as_array().push_back(std::move(o));
+    }
+    root["top_fields"] = std::move(tf);
+    return root;
+}
+
+namespace {
+std::mutex g_embedded_spec_mu;
+std::string g_embedded_spec_json;
+} // namespace
+
+namespace internal {
+std::string get_embedded_spec_json() {
+    std::lock_guard<std::mutex> lk(g_embedded_spec_mu);
+    return g_embedded_spec_json;
+}
+} // namespace internal
+
+void register_embedded_spec(std::string_view spec_json) {
+    std::lock_guard<std::mutex> lk(g_embedded_spec_mu);
+    g_embedded_spec_json.assign(spec_json.data(), spec_json.size());
 }
 
 MutatorConfig mutator_config_from_env() noexcept {
@@ -1115,11 +1966,11 @@ StructureMutator::StructureMutator(FrameSpec spec, MutatorConfig cfg)
 StructureMutator::~StructureMutator() = default;
 
 StructureMutator::StructureMutator(const StructureMutator& other)
-    : impl_(std::make_unique<Impl>(other.impl_->plan, other.impl_->cfg)) {}
+    : impl_(other.impl_ ? std::make_unique<Impl>(other.impl_->plan, other.impl_->cfg) : nullptr) {}
 
 StructureMutator& StructureMutator::operator=(const StructureMutator& other) {
     if (this != &other) {
-        impl_ = std::make_unique<Impl>(other.impl_->plan, other.impl_->cfg);
+        impl_ = other.impl_ ? std::make_unique<Impl>(other.impl_->plan, other.impl_->cfg) : nullptr;
     }
     return *this;
 }
@@ -1127,22 +1978,50 @@ StructureMutator& StructureMutator::operator=(const StructureMutator& other) {
 StructureMutator::StructureMutator(StructureMutator&& other) noexcept = default;
 StructureMutator& StructureMutator::operator=(StructureMutator&& other) noexcept = default;
 
-const FrameSpec& StructureMutator::spec() const noexcept { return impl_->plan->spec; }
+const FrameSpec& StructureMutator::spec() const noexcept {
+    static const FrameSpec kEmpty{};
+    return impl_ ? impl_->plan->spec : kEmpty;
+}
 
 FrameInstance StructureMutator::generate(uint64_t seed) const {
+    if (!impl_) {
+        return {};
+    }
     Rng rng(seed);
     FrameInstance inst;
-    generate_values_into(*impl_->plan, inst.values, rng, true);
+    if (impl_->plan->spec.mode == FrameMode::Session) {
+        generate_session_messages(*impl_->plan, inst.session_messages, rng, true);
+    } else {
+        generate_values_into(*impl_->plan, inst.values, rng, true);
+    }
     return inst;
 }
 
 std::vector<uint8_t> StructureMutator::generate_bytes(uint64_t seed, size_t max_size) const {
+    if (!impl_) {
+        return {};
+    }
     const auto& plan = *impl_->plan;
     Rng rng(seed);
+    SerializeWorkspace ws;
+    if (plan.spec.mode == FrameMode::Session) {
+        std::vector<std::pair<size_t, std::vector<FieldValue>>> msgs;
+        generate_session_messages(plan, msgs, rng, true);
+        auto bytes = serialize_session_messages(plan, msgs, ws);
+        if (bytes.size() > max_size) {
+            for (auto& [fi, vals] : msgs) {
+                trim_variable_values(*plan.session_frame_plans[fi], vals);
+            }
+            bytes = serialize_session_messages(plan, msgs, ws);
+        }
+        if (bytes.size() > max_size) {
+            bytes.resize(max_size);
+        }
+        return bytes;
+    }
     std::vector<FieldValue> vals;
     generate_values_into(plan, vals, rng, true);
     SerializeResult res;
-    SerializeWorkspace ws;
     internal::serialize_values_compiled(plan, vals, true, res, ws);
     if (res.bytes.size() > max_size) {
         trim_variable_values(plan, vals);
@@ -1155,10 +2034,22 @@ std::vector<uint8_t> StructureMutator::generate_bytes(uint64_t seed, size_t max_
 }
 
 bool StructureMutator::repair(std::span<const uint8_t> input, std::vector<uint8_t>& out) const {
+    if (!impl_) {
+        return false;
+    }
     const auto& plan = *impl_->plan;
     const bool allow_shared = input.size() <= plan.spec.max_frame_size;
     WorkspaceLease lease(impl_->ws_busy, impl_->ws, allow_shared);
     MutatorWorkspace& ws = lease.get();
+    if (plan.spec.mode == FrameMode::Session) {
+        std::vector<std::pair<size_t, std::vector<FieldValue>>> msgs;
+        if (!parse_session_messages(plan, input, msgs)) {
+            return false;
+        }
+        propagate_session_bindings(plan, msgs);
+        out = serialize_session_messages(plan, msgs, ws.ser_ws);
+        return true;
+    }
     if (!internal::parse_values_compiled(plan, input, ws.inst)) {
         return false;
     }
@@ -1170,9 +2061,121 @@ bool StructureMutator::repair(std::span<const uint8_t> input, std::vector<uint8_
     return true;
 }
 
+bool StructureMutator::mutate_in_place(uint8_t* data, size_t size, uint32_t seed) const {
+    if (!impl_ || !data || size == 0) {
+        return false;
+    }
+    const auto& plan = *impl_->plan;
+    const auto& spec = plan.spec;
+    WorkspaceLease lease(impl_->ws_busy, impl_->ws, size <= spec.max_frame_size);
+    MutatorWorkspace& ws = lease.get();
+    if (!internal::scan_span_tape_compiled(plan, std::span<const uint8_t>(data, size), ws.tape)) {
+        return false;
+    }
+    if (ws.tape.safe_indices.empty()) {
+        return false;
+    }
+    Rng rng(static_cast<uint64_t>(seed) ^ (static_cast<uint64_t>(size) << 32U));
+    const size_t num_ops = static_cast<size_t>(1 + rng.uniform(3));
+    uint64_t dirty_csums = 0;
+    bool mutated_any = false;
+
+    for (size_t op = 0; op < num_ops; ++op) {
+        const size_t pick = static_cast<size_t>(rng.uniform(ws.tape.safe_indices.size()));
+        const auto& e = ws.tape.entries[ws.tape.safe_indices[pick]];
+        if (apply_inplace_entry(data, size, e, impl_->cfg, impl_->merged_dict, impl_->global_enums,
+                                ws.tape.chunk_csum_scratch, rng)) {
+            mutated_any = true;
+            if ((e.flags & internal::kSpanHasChunkCsum) != 0 && e.chunk_csum_idx < ws.tape.chunk_csums.size()) {
+                recompute_chunk_checksum(data, size, ws.tape.chunk_csums[e.chunk_csum_idx], ws.tape.chunk_csum_scratch);
+            }
+            if (e.top_field_idx < plan.fields.size()) {
+                dirty_csums |= plan.fields[e.top_field_idx].checksum_cover_mask;
+            }
+        }
+    }
+    if (!mutated_any) {
+        return false;
+    }
+    if (dirty_csums != 0) {
+        for (size_t k = 0; k < plan.pass3_checksum_fields.size() && k < 64; ++k) {
+            if ((dirty_csums & (uint64_t{1} << k)) == 0) {
+                continue;
+            }
+            const size_t cidx = plan.pass3_checksum_fields[k];
+            const auto& cf = plan.fields[cidx];
+            const auto& f = spec.fields[cidx];
+            if (cf.checksum_start_idx < 0 || cf.checksum_end_idx < 0) {
+                continue;
+            }
+            const size_t si = static_cast<size_t>(cf.checksum_start_idx);
+            const size_t ei = static_cast<size_t>(cf.checksum_end_idx);
+            if (si <= ei && ei < ws.tape.top_spans.size()) {
+                if (si <= cidx && cidx <= ei) {
+                    write_uint_raw(data, ws.tape.top_spans[cidx].first, 0, f.width, f.endian);
+                }
+                const size_t begin = ws.tape.top_spans[si].first;
+                const size_t end = ws.tape.top_spans[ei].first + ws.tape.top_spans[ei].second;
+                if (begin <= end && end <= size) {
+                    const uint64_t csum =
+                        compute_checksum(f.checksum_kind, std::span<const uint8_t>(data + begin, end - begin));
+                    write_uint_raw(data, ws.tape.top_spans[cidx].first, csum, f.width, f.endian);
+                }
+            }
+        }
+    }
+    if (lease.is_shared() && ((++ws.calls_since_bound & 255U) == 0U)) {
+        ws.shrink_if_oversized(spec);
+    }
+    return true;
+}
+
+void StructureMutator::record_external_corpus_gain() const noexcept {
+    if (!impl_) {
+        return;
+    }
+    auto& st = impl_->ohcra;
+    while (st.lock.test_and_set(std::memory_order_acquire)) {
+    }
+    const uint16_t fld = st.last_field;
+    st.credit(static_cast<uint8_t>(1U << st.last_arm), &fld, 1);
+    st.lock.clear(std::memory_order_release);
+}
+
+MutatorStatsSnapshot StructureMutator::stats_snapshot() const {
+    if (!impl_) {
+        return {};
+    }
+    auto& st = impl_->ohcra;
+    MutatorStatsSnapshot snap;
+    while (st.lock.test_and_set(std::memory_order_acquire)) {
+    }
+    snap.total_calls = st.total_calls;
+    snap.inplace_calls = st.inplace_calls;
+    snap.structural_calls = st.structural_calls;
+    snap.raw_calls = st.raw_calls;
+    snap.inplace_hits = st.inplace_hits;
+    snap.corpus_gains_attributed = st.corpus_gains_attributed;
+    snap.arm_gains = st.arm_gains;
+    std::vector<std::pair<std::string, uint64_t>> ranked;
+    for (size_t i = 0; i < st.field_gains_size && i < impl_->plan->global_field_names.size(); ++i) {
+        const uint64_t g = st.get_field_gain(i);
+        if (g > 0) {
+            ranked.emplace_back(impl_->plan->global_field_names[i], g);
+        }
+    }
+    st.lock.clear(std::memory_order_release);
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    if (ranked.size() > 10) {
+        ranked.resize(10);
+    }
+    snap.top_fields = std::move(ranked);
+    return snap;
+}
+
 size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uint32_t seed,
                                 RawMutateFn raw_mutator) const {
-    if (max_size == 0) {
+    if (!impl_ || !data || max_size == 0) {
         return 0;
     }
 
@@ -1181,23 +2184,227 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
     const auto& cfg = impl_->cfg;
 
     Rng rng(static_cast<uint64_t>(seed) ^ (static_cast<uint64_t>(size) << 32U));
-    if (raw_mutator && size > 0 && cfg.raw_fallback_percent > 0 && rng.uniform(100) < cfg.raw_fallback_percent) {
-        return raw_mutator(data, size, max_size);
+
+    // FrameSpec v3 stateful session sequence mutation.
+    if (spec.mode == FrameMode::Session) {
+        WorkspaceLease lease(impl_->ws_busy, impl_->ws, size <= spec.max_frame_size);
+        MutatorWorkspace& ws = lease.get();
+        std::vector<std::pair<size_t, std::vector<FieldValue>>> msgs;
+        if (size == 0 || !parse_session_messages(plan, std::span<const uint8_t>(data, size), msgs)) {
+            generate_session_messages(plan, msgs, rng, false);
+        }
+        const size_t ops = static_cast<size_t>(1 + rng.uniform(2));
+        for (size_t op = 0; op < ops && !plan.session_frame_plans.empty(); ++op) {
+            const uint64_t action = rng.uniform(6);
+            if (action == 0 && msgs.size() < spec.session_max_frames) {
+                const size_t fi = static_cast<size_t>(rng.uniform(plan.session_frame_plans.size()));
+                std::vector<FieldValue> fresh;
+                generate_values_into(*plan.session_frame_plans[fi], fresh, rng, false);
+                const size_t pos = static_cast<size_t>(rng.uniform(msgs.size() + 1));
+                msgs.insert(msgs.begin() + static_cast<ptrdiff_t>(pos), {fi, std::move(fresh)});
+            } else if (action == 1 && msgs.size() > spec.session_min_frames) {
+                const size_t pos = static_cast<size_t>(rng.uniform(msgs.size()));
+                msgs.erase(msgs.begin() + static_cast<ptrdiff_t>(pos));
+            } else if (action == 2 && !msgs.empty() && msgs.size() < spec.session_max_frames) {
+                const size_t pos = static_cast<size_t>(rng.uniform(msgs.size()));
+                auto dup = msgs[pos];
+                msgs.push_back(std::move(dup));
+            } else if (action == 3 && msgs.size() >= 2) {
+                const size_t a = static_cast<size_t>(rng.uniform(msgs.size()));
+                const size_t b = static_cast<size_t>(rng.uniform(msgs.size()));
+                std::swap(msgs[a], msgs[b]);
+            } else if (!msgs.empty()) {
+                const size_t pos = static_cast<size_t>(rng.uniform(msgs.size()));
+                auto& [fi, vals] = msgs[pos];
+                mutate_sub_values(*plan.session_frame_plans[fi], vals, rng, raw_mutator, ws.raw_scratch,
+                                  impl_->merged_dict);
+            }
+        }
+        propagate_session_bindings(plan, msgs);
+        auto out_bytes = serialize_session_messages(plan, msgs, ws.ser_ws);
+        if (out_bytes.size() > max_size) {
+            for (auto& [fi, vals] : msgs) {
+                trim_variable_values(*plan.session_frame_plans[fi], vals);
+            }
+            out_bytes = serialize_session_messages(plan, msgs, ws.ser_ws);
+        }
+        const size_t out_len = std::min(out_bytes.size(), max_size);
+        if (out_len > 0) {
+            std::memcpy(data, out_bytes.data(), out_len);
+        }
+        return out_len;
     }
 
-    WorkspaceLease lease(impl_->ws_busy, impl_->ws, size <= spec.max_frame_size);
+    // Adaptive OH-CRA + 3-arm D-UCB path (default in fuzzer_rt & libmutforge_afl.so).
+    uint8_t chosen_arm = 1; // 0=InPlaceLeaf, 1=StructuralTree, 2=RawHavoc
+    bool use_ohcra = cfg.adaptive_scheduler;
+    const bool inplace_eligible = cfg.in_place_fast_path && plan.has_inplace_safe && size > 0;
+    const bool raw_eligible = (raw_mutator != nullptr && size > 0 && cfg.raw_fallback_percent > 0);
+    uint64_t h_in = 0;
+    if (use_ohcra) {
+        h_in = (size > 0) ? fast_hash64(data, size) : 0;
+        auto& st = impl_->ohcra;
+        while (st.lock.test_and_set(std::memory_order_acquire)) {
+        }
+        st.observe_input(h_in, cfg.external_credit_only);
+        chosen_arm = st.select_arm(inplace_eligible, raw_eligible, cfg.raw_fallback_percent, rng);
+        st.lock.clear(std::memory_order_release);
+    } else {
+        if (raw_eligible && cfg.raw_fallback_percent > 0 && rng.uniform(100) < cfg.raw_fallback_percent) {
+            chosen_arm = 2;
+        } else if (inplace_eligible && rng.uniform(100) < 65) {
+            chosen_arm = 0;
+        } else {
+            chosen_arm = 1;
+        }
+    }
+
+    if (chosen_arm == 2 && raw_eligible) {
+        const size_t out_len = raw_mutator(data, size, max_size);
+        if (use_ohcra) {
+            const uint64_t h_out = fast_hash64(data, out_len);
+            auto& st = impl_->ohcra;
+            while (st.lock.test_and_set(std::memory_order_acquire)) {
+            }
+            st.observe_output(2, 0xFFFFU, h_out, false);
+            st.lock.clear(std::memory_order_release);
+        }
+        return out_len;
+    }
+
+    WorkspaceLease lease(impl_->ws_busy, impl_->ws, true);
     MutatorWorkspace& ws = lease.get();
 
+    auto field_weight = [&](uint16_t gid) noexcept -> double {
+        const double boost = (gid < impl_->field_boosts.size()) ? impl_->field_boosts[gid] : 1.0;
+        if (use_ohcra) {
+            const uint64_t g = impl_->ohcra.get_field_gain(gid);
+            return boost * (1.0 + 0.25 * std::log1p(static_cast<double>(g)));
+        }
+        return boost;
+    };
+
+    // Fast Path: Zero-allocation SpanTape in-place leaf mutation (skips full FieldValue tree + 3-pass serialize).
+    if (chosen_arm == 0 && inplace_eligible) {
+        if (internal::scan_span_tape_compiled(plan, std::span<const uint8_t>(data, size), ws.tape) &&
+            !ws.tape.safe_indices.empty()) {
+            const size_t num_ops = static_cast<size_t>(1 + rng.uniform(3));
+            uint64_t dirty_csums = 0;
+            uint16_t picked_gid = 0;
+            bool ok = false;
+            for (size_t op = 0; op < num_ops; ++op) {
+                const size_t n_safe = ws.tape.safe_indices.size();
+                size_t pick = static_cast<size_t>(rng.uniform(n_safe));
+                if (n_safe > 1 && rng.uniform(100) >= 20) {
+                    const size_t pick2 = static_cast<size_t>(rng.uniform(n_safe));
+                    const auto& c1 = ws.tape.entries[ws.tape.safe_indices[pick]];
+                    const auto& c2 = ws.tape.entries[ws.tape.safe_indices[pick2]];
+                    if (field_weight(c2.global_field_id) > field_weight(c1.global_field_id)) {
+                        pick = pick2;
+                    }
+                }
+                const auto& e = ws.tape.entries[ws.tape.safe_indices[pick]];
+                if (apply_inplace_entry(data, size, e, cfg, impl_->merged_dict, impl_->global_enums,
+                                        ws.tape.chunk_csum_scratch, rng)) {
+                    ok = true;
+                    picked_gid = e.global_field_id;
+                    if ((e.flags & internal::kSpanHasChunkCsum) != 0 && e.chunk_csum_idx < ws.tape.chunk_csums.size()) {
+                        recompute_chunk_checksum(data, size, ws.tape.chunk_csums[e.chunk_csum_idx],
+                                                 ws.tape.chunk_csum_scratch);
+                    }
+                    if (e.top_field_idx < plan.fields.size()) {
+                        dirty_csums |= plan.fields[e.top_field_idx].checksum_cover_mask;
+                    }
+                }
+            }
+            if (ok) {
+                if (dirty_csums != 0) {
+                    for (size_t k = 0; k < plan.pass3_checksum_fields.size() && k < 64; ++k) {
+                        if ((dirty_csums & (uint64_t{1} << k)) == 0) {
+                            continue;
+                        }
+                        const size_t cidx = plan.pass3_checksum_fields[k];
+                        const auto& cf = plan.fields[cidx];
+                        const auto& f = spec.fields[cidx];
+                        if (cf.checksum_start_idx < 0 || cf.checksum_end_idx < 0) {
+                            continue;
+                        }
+                        const size_t si = static_cast<size_t>(cf.checksum_start_idx);
+                        const size_t ei = static_cast<size_t>(cf.checksum_end_idx);
+                        if (si <= ei && ei < ws.tape.top_spans.size()) {
+                            if (si <= cidx && cidx <= ei) {
+                                write_uint_raw(data, ws.tape.top_spans[cidx].first, 0, f.width, f.endian);
+                            }
+                            const size_t begin = ws.tape.top_spans[si].first;
+                            const size_t end = ws.tape.top_spans[ei].first + ws.tape.top_spans[ei].second;
+                            if (begin <= end && end <= size) {
+                                const uint64_t csum = compute_checksum(
+                                    f.checksum_kind, std::span<const uint8_t>(data + begin, end - begin));
+                                write_uint_raw(data, ws.tape.top_spans[cidx].first, csum, f.width, f.endian);
+                            }
+                        }
+                    }
+                }
+                if (use_ohcra) {
+                    const uint64_t h_out = fast_hash64(data, size);
+                    auto& st = impl_->ohcra;
+                    while (st.lock.test_and_set(std::memory_order_acquire)) {
+                    }
+                    st.observe_output(0, picked_gid, h_out, true);
+                    st.lock.clear(std::memory_order_release);
+                }
+                if (lease.is_shared() && ((++ws.calls_since_bound & 255U) == 0U)) {
+                    ws.shrink_if_oversized(spec);
+                }
+                return size;
+            }
+        }
+        // Record failed Arm 0 pull so D-UCB never locks permanently onto a failing fast path.
+        if (use_ohcra) {
+            auto& st = impl_->ohcra;
+            while (st.lock.test_and_set(std::memory_order_acquire)) {
+            }
+            st.record_failed_inplace();
+            st.lock.clear(std::memory_order_release);
+        }
+    }
+
     if (size == 0 || !internal::parse_values_compiled(plan, std::span<const uint8_t>(data, size), ws.inst)) {
+        if (raw_eligible && rng.uniform(2) == 0) {
+            const size_t out_len = raw_mutator(data, size, max_size);
+            if (use_ohcra) {
+                const uint64_t h_out = fast_hash64(data, out_len);
+                auto& st = impl_->ohcra;
+                while (st.lock.test_and_set(std::memory_order_acquire)) {
+                }
+                st.observe_output(2, 0xFFFFU, h_out, false);
+                st.lock.clear(std::memory_order_release);
+            }
+            return out_len;
+        }
         generate_values_into(plan, ws.inst, rng, false);
     }
 
-    // Apply 1..3 semantic mutations.
+    // Apply 1..3 semantic mutations (with overlay enum/boundary/boost wiring).
+    const OverlayView ov_view{
+        &impl_->global_enums,
+        &cfg.overlay.boundary_values,
+        (cfg.bad_length_percent == 0 && cfg.bad_checksum_percent == 0 && cfg.raw_fallback_percent == 0),
+    };
     const size_t num_ops = static_cast<size_t>(1 + rng.uniform(3));
     bool discriminator_changed = false;
+    uint16_t picked_gid = 0;
     for (size_t op = 0; op < num_ops && !plan.mutable_fields.empty(); ++op) {
-        const size_t fidx = plan.mutable_fields[static_cast<size_t>(rng.uniform(plan.mutable_fields.size()))];
-        if (mutate_single_field(plan, ws.inst, fidx, rng, raw_mutator, ws.raw_scratch, cfg.dict_tokens)) {
+        const size_t nm = plan.mutable_fields.size();
+        size_t fidx = plan.mutable_fields[static_cast<size_t>(rng.uniform(nm))];
+        if (nm > 1 && rng.uniform(100) >= 20) {
+            const size_t fidx2 = plan.mutable_fields[static_cast<size_t>(rng.uniform(nm))];
+            if (field_weight(plan.fields[fidx2].global_field_id) > field_weight(plan.fields[fidx].global_field_id)) {
+                fidx = fidx2;
+            }
+        }
+        picked_gid = plan.fields[fidx].global_field_id;
+        if (mutate_single_field(plan, ws.inst, fidx, rng, raw_mutator, ws.raw_scratch, impl_->merged_dict, ov_view)) {
             discriminator_changed = true;
         }
     }
@@ -1229,7 +2436,6 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
             if (f.kind == FieldKind::LengthOf && f.varint_encoding != VarIntEncoding::Fixed) {
                 const auto [off, w] = ws.serialized.field_spans[i];
                 if (w > 0 && off < ws.serialized.bytes.size()) {
-                    // Flip a payload bit without breaking varint continuation bit 0x80.
                     ws.serialized.bytes[off] ^= 0x01U;
                 }
                 break;
@@ -1257,7 +2463,17 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
     }
 
     const size_t out_len = std::min(ws.serialized.bytes.size(), max_size);
-    std::memcpy(data, ws.serialized.bytes.data(), out_len);
+    if (out_len > 0) {
+        std::memcpy(data, ws.serialized.bytes.data(), out_len);
+    }
+    if (use_ohcra) {
+        const uint64_t h_out = fast_hash64(data, out_len);
+        auto& st = impl_->ohcra;
+        while (st.lock.test_and_set(std::memory_order_acquire)) {
+        }
+        st.observe_output(1, picked_gid, h_out, false);
+        st.lock.clear(std::memory_order_release);
+    }
     if (lease.is_shared() && ((++ws.calls_since_bound & 255U) == 0U)) {
         ws.shrink_if_oversized(spec);
     }
@@ -1266,12 +2482,50 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
 
 size_t StructureMutator::crossover(std::span<const uint8_t> data1, std::span<const uint8_t> data2, uint8_t* out,
                                    size_t max_out_size, uint32_t seed) const {
-    if (max_out_size == 0) {
+    if (!impl_ || !out || max_out_size == 0) {
         return 0;
     }
     const auto& plan = *impl_->plan;
     const auto& spec = plan.spec;
     Rng rng(seed);
+
+    if (spec.mode == FrameMode::Session) {
+        WorkspaceLease lease(impl_->ws_busy, impl_->ws, data1.size() <= spec.max_frame_size);
+        MutatorWorkspace& ws = lease.get();
+        std::vector<std::pair<size_t, std::vector<FieldValue>>> ma;
+        std::vector<std::pair<size_t, std::vector<FieldValue>>> mb;
+        const bool ok_a = parse_session_messages(plan, data1, ma);
+        const bool ok_b = parse_session_messages(plan, data2, mb);
+        if (!ok_a && !ok_b) {
+            auto gen = generate_bytes(rng.next(), max_out_size);
+            if (!gen.empty()) {
+                std::memcpy(out, gen.data(), gen.size());
+            }
+            return gen.size();
+        }
+        if (!ok_a)
+            ma = mb;
+        if (!ok_b)
+            mb = ma;
+        const size_t cut_a = static_cast<size_t>(rng.uniform(ma.size() + 1));
+        const size_t cut_b = static_cast<size_t>(rng.uniform(mb.size()));
+        ma.resize(cut_a);
+        for (size_t k = cut_b; k < mb.size() && ma.size() < spec.session_max_frames; ++k) {
+            ma.push_back(mb[k]);
+        }
+        if (ma.empty()) {
+            generate_session_messages(plan, ma, rng, false);
+        }
+        propagate_session_bindings(plan, ma);
+        auto out_bytes = serialize_session_messages(plan, ma, ws.ser_ws);
+        if (out_bytes.size() > max_out_size) {
+            return 0;
+        }
+        if (!out_bytes.empty()) {
+            std::memcpy(out, out_bytes.data(), out_bytes.size());
+        }
+        return out_bytes.size();
+    }
 
     const bool allow_shared = data1.size() <= spec.max_frame_size && data2.size() <= spec.max_frame_size;
     WorkspaceLease lease(impl_->ws_busy, impl_->ws, allow_shared);
@@ -1282,7 +2536,9 @@ size_t StructureMutator::crossover(std::span<const uint8_t> data1, std::span<con
 
     if (!ok_a && !ok_b) {
         auto gen = generate_bytes(rng.next(), max_out_size);
-        std::memcpy(out, gen.data(), gen.size());
+        if (!gen.empty()) {
+            std::memcpy(out, gen.data(), gen.size());
+        }
         return gen.size();
     }
     if (!ok_a) {
@@ -1298,7 +2554,9 @@ size_t StructureMutator::crossover(std::span<const uint8_t> data1, std::span<con
     if (ws.serialized.bytes.size() > max_out_size) {
         return 0;
     }
-    std::memcpy(out, ws.serialized.bytes.data(), ws.serialized.bytes.size());
+    if (!ws.serialized.bytes.empty()) {
+        std::memcpy(out, ws.serialized.bytes.data(), ws.serialized.bytes.size());
+    }
     if (lease.is_shared() && ((++ws.calls_since_bound & 255U) == 0U)) {
         ws.shrink_if_oversized(spec);
     }

@@ -195,6 +195,64 @@ std::vector<std::string> extract_line_literals(std::string_view line) {
     return out;
 }
 
+std::vector<uint64_t> extract_line_numbers(std::string_view line) {
+    std::vector<uint64_t> out;
+    std::unordered_set<uint64_t> seen;
+    auto push = [&](uint64_t v) {
+        if (out.size() < 12 && seen.insert(v).second) {
+            out.push_back(v);
+        }
+    };
+    const size_t cmt = line.find("//");
+    if (cmt != std::string_view::npos) {
+        line = line.substr(0, cmt);
+    }
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        const char next = (i + 1 < line.size()) ? line[i + 1] : '\0';
+        if (c == '0' && (next == 'x' || next == 'X')) {
+            const bool prev_id =
+                (i > 0 && (std::isalnum(static_cast<unsigned char>(line[i - 1])) || line[i - 1] == '_'));
+            if (!prev_id) {
+                size_t j = i + 2;
+                uint64_t v = 0;
+                while (j < line.size() && std::isxdigit(static_cast<unsigned char>(line[j]))) {
+                    v = (v << 4U) | static_cast<uint64_t>(hex_digit_val(line[j]));
+                    ++j;
+                }
+                if (j > i + 2) {
+                    push(v);
+                    i = j - 1;
+                }
+            }
+            continue;
+        }
+        if (std::isdigit(static_cast<unsigned char>(c))) {
+            const bool prev_id =
+                (i > 0 && (std::isalnum(static_cast<unsigned char>(line[i - 1])) || line[i - 1] == '_'));
+            if (!prev_id) {
+                size_t j = i;
+                uint64_t v = 0;
+                bool overflow = false;
+                while (j < line.size() && std::isdigit(static_cast<unsigned char>(line[j]))) {
+                    const uint64_t d = static_cast<uint64_t>(line[j] - '0');
+                    if (v > (UINT64_MAX - d) / 10ULL) {
+                        overflow = true;
+                        break;
+                    }
+                    v = v * 10ULL + d;
+                    ++j;
+                }
+                if (!overflow && j > i) {
+                    push(v);
+                }
+                i = j - 1;
+            }
+        }
+    }
+    return out;
+}
+
 std::string classify_blocker_hint(std::string_view line) {
     const std::string low = to_lower_ascii(line);
     if (low.find("crc") != std::string::npos || low.find("checksum") != std::string::npos ||
@@ -266,6 +324,11 @@ Json FrontierReport::to_json() const {
             lits.as_array().push_back(l);
         }
         item["extracted_literals"] = std::move(lits);
+        Json nums = Json::array();
+        for (uint64_t v : b.extracted_numbers) {
+            nums.as_array().push_back(v);
+        }
+        item["extracted_numbers"] = std::move(nums);
         arr.as_array().push_back(std::move(item));
     }
     root["frontier_branches"] = std::move(arr);
@@ -362,6 +425,7 @@ FrontierReport analyze_llvm_cov_json(const Json& cov_json, const FrontierOptions
             const size_t idx = std::min<size_t>(static_cast<size_t>(fb.line_start - 1), lines.size() - 1);
             fb.blocker_hint = classify_blocker_hint(lines[idx]);
             fb.extracted_literals = extract_line_literals(lines[idx]);
+            fb.extracted_numbers = extract_line_numbers(lines[idx]);
         } else {
             fb.blocker_hint = "general";
         }

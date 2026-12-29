@@ -127,13 +127,15 @@ MF_TEST(mutator_semantic_golden_trajectory) {
         uint64_t expected;
     };
     const GoldenCase cases[] = {
-        {"examples/modbus_rtu.spec.json", 0x6d2c961f31740a76ULL},
-        {"examples/png.spec.json", 0xc509c014ad469f8cULL},
-        {"targets/demo_proto/demo_proto.spec.json", 0x9442985fcfb080ddULL},
+        {"specs/network/modbus_rtu.spec.json", 0xb8b3bb48fb6d8bc7ULL},
+        {"specs/files/png.spec.json", 0x1ee2f9b9d72824cbULL},
+        {"targets/demo_proto/demo_proto.spec.json", 0x811d6b7bad4f2158ULL},
     };
     for (const auto& c : cases) {
         const FrameSpec spec = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/" + c.relative_path);
-        const StructureMutator mut(spec);
+        MutatorConfig golden_cfg;
+        golden_cfg.in_place_fast_path = false;
+        const StructureMutator mut(spec, golden_cfg);
         const std::vector<uint8_t> initial = mut.generate_bytes(0x12345678ULL, spec.max_frame_size);
         std::vector<uint8_t> data = initial;
         data.resize(std::max<size_t>(spec.max_frame_size, 1));
@@ -149,7 +151,7 @@ MF_TEST(mutator_semantic_golden_trajectory) {
 }
 
 MF_TEST(switch_mutator_explores_cases_and_preserves_crc16) {
-    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/examples/modbus_rtu.spec.json";
+    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/specs/network/modbus_rtu.spec.json";
     auto spec = FrameSpec::load_file(spec_path);
     MutatorConfig cfg;
     cfg.bad_length_percent = 0;
@@ -232,7 +234,7 @@ MF_TEST(sibling_switches_sharing_discriminator_stay_synchronized) {
 }
 
 MF_TEST(shared_const_mutator_is_thread_safe) {
-    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/examples/modbus_rtu.spec.json";
+    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/specs/network/modbus_rtu.spec.json";
     auto spec = FrameSpec::load_file(spec_path);
     MutatorConfig cfg;
     cfg.bad_length_percent = 0;
@@ -274,7 +276,7 @@ MF_TEST(v2_dns_mqtt_modbus_tcp_mutate_crossover_and_repair) {
     cfg.raw_fallback_percent = 0;
 
     for (const char* name : {"dns.spec.json", "mqtt.spec.json", "modbus_tcp.spec.json"}) {
-        auto spec = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/examples/" + name);
+        auto spec = FrameSpec::load_file(std::string(MUTFORGE_SOURCE_DIR) + "/specs/network/" + name);
         StructureMutator mut(spec, cfg);
         std::vector<uint8_t> buf(spec.max_frame_size, 0);
         std::vector<uint8_t> other = mut.generate_bytes(99, spec.max_frame_size);
@@ -455,6 +457,46 @@ MF_TEST(bytes_charset_preserved_during_generate_and_mutate) {
         sz = mut.mutate(buf.data(), sz, buf.size(), seed);
         std::string reason;
         MF_EXPECT(validate_sample_strict(spec, {buf.data(), sz}, &reason));
+    }
+}
+
+MF_TEST(moved_from_mutator_does_not_crash) {
+    const std::string spec_path = std::string(MUTFORGE_SOURCE_DIR) + "/specs/network/modbus_rtu.spec.json";
+    auto spec = FrameSpec::load_file(spec_path);
+    StructureMutator orig(spec);
+    StructureMutator moved(std::move(orig));
+    (void)moved;
+
+    // All operations on moved-from object must fail safely without SEGV/UB.
+    uint8_t buf[64] = {0x01, 0x03, 0x00, 0x00};
+    MF_EXPECT_EQ(orig.mutate(buf, 4, sizeof(buf), 1), size_t{0});
+    MF_EXPECT(!orig.mutate_in_place(buf, 4, 1));
+    std::vector<uint8_t> out;
+    MF_EXPECT(!orig.repair(std::span<const uint8_t>(buf, 4), out));
+    MF_EXPECT_EQ(
+        orig.crossover(std::span<const uint8_t>(buf, 4), std::span<const uint8_t>(buf, 4), buf, sizeof(buf), 1),
+        size_t{0});
+    MF_EXPECT_EQ(orig.stats_snapshot().total_calls, uint64_t{0});
+    StructureMutator copied_from_moved(orig);
+    MF_EXPECT_EQ(copied_from_moved.mutate(buf, 4, sizeof(buf), 2), size_t{0});
+}
+
+MF_TEST(session_empty_serialization_no_ubsan_memcpy) {
+    auto spec = FrameSpec::from_json(Json::parse(R"({
+      "name": "empty_session",
+      "mode": "session",
+      "session_framing": "raw",
+      "max_frame_size": 128,
+      "frames": {
+        "a": [{ "name": "x", "type": "bytes", "min_len": 0, "max_len": 4 }]
+      },
+      "sequence": { "min_frames": 1, "max_frames": 2, "initial": ["a"] }
+    })"));
+    StructureMutator mut(spec);
+    uint8_t buf[64] = {};
+    for (uint32_t seed = 1; seed <= 64; ++seed) {
+        const size_t n = mut.mutate(buf, 0, sizeof(buf), seed);
+        MF_EXPECT(n <= sizeof(buf));
     }
 }
 

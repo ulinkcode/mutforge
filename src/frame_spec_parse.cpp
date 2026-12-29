@@ -1,13 +1,20 @@
 #include "frame_internal.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 namespace mutforge {
 
@@ -213,9 +220,11 @@ ChunkChecksumScope parse_chunk_checksum_scope(std::string_view s) {
     throw std::runtime_error("invalid chunk_list checksum_scope: " + std::string(s));
 }
 
+constexpr size_t kMaxTotalExpandedFields = 4096;
+
 FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_fields,
                                 const std::unordered_map<std::string, Json>* defs,
-                                std::unordered_set<std::string>* ref_stack) {
+                                std::unordered_set<std::string>* ref_stack, size_t& total_fields_count) {
     if (depth > kMaxNestDepth) {
         throw std::runtime_error("nesting depth exceeded (max " + std::to_string(kMaxNestDepth) + ")");
     }
@@ -223,7 +232,9 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
         throw std::runtime_error("FrameSpec root must be a JSON object");
     }
     if (depth == 0) {
-        check_allowed_keys(j, {"$schema", "$defs", "name", "description", "max_frame_size", "fields"},
+        check_allowed_keys(j,
+                           {"$schema", "$defs", "name", "description", "max_frame_size", "fields", "mode",
+                            "session_framing", "frames", "sequence"},
                            "FrameSpec root");
     } else {
         check_allowed_keys(j, {"$schema", "name", "description", "max_frame_size", "fields"}, "nested FrameSpec");
@@ -273,6 +284,75 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             throw std::runtime_error("max_frame_size must be > 0");
         }
     }
+    // Handle FrameSpec v3 lightweight stateful session mode at root.
+    if (depth == 0) {
+        if (const auto* mj = j.find("mode"); mj && mj->as_string() == "session") {
+            spec.mode = FrameMode::Session;
+            if (const auto* sf = j.find("session_framing")) {
+                const std::string s = sf->as_string();
+                if (s == "raw") {
+                    spec.session_framing = SessionFraming::Raw;
+                } else if (s == "u16_be") {
+                    spec.session_framing = SessionFraming::U16Be;
+                } else if (s == "u32_be") {
+                    spec.session_framing = SessionFraming::U32Be;
+                } else if (s == "u32_le") {
+                    spec.session_framing = SessionFraming::U32Le;
+                } else {
+                    throw std::runtime_error("invalid session_framing: " + s);
+                }
+            }
+            const auto& frames_obj = j.at("frames").as_object();
+            if (frames_obj.empty()) {
+                throw std::runtime_error("session mode requires non-empty 'frames' object");
+            }
+            for (const auto& [fname, farr] : frames_obj) {
+                if (fname.empty() || !farr.is_array() || farr.as_array().empty()) {
+                    throw std::runtime_error("session frame '" + fname + "' must be a non-empty field array");
+                }
+                Json fspec = Json::object();
+                fspec["name"] = fname;
+                fspec["max_frame_size"] = spec.max_frame_size;
+                fspec["fields"] = farr;
+                spec.session_frames.emplace_back(
+                    fname, std::make_shared<FrameSpec>(parse_frame_spec_impl(fspec, depth + 1, false, active_defs,
+                                                                             active_ref_stack, total_fields_count)));
+            }
+            if (const auto* seq = j.find("sequence")) {
+                check_allowed_keys(*seq, {"min_frames", "max_frames", "initial", "bindings"}, "session sequence");
+                if (const auto* mn = seq->find("min_frames")) {
+                    spec.session_min_frames = static_cast<size_t>(mn->as_uint());
+                }
+                if (const auto* mx = seq->find("max_frames")) {
+                    spec.session_max_frames = static_cast<size_t>(mx->as_uint());
+                }
+                if (spec.session_min_frames == 0 || spec.session_min_frames > spec.session_max_frames) {
+                    throw std::runtime_error("session sequence requires 1 <= min_frames <= max_frames");
+                }
+                if (const auto* init = seq->find("initial")) {
+                    for (const auto& el : init->as_array()) {
+                        spec.session_initial.push_back(el.as_string());
+                    }
+                }
+                if (const auto* binds = seq->find("bindings")) {
+                    for (const auto& bj : binds->as_array()) {
+                        check_allowed_keys(bj, {"to", "from"}, "session binding");
+                        const std::string to_s = bj.at("to").as_string();
+                        const std::string from_s = bj.at("from").as_string();
+                        const size_t tdot = to_s.find('.');
+                        const size_t fdot = from_s.find('.');
+                        if (tdot == std::string::npos || fdot == std::string::npos) {
+                            throw std::runtime_error("session binding 'to'/'from' must use 'frame.field' syntax");
+                        }
+                        spec.session_bindings.push_back({to_s.substr(0, tdot), to_s.substr(tdot + 1),
+                                                         from_s.substr(0, fdot), from_s.substr(fdot + 1)});
+                    }
+                }
+            }
+            return spec;
+        }
+    }
+
     const auto& fields_arr = j.at("fields").as_array();
     if (!allow_empty_fields && fields_arr.empty()) {
         throw std::runtime_error("FrameSpec must contain at least one field");
@@ -280,6 +360,10 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
 
     std::unordered_set<std::string> seen_names;
     for (const auto& fj : fields_arr) {
+        if (++total_fields_count > kMaxTotalExpandedFields) {
+            throw std::runtime_error("FrameSpec exceeds maximum expanded field budget (" +
+                                     std::to_string(kMaxTotalExpandedFields) + ")");
+        }
         if (!fj.is_object()) {
             throw std::runtime_error("each entry in 'fields' must be a JSON object");
         }
@@ -435,8 +519,9 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                                          ") != width*8 (" + std::to_string(f.width * 8) + ")");
             }
         } else if (type == "bytes") {
-            check_allowed_keys(fj, {"name", "type", "description", "min_len", "max_len", "length_field", "charset"},
-                               fctx);
+            check_allowed_keys(
+                fj, {"name", "type", "description", "min_len", "max_len", "length_field", "charset", "transform"},
+                fctx);
             f.kind = FieldKind::Bytes;
             f.charset = StringCharset::Any;
             if (const auto* mn = fj.find("min_len")) {
@@ -451,8 +536,71 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             if (const auto* cs = fj.find("charset")) {
                 f.charset = parse_string_charset(cs->as_string());
             }
+            if (const auto* tr = fj.find("transform")) {
+                const std::string ts = tr->as_string();
+                if (ts == "none") {
+                    f.transform = TransformKind::None;
+                } else if (ts == "zlib") {
+                    f.transform = TransformKind::Zlib;
+                } else {
+                    throw std::runtime_error("invalid transform '" + ts + "' on field: " + f.name);
+                }
+            }
             if (const auto* lf = fj.find("length_field")) {
                 f.length_field = lf->as_string();
+            }
+        } else if (type == "align") {
+            check_allowed_keys(fj, {"name", "type", "description", "alignment", "fill"}, fctx);
+            f.kind = FieldKind::Align;
+            f.alignment = static_cast<size_t>(fj.at("alignment").as_uint());
+            if (f.alignment < 2 || f.alignment > 4096 || (f.alignment & (f.alignment - 1)) != 0) {
+                throw std::runtime_error("align 'alignment' must be a power of 2 in [2..4096]: " + f.name);
+            }
+            if (const auto* fv = fj.find("fill")) {
+                const uint64_t fill_u = fv->as_uint();
+                check_uint_capacity(fill_u, 255, "align fill byte", f.name);
+                f.align_fill = static_cast<uint8_t>(fill_u);
+            }
+        } else if (type == "offset_of") {
+            check_allowed_keys(fj, {"name", "type", "description", "width", "endian", "target", "relative_to", "bias"},
+                               fctx);
+            f.kind = FieldKind::OffsetOf;
+            f.width = parse_width(static_cast<size_t>(fj.at("width").as_uint()));
+            f.offset_target = fj.at("target").as_string();
+            if (f.offset_target.empty()) {
+                throw std::runtime_error("offset_of requires non-empty 'target': " + f.name);
+            }
+            if (const auto* rel = fj.find("relative_to")) {
+                f.offset_relative_to = rel->as_string();
+            }
+            if (const auto* b = fj.find("bias")) {
+                f.length_bias = b->as_int();
+            }
+        } else if (type == "json_block") {
+            check_allowed_keys(fj, {"name", "type", "description", "min_len", "max_len", "length_field", "template"},
+                               fctx);
+            f.kind = FieldKind::JsonBlock;
+            f.min_len = 2;
+            f.max_len = 512;
+            if (const auto* mn = fj.find("min_len")) {
+                f.min_len = static_cast<size_t>(mn->as_uint());
+            }
+            if (const auto* mx = fj.find("max_len")) {
+                f.max_len = static_cast<size_t>(mx->as_uint());
+            }
+            if (f.min_len < 2 || f.min_len > f.max_len) {
+                throw std::runtime_error("json_block requires 2 <= min_len <= max_len: " + f.name);
+            }
+            if (const auto* lf = fj.find("length_field")) {
+                f.length_field = lf->as_string();
+            }
+            if (const auto* tpl = fj.find("template")) {
+                if (!tpl->is_object() && !tpl->is_array()) {
+                    throw std::runtime_error("json_block 'template' must be a JSON object or array: " + f.name);
+                }
+                f.json_template = *tpl;
+            } else {
+                f.json_template = Json::object();
             }
         } else if (type == "length_of") {
             check_allowed_keys(fj, {"name", "type", "description", "width", "endian", "encoding", "target", "bias"},
@@ -584,7 +732,7 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 check_allowed_keys(fj,
                                    {"name", "type", "description", "tag_width", "len_width", "endian", "tags",
                                     "tags_ascii", "min_items", "max_items", "min_val_len", "max_val_len",
-                                    "length_field", "layout", "checksum", "checksum_scope"},
+                                    "length_field", "layout", "checksum", "checksum_scope", "transform"},
                                    fctx);
             }
             f.kind = (type == "tlv_list") ? FieldKind::TlvList : FieldKind::ChunkList;
@@ -648,6 +796,16 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 if (const auto* sc = fj.find("checksum_scope")) {
                     f.chunk_checksum_scope = parse_chunk_checksum_scope(sc->as_string());
                 }
+                if (const auto* tr = fj.find("transform")) {
+                    const std::string ts = tr->as_string();
+                    if (ts == "none") {
+                        f.transform = TransformKind::None;
+                    } else if (ts == "zlib") {
+                        f.transform = TransformKind::Zlib;
+                    } else {
+                        throw std::runtime_error("invalid transform '" + ts + "' on field: " + f.name);
+                    }
+                }
             }
         } else if (type == "switch") {
             check_allowed_keys(fj, {"name", "type", "description", "discriminator", "length_field", "cases", "default"},
@@ -694,7 +852,7 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 sub_obj["max_frame_size"] = spec.max_frame_size;
                 sub_obj["fields"] = cj.at("fields");
                 sc.branch_spec = std::make_shared<FrameSpec>(
-                    parse_frame_spec_impl(sub_obj, depth + 1, true, active_defs, active_ref_stack));
+                    parse_frame_spec_impl(sub_obj, depth + 1, true, active_defs, active_ref_stack, total_fields_count));
                 f.switch_cases.push_back(std::move(sc));
             }
             if (const auto* def = fj.find("default")) {
@@ -703,7 +861,7 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 sub_obj["max_frame_size"] = spec.max_frame_size;
                 sub_obj["fields"] = *def;
                 f.switch_default = std::make_shared<FrameSpec>(
-                    parse_frame_spec_impl(sub_obj, depth + 1, true, active_defs, active_ref_stack));
+                    parse_frame_spec_impl(sub_obj, depth + 1, true, active_defs, active_ref_stack, total_fields_count));
             }
         } else if (type == "repeat") {
             check_allowed_keys(fj,
@@ -740,8 +898,8 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             sub_obj["max_frame_size"] = spec.max_frame_size;
             if (has_inline) {
                 sub_obj["fields"] = fj.at("item_fields");
-                f.sub_spec = std::make_shared<FrameSpec>(
-                    parse_frame_spec_impl(sub_obj, depth + 1, false, active_defs, active_ref_stack));
+                f.sub_spec = std::make_shared<FrameSpec>(parse_frame_spec_impl(sub_obj, depth + 1, false, active_defs,
+                                                                               active_ref_stack, total_fields_count));
             } else {
                 const std::string rname = fj.at("item_ref").as_string();
                 if (!active_defs || !active_defs->contains(rname)) {
@@ -753,8 +911,8 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 }
                 sub_obj["fields"] = active_defs->at(rname);
                 try {
-                    f.sub_spec = std::make_shared<FrameSpec>(
-                        parse_frame_spec_impl(sub_obj, depth + 1, false, active_defs, active_ref_stack));
+                    f.sub_spec = std::make_shared<FrameSpec>(parse_frame_spec_impl(
+                        sub_obj, depth + 1, false, active_defs, active_ref_stack, total_fields_count));
                 } catch (...) {
                     active_ref_stack->erase(rname);
                     throw;
@@ -779,7 +937,7 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             sub_obj["max_frame_size"] = spec.max_frame_size;
             sub_obj["fields"] = fj.at("fields");
             f.sub_spec = std::make_shared<FrameSpec>(
-                parse_frame_spec_impl(sub_obj, depth + 1, false, active_defs, active_ref_stack));
+                parse_frame_spec_impl(sub_obj, depth + 1, false, active_defs, active_ref_stack, total_fields_count));
         } else if (type == "ref") {
             check_allowed_keys(fj, {"name", "type", "description", "ref", "length_field"}, fctx);
             f.kind = FieldKind::Struct;
@@ -798,8 +956,8 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
             sub_obj["max_frame_size"] = spec.max_frame_size;
             sub_obj["fields"] = active_defs->at(rname);
             try {
-                f.sub_spec = std::make_shared<FrameSpec>(
-                    parse_frame_spec_impl(sub_obj, depth + 1, false, active_defs, active_ref_stack));
+                f.sub_spec = std::make_shared<FrameSpec>(parse_frame_spec_impl(sub_obj, depth + 1, false, active_defs,
+                                                                               active_ref_stack, total_fields_count));
             } catch (...) {
                 active_ref_stack->erase(rname);
                 throw;
@@ -902,6 +1060,22 @@ FrameSpec parse_frame_spec_impl(const Json& j, int depth, bool allow_empty_field
                 }
             }
         }
+        if (f.kind == FieldKind::OffsetOf) {
+            if (!spec.find_field(f.offset_target).has_value()) {
+                throw std::runtime_error("offset_of target '" + f.offset_target + "' not found for field: " + f.name);
+            }
+            if (!f.offset_relative_to.empty() && !spec.find_field(f.offset_relative_to).has_value()) {
+                throw std::runtime_error("offset_of relative_to '" + f.offset_relative_to +
+                                         "' not found for field: " + f.name);
+            }
+        }
+        if (f.kind == FieldKind::Align && f.alignment == 0) {
+            throw std::runtime_error("align field '" + f.name + "' must have alignment >= 1");
+        }
+        if ((f.kind == FieldKind::LengthOf || f.kind == FieldKind::CountOf || f.kind == FieldKind::OffsetOf) &&
+            (f.length_bias < -1048576 || f.length_bias > 1048576)) {
+            throw std::runtime_error("bias out of range [-1048576, 1048576] on field: " + f.name);
+        }
         if (f.kind == FieldKind::Checksum) {
             if (i == 0 && f.range_from.empty() && f.range_to.empty()) {
                 throw std::runtime_error("checksum field at index 0 requires explicit 'from' and 'to': " + f.name);
@@ -968,7 +1142,8 @@ std::optional<LengthSourceRef> FrameSpec::find_length_source(std::string_view na
 }
 
 FrameSpec FrameSpec::from_json(const Json& j) {
-    auto spec = parse_frame_spec_impl(j, 0, false, nullptr, nullptr);
+    size_t total_fields_count = 0;
+    auto spec = parse_frame_spec_impl(j, 0, false, nullptr, nullptr, total_fields_count);
     const size_t min_sz = min_encoded_size(spec);
     if (min_sz > spec.max_frame_size) {
         throw std::runtime_error("FrameSpec '" + spec.name + "' minimum encoded size (" + std::to_string(min_sz) +
@@ -1023,6 +1198,15 @@ size_t min_encoded_size(const FrameSpec& spec) noexcept {
             fmin = sat_add(f.min_len, 1);
             break;
         case FieldKind::Bytes:
+            fmin = f.min_len;
+            break;
+        case FieldKind::Align:
+            fmin = 0;
+            break;
+        case FieldKind::OffsetOf:
+            fmin = f.width;
+            break;
+        case FieldKind::JsonBlock:
             fmin = f.min_len;
             break;
         case FieldKind::TlvList: {
@@ -1089,6 +1273,7 @@ bool is_self_delimited_field(const FieldSpec& f) noexcept {
     switch (f.kind) {
     case FieldKind::CString:
     case FieldKind::VarInt:
+    case FieldKind::Align:
         return true;
     case FieldKind::Repeat:
         return !f.count_field.empty();
@@ -1096,6 +1281,19 @@ bool is_self_delimited_field(const FieldSpec& f) noexcept {
         return f.sub_spec && is_prefix_self_delimited_spec(*f.sub_spec);
     case FieldKind::LengthOf:
         return true; // varint length_of is self-delimited
+    case FieldKind::Switch:
+        if (f.switch_cases.empty()) {
+            return false;
+        }
+        for (const auto& sc : f.switch_cases) {
+            if (sc.branch_spec && !is_prefix_self_delimited_spec(*sc.branch_spec)) {
+                return false;
+            }
+        }
+        if (f.switch_default && !is_prefix_self_delimited_spec(*f.switch_default)) {
+            return false;
+        }
+        return true;
     default:
         return false;
     }
@@ -1201,11 +1399,25 @@ std::shared_ptr<const CompiledSpec> CompiledSpec::compile(FrameSpec spec_in) {
             }
         } else if (f.kind == FieldKind::LengthOf || f.kind == FieldKind::CountOf) {
             plan->pass2_fields.push_back(i);
+        } else if (f.kind == FieldKind::OffsetOf) {
+            if (auto tidx = spec.find_field(f.offset_target)) {
+                cf.offset_target_idx = static_cast<int>(*tidx);
+            }
+            if (!f.offset_relative_to.empty()) {
+                if (auto bidx = spec.find_field(f.offset_relative_to)) {
+                    cf.offset_base_idx = static_cast<int>(*bidx);
+                }
+            }
+            plan->pass2_fields.push_back(i);
+        } else if (f.kind == FieldKind::Align) {
+            if (plan->has_varint_length_of) {
+                throw std::runtime_error("align field '" + f.name + "' cannot follow a varint length_of");
+            }
         } else if (f.kind == FieldKind::Checksum) {
             plan->pass3_checksum_fields.push_back(i);
         } else if (f.kind == FieldKind::UInt || f.kind == FieldKind::Bytes || f.kind == FieldKind::CString ||
                    f.kind == FieldKind::VarInt || f.kind == FieldKind::TlvList || f.kind == FieldKind::ChunkList ||
-                   f.kind == FieldKind::Switch || f.kind == FieldKind::Repeat) {
+                   f.kind == FieldKind::Switch || f.kind == FieldKind::Repeat || f.kind == FieldKind::JsonBlock) {
             plan->mutable_fields.push_back(i);
         } else if (f.kind == FieldKind::Struct) {
             if (cf.sub_plan && !cf.sub_plan->mutable_fields.empty()) {
@@ -1214,6 +1426,22 @@ std::shared_ptr<const CompiledSpec> CompiledSpec::compile(FrameSpec spec_in) {
         }
 
         // Checksum field range
+        if (f.kind == FieldKind::OffsetOf) {
+            if (!spec.find_field(f.offset_target).has_value()) {
+                throw std::runtime_error("offset_of target '" + f.offset_target + "' not found for field: " + f.name);
+            }
+            if (!f.offset_relative_to.empty() && !spec.find_field(f.offset_relative_to).has_value()) {
+                throw std::runtime_error("offset_of relative_to '" + f.offset_relative_to +
+                                         "' not found for field: " + f.name);
+            }
+        }
+        if (f.kind == FieldKind::Align && f.alignment == 0) {
+            throw std::runtime_error("align field '" + f.name + "' must have alignment >= 1");
+        }
+        if ((f.kind == FieldKind::LengthOf || f.kind == FieldKind::CountOf || f.kind == FieldKind::OffsetOf) &&
+            (f.length_bias < -1048576 || f.length_bias > 1048576)) {
+            throw std::runtime_error("bias out of range [-1048576, 1048576] on field: " + f.name);
+        }
         if (f.kind == FieldKind::Checksum) {
             size_t start_idx = 0;
             if (!f.range_from.empty()) {
@@ -1275,7 +1503,204 @@ std::shared_ptr<const CompiledSpec> CompiledSpec::compile(FrameSpec spec_in) {
         }
     }
 
+    // Mark fields safe for zero-allocation in-place mutation (length-preserving, non-discriminator, non-constraint).
+    std::vector<uint8_t> is_constraint_field(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& cf = plan->fields[i];
+        if (cf.length_source_field >= 0 && static_cast<size_t>(cf.length_source_field) < n) {
+            is_constraint_field[static_cast<size_t>(cf.length_source_field)] = 1;
+        }
+        if (cf.count_source_field >= 0 && static_cast<size_t>(cf.count_source_field) < n) {
+            is_constraint_field[static_cast<size_t>(cf.count_source_field)] = 1;
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const auto& f = spec.fields[i];
+        auto& cf = plan->fields[i];
+        const bool is_disc = (plan->is_discriminator_field[i] != 0);
+        const bool is_constrained = (is_constraint_field[i] != 0);
+        if (f.kind == FieldKind::UInt && !is_disc && !is_constrained) {
+            cf.is_inplace_safe = true;
+            plan->has_inplace_safe = true;
+        } else if (f.kind == FieldKind::BitField && !is_disc && !is_constrained && !cf.mutable_bit_parts.empty()) {
+            cf.is_inplace_safe = true;
+            plan->has_inplace_safe = true;
+        } else if (f.kind == FieldKind::Bytes || f.kind == FieldKind::CString) {
+            cf.is_inplace_safe = true;
+            plan->has_inplace_safe = true;
+        } else if (f.kind == FieldKind::Struct && cf.sub_plan && cf.sub_plan->has_inplace_safe) {
+            plan->has_inplace_safe = true;
+        } else if (f.kind == FieldKind::Repeat && cf.sub_plan && cf.sub_plan->has_inplace_safe) {
+            plan->has_inplace_safe = true;
+        } else if (f.kind == FieldKind::TlvList || f.kind == FieldKind::ChunkList) {
+            plan->has_inplace_safe = true;
+        } else if (f.kind == FieldKind::Switch) {
+            for (const auto& scp : cf.switch_case_plans) {
+                if (scp && scp->has_inplace_safe) {
+                    plan->has_inplace_safe = true;
+                    break;
+                }
+            }
+            if (!plan->has_inplace_safe && cf.switch_default_plan && cf.switch_default_plan->has_inplace_safe) {
+                plan->has_inplace_safe = true;
+            }
+        }
+    }
+
+    // Precompute checksum cover masks (bit k set when pass3_checksum_fields[k] covers field i).
+    for (size_t k = 0; k < plan->pass3_checksum_fields.size() && k < 64; ++k) {
+        const size_t cidx = plan->pass3_checksum_fields[k];
+        const auto& ccf = plan->fields[cidx];
+        if (ccf.checksum_start_idx < 0 || ccf.checksum_end_idx < 0) {
+            continue;
+        }
+        const size_t s = static_cast<size_t>(ccf.checksum_start_idx);
+        const size_t e = static_cast<size_t>(ccf.checksum_end_idx);
+        for (size_t i = s; i <= e && i < n; ++i) {
+            plan->fields[i].checksum_cover_mask |= (uint64_t{1} << k);
+        }
+    }
+
+    // Assign dense global_field_id values across this plan and nested sub-plans (for OH-CRA attribution).
+    auto assign_ids = [](auto&& self, CompiledSpec& cur, std::vector<std::string>& names,
+                         const std::string& prefix) -> void {
+        for (size_t i = 0; i < cur.spec.fields.size(); ++i) {
+            auto& f = cur.spec.fields[i];
+            auto& cf = cur.fields[i];
+            const std::string full = prefix.empty() ? f.name : (prefix + "." + f.name);
+            if (names.size() < 65000U) {
+                cf.global_field_id = static_cast<uint16_t>(names.size());
+                names.push_back(full);
+            } else {
+                cf.global_field_id = 0;
+            }
+            if (cf.sub_plan) {
+                self(self, const_cast<CompiledSpec&>(*cf.sub_plan), names, full);
+            }
+            for (auto& scp : cf.switch_case_plans) {
+                if (scp) {
+                    self(self, const_cast<CompiledSpec&>(*scp), names, full);
+                }
+            }
+            if (cf.switch_default_plan) {
+                self(self, const_cast<CompiledSpec&>(*cf.switch_default_plan), names, full);
+            }
+        }
+    };
+    // Compile session mode frame plans and cross-frame bindings when mode == Session.
+    if (spec.mode == FrameMode::Session) {
+        std::unordered_map<std::string, size_t> frame_idx_by_name;
+        for (size_t k = 0; k < spec.session_frames.size(); ++k) {
+            frame_idx_by_name[spec.session_frames[k].first] = k;
+            plan->session_frame_plans.push_back(CompiledSpec::compile(*spec.session_frames[k].second));
+        }
+        for (const auto& nm : spec.session_initial) {
+            auto it = frame_idx_by_name.find(nm);
+            if (it == frame_idx_by_name.end()) {
+                throw std::runtime_error("session sequence initial references unknown frame: " + nm);
+            }
+            plan->session_initial_indices.push_back(it->second);
+        }
+        for (const auto& b : spec.session_bindings) {
+            auto it_to = frame_idx_by_name.find(b.to_frame);
+            auto it_fr = frame_idx_by_name.find(b.from_frame);
+            if (it_to == frame_idx_by_name.end() || it_fr == frame_idx_by_name.end()) {
+                throw std::runtime_error("session binding references unknown frame");
+            }
+            auto f_to = spec.session_frames[it_to->second].second->find_field(b.to_field);
+            auto f_fr = spec.session_frames[it_fr->second].second->find_field(b.from_field);
+            if (!f_to || !f_fr) {
+                throw std::runtime_error("session binding references unknown field");
+            }
+            plan->session_compiled_bindings.push_back({it_to->second, *f_to, it_fr->second, *f_fr});
+        }
+    }
+
+    plan->global_field_names.clear();
+    assign_ids(assign_ids, *plan, plan->global_field_names, "");
+
     return plan;
+}
+
+std::string resolve_builtin_spec_path(std::string_view name_or_path) {
+    namespace fs = std::filesystem;
+    if (name_or_path.empty()) {
+        return "";
+    }
+    std::error_code ec;
+    const fs::path direct(name_or_path);
+    if (fs::exists(direct, ec) && fs::is_regular_file(direct, ec)) {
+        return std::string(name_or_path);
+    }
+    auto norm = [](std::string_view s) {
+        std::string r(s);
+        for (char& c : r) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (c == '-') {
+                c = '_';
+            }
+        }
+        return r;
+    };
+    const std::string target = norm(name_or_path);
+
+    std::vector<fs::path> spec_roots;
+    if (const char* env_dir = std::getenv("MUTFORGE_SPECS_DIR"); env_dir && *env_dir) {
+        spec_roots.emplace_back(env_dir);
+    }
+    {
+        fs::path exe_dir;
+#ifdef __APPLE__
+        char buf[4096];
+        uint32_t sz = sizeof(buf);
+        if (_NSGetExecutablePath(buf, &sz) == 0) {
+            exe_dir = fs::path(buf).parent_path();
+        }
+#else
+        char buf[4096];
+        const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (n > 0) {
+            buf[n] = '\0';
+            exe_dir = fs::path(buf).parent_path();
+        }
+#endif
+        if (!exe_dir.empty()) {
+            spec_roots.push_back((exe_dir / ".." / "share" / "mutforge" / "specs").lexically_normal());
+            spec_roots.push_back((exe_dir / "specs").lexically_normal());
+        }
+    }
+    spec_roots.emplace_back("/usr/local/share/mutforge/specs");
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        spec_roots.push_back(fs::path(home) / ".local" / "share" / "mutforge" / "specs");
+    }
+#ifdef MUTFORGE_SOURCE_DIR
+    spec_roots.push_back(fs::path(MUTFORGE_SOURCE_DIR) / "specs");
+#endif
+
+    constexpr std::string_view kSuffix = ".spec.json";
+    for (const auto& root : spec_roots) {
+        std::error_code dec;
+        if (!fs::exists(root, dec) || !fs::is_directory(root, dec)) {
+            continue;
+        }
+        for (const auto& entry : fs::recursive_directory_iterator(root, dec)) {
+            if (!entry.is_regular_file()) {
+                continue;
+            }
+            const std::string fname = entry.path().filename().string();
+            if (fname.size() <= kSuffix.size() ||
+                fname.compare(fname.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) {
+                continue;
+            }
+            const std::string short_name = fname.substr(0, fname.size() - kSuffix.size());
+            const fs::path rel = fs::relative(entry.path().parent_path(), root, dec);
+            const std::string cat = rel.empty() || rel == "." ? "general" : rel.generic_string();
+            if (norm(short_name) == target || norm(cat + "/" + short_name) == target) {
+                return entry.path().string();
+            }
+        }
+    }
+    return std::string(name_or_path);
 }
 
 } // namespace internal

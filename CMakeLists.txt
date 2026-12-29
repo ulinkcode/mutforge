@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(mutforge VERSION 0.6.0 LANGUAGES C CXX)
+project(mutforge VERSION 0.7.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,9 +10,11 @@ option(MUTFORGE_BUILD_TESTS "Build MutForge unit tests" ON)
 option(MUTFORGE_BUILD_DEMO_FUZZERS "Build LibFuzzer demo & self-fuzz targets (requires Clang)" ON)
 option(MUTFORGE_BUILD_BENCHMARKS "Build dependency-free microbenchmarks" OFF)
 option(MUTFORGE_ENABLE_SANITIZERS "Build core & tests with ASan+UBSan" OFF)
+option(MUTFORGE_EMBED_SOURCE_DIR "Embed source tree path into CLI binary for dev builds" ON)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+find_package(Threads REQUIRED)
 
 # Shared structure-aware engine compiled once (PIC) and reused by core, LibFuzzer runtime, and AFL++ bridge.
 add_library(mutforge_engine STATIC
@@ -21,6 +23,7 @@ add_library(mutforge_engine STATIC
     src/frame_spec_parse.cpp
     src/frame_wire.cpp
     src/frame_validate.cpp
+    src/frame_v3.cpp
     src/mutator.cpp
 )
 add_library(mutforge::engine ALIAS mutforge_engine)
@@ -33,11 +36,14 @@ target_include_directories(mutforge_engine PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-target_compile_options(mutforge_engine PRIVATE -Wall -Wextra -Wpedantic $<$<NOT:$<CONFIG:Debug>>:-O2>)
+target_compile_options(mutforge_engine PRIVATE -Wall -Wextra -Wpedantic)
+if(MUTFORGE_EMBED_SOURCE_DIR)
+    target_compile_definitions(mutforge_engine PRIVATE MUTFORGE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+endif()
 
 if(MUTFORGE_ENABLE_SANITIZERS)
-    target_compile_options(mutforge_engine PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(mutforge_engine PUBLIC -fsanitize=address,undefined)
+    target_compile_options(mutforge_engine PUBLIC $<BUILD_INTERFACE:-fsanitize=address,undefined -fno-omit-frame-pointer>)
+    target_link_options(mutforge_engine PUBLIC $<BUILD_INTERFACE:-fsanitize=address,undefined>)
 endif()
 
 add_library(mutforge_core STATIC
@@ -45,9 +51,15 @@ add_library(mutforge_core STATIC
     src/cov_frontier.cpp
     src/crash_prover.cpp
     src/proto_extract.cpp
+    src/pcap_reader.cpp
+    src/sample_infer.cpp
+    src/evolve.cpp
 )
 add_library(mutforge::core ALIAS mutforge_core)
-set_target_properties(mutforge_core PROPERTIES EXPORT_NAME core)
+set_target_properties(mutforge_core PROPERTIES
+    EXPORT_NAME core
+    POSITION_INDEPENDENT_CODE ON
+)
 target_link_libraries(mutforge_core PUBLIC mutforge_engine)
 target_compile_options(mutforge_core PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -58,6 +70,9 @@ add_executable(mutforge
     src/cli/cmd_dict.cpp
     src/cli/cmd_init.cpp
     src/cli/cmd_spec.cpp
+    src/cli/cmd_spec_group.cpp
+    src/cli/cmd_setup.cpp
+    src/cli/cmd_mutate.cpp
     src/cli/campaign_manifest.cpp
     src/cli/campaign_runner.cpp
     src/cli/cmd_fuzz_bench.cpp
@@ -66,6 +81,9 @@ add_executable(mutforge
 target_link_libraries(mutforge PRIVATE mutforge_core)
 target_compile_options(mutforge PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(mutforge PRIVATE MUTFORGE_VERSION="${PROJECT_VERSION}")
+if(MUTFORGE_EMBED_SOURCE_DIR)
+    target_compile_definitions(mutforge PRIVATE MUTFORGE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+endif()
 
 if(MUTFORGE_BUILD_BENCHMARKS)
     add_executable(mutforge_mutator_microbench benchmarks/mutator_microbench.cpp)
@@ -79,9 +97,12 @@ add_library(mutforge_fuzzer_rt STATIC
     src/fuzzer_bridge.cpp
 )
 add_library(mutforge::fuzzer_rt ALIAS mutforge_fuzzer_rt)
-set_target_properties(mutforge_fuzzer_rt PROPERTIES EXPORT_NAME fuzzer_rt)
+set_target_properties(mutforge_fuzzer_rt PROPERTIES
+    EXPORT_NAME fuzzer_rt
+    POSITION_INDEPENDENT_CODE ON
+)
 target_link_libraries(mutforge_fuzzer_rt PUBLIC mutforge_engine)
-target_compile_options(mutforge_fuzzer_rt PRIVATE -Wall -Wextra -Wpedantic $<$<NOT:$<CONFIG:Debug>>:-O2>)
+target_compile_options(mutforge_fuzzer_rt PRIVATE -Wall -Wextra -Wpedantic)
 if(APPLE)
     target_link_options(mutforge_fuzzer_rt INTERFACE -Wl,-u,_LLVMFuzzerCustomMutator -Wl,-u,_LLVMFuzzerCustomCrossOver)
 else()
@@ -93,7 +114,7 @@ add_library(mutforge_afl SHARED
     src/afl_bridge.cpp
 )
 target_link_libraries(mutforge_afl PRIVATE mutforge_engine)
-target_compile_options(mutforge_afl PRIVATE -Wall -Wextra -Wpedantic $<$<NOT:$<CONFIG:Debug>>:-O2>)
+target_compile_options(mutforge_afl PRIVATE -Wall -Wextra -Wpedantic)
 
 if(MUTFORGE_BUILD_DEMO_FUZZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set(DEMO_FUZZ_FLAGS -fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping -g -O1)
@@ -129,7 +150,10 @@ if(MUTFORGE_BUILD_DEMO_FUZZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         src/frame_spec_parse.cpp
         src/frame_wire.cpp
         src/frame_validate.cpp
+        src/frame_v3.cpp
         src/mutator.cpp
+        src/pcap_reader.cpp
+        src/sample_infer.cpp
     )
     target_include_directories(fuzz_mutforge_parsers PRIVATE include)
     target_compile_options(fuzz_mutforge_parsers PRIVATE -Wall -Wextra -Wpedantic -fsanitize=fuzzer,address,undefined -g -O1)
@@ -138,9 +162,9 @@ endif()
 
 if(MUTFORGE_BUILD_TESTS)
     enable_testing()
-    foreach(t test_json test_frame_spec test_mutator test_cov_frontier test_crash_prover test_proto_extract)
+    foreach(t test_json test_frame_spec test_mutator test_cov_frontier test_crash_prover test_proto_extract test_infer_pcap test_inplace_scheduler test_v3_specs)
         add_executable(${t} tests/${t}.cpp)
-        target_link_libraries(${t} PRIVATE mutforge_core)
+        target_link_libraries(${t} PRIVATE mutforge_core Threads::Threads)
         target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
         target_compile_definitions(${t} PRIVATE MUTFORGE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
         add_test(NAME ${t} COMMAND ${t})
@@ -164,12 +188,11 @@ install(TARGETS mutforge mutforge_engine mutforge_core mutforge_fuzzer_rt mutfor
 )
 install(DIRECTORY include/mutforge DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES
-    mcp/mutforge_mcp.py
     docs/framespec.schema.json
     docs/framespec.md
     DESTINATION ${CMAKE_INSTALL_DATADIR}/mutforge
 )
-install(DIRECTORY examples DESTINATION ${CMAKE_INSTALL_DATADIR}/mutforge)
+install(DIRECTORY specs DESTINATION ${CMAKE_INSTALL_DATADIR}/mutforge)
 install(EXPORT mutforgeTargets
     FILE mutforgeTargets.cmake
     NAMESPACE mutforge::
@@ -183,7 +206,7 @@ configure_package_config_file(
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/mutforgeConfigVersion.cmake
     VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMinorVersion
+    COMPATIBILITY SameMajorVersion
 )
 install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/mutforgeConfig.cmake

@@ -47,6 +47,33 @@ enum class FieldKind {
     CountOf,
     Repeat,
     Struct,
+    Align,
+    OffsetOf,
+    JsonBlock,
+};
+
+enum class TransformKind {
+    None,
+    Zlib,
+};
+
+enum class FrameMode {
+    Frame,
+    Session,
+};
+
+enum class SessionFraming {
+    Raw,
+    U16Be,
+    U32Be,
+    U32Le,
+};
+
+struct SessionBinding {
+    std::string to_frame;
+    std::string to_field;
+    std::string from_frame;
+    std::string from_field;
 };
 
 enum class ChunkLayout {
@@ -145,6 +172,14 @@ struct FieldSpec {
     std::string count_field; // optional: earlier scalar field giving item count for Repeat
     std::shared_ptr<FrameSpec> sub_spec;
     std::string ref_name; // diagnostic name if expanded from $defs ref
+
+    // FrameSpec v3 extensions
+    size_t alignment = 1;                          // Align: power of 2 in [2..4096]
+    uint8_t align_fill = 0;                        // Align: pad byte value
+    std::string offset_target;                     // OffsetOf: target field name
+    std::string offset_relative_to;                // OffsetOf: optional base field name (empty -> offset 0)
+    Json json_template;                            // JsonBlock: starter valid JSON object/array
+    TransformKind transform = TransformKind::None; // optional wrapper (e.g. zlib) on Bytes / ChunkList values
 };
 
 struct LengthSourceRef {
@@ -156,6 +191,15 @@ struct FrameSpec {
     std::string name;
     size_t max_frame_size = 4096;
     std::vector<FieldSpec> fields;
+
+    // FrameSpec v3 lightweight stateful session mode
+    FrameMode mode = FrameMode::Frame;
+    SessionFraming session_framing = SessionFraming::Raw;
+    std::vector<std::pair<std::string, std::shared_ptr<FrameSpec>>> session_frames;
+    size_t session_min_frames = 1;
+    size_t session_max_frames = 8;
+    std::vector<std::string> session_initial;
+    std::vector<SessionBinding> session_bindings;
 
     [[nodiscard]] static FrameSpec from_json(const Json& j);
     [[nodiscard]] static FrameSpec load_file(const std::string& path);
@@ -178,10 +222,12 @@ struct FieldValue {
     std::vector<std::vector<FieldValue>> repeat_values; // used by Repeat
     std::vector<FieldValue> struct_values;              // used by Struct
     bool preserve_raw_override = false;
+    bool raw_transform_passthrough = false; // opaque Huffman zlib bytes preserved when unmutated
 };
 
 struct FrameInstance {
     std::vector<FieldValue> values;
+    std::vector<std::pair<size_t, std::vector<FieldValue>>> session_messages; // used when mode == Session
 };
 
 struct SerializeResult {

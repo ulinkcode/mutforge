@@ -2,6 +2,8 @@
 
 #include <mutforge/json.hpp>
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 

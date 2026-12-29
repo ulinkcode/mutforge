@@ -1,4 +1,5 @@
 #include "frame_internal.hpp"
+#include "frame_v3.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -55,6 +56,12 @@ std::string_view field_kind_name(FieldKind k) noexcept {
         return "repeat";
     case FieldKind::Struct:
         return "struct";
+    case FieldKind::Align:
+        return "align";
+    case FieldKind::OffsetOf:
+        return "offset_of";
+    case FieldKind::JsonBlock:
+        return "json_block";
     }
     return "unknown";
 }
@@ -162,7 +169,24 @@ bool check_values_constraints(const CompiledSpec& plan, std::span<const FieldVal
         case FieldKind::LengthOf:
         case FieldKind::CountOf:
         case FieldKind::Checksum:
+        case FieldKind::Align:
+        case FieldKind::OffsetOf:
             break;
+        case FieldKind::JsonBlock: {
+            if (val.bytes_val.size() < f.min_len || val.bytes_val.size() > f.max_len) {
+                reason = "json_block '" + f.name + "' length " + std::to_string(val.bytes_val.size()) + " outside [" +
+                         std::to_string(f.min_len) + ", " + std::to_string(f.max_len) + "]";
+                return false;
+            }
+            try {
+                (void)Json::parse(
+                    std::string_view(reinterpret_cast<const char*>(val.bytes_val.data()), val.bytes_val.size()));
+            } catch (const std::exception& e) {
+                reason = "json_block '" + f.name + "' invalid JSON: " + e.what();
+                return false;
+            }
+            break;
+        }
         case FieldKind::TlvList:
         case FieldKind::ChunkList:
             if (val.tlv_val.size() < f.min_items || val.tlv_val.size() > f.max_items) {
@@ -345,6 +369,17 @@ std::vector<InspectedField> build_inspected_fields(const CompiledSpec& plan, std
         case FieldKind::Bytes:
             info.summary = std::to_string(val.bytes_val.size()) + " bytes";
             break;
+        case FieldKind::Align:
+            info.summary = "align(" + std::to_string(f.alignment) + ")";
+            break;
+        case FieldKind::OffsetOf: {
+            const uint64_t rep_v = (in_rep && rep_sz == f.width) ? read_uint(rep_span, 0, f.width, f.endian) : 0;
+            info.summary = "offset wire=" + std::to_string(val.uint_val) + ", expected=" + std::to_string(rep_v);
+            break;
+        }
+        case FieldKind::JsonBlock:
+            info.summary = "json (" + std::to_string(wire_sz) + "B)";
+            break;
         case FieldKind::TlvList:
         case FieldKind::ChunkList:
             info.summary = std::to_string(val.tlv_val.size()) + " item(s)";
@@ -486,6 +521,77 @@ bool validate_sample_strict(const FrameSpec& spec, std::span<const uint8_t> inpu
                     std::to_string(spec.max_frame_size) + " bytes)");
     }
 
+    if (spec.mode == FrameMode::Session) {
+        auto plan = CompiledSpec::compile(spec);
+        size_t pos = 0;
+        size_t frames = 0;
+        auto read_flen = [&](size_t& out_len) -> bool {
+            if (spec.session_framing == SessionFraming::U16Be) {
+                if (pos + 2 > input.size()) {
+                    return false;
+                }
+                out_len = static_cast<size_t>(read_uint(input, pos, 2, Endian::Big));
+                pos += 2;
+                return pos + out_len <= input.size();
+            }
+            if (spec.session_framing == SessionFraming::U32Be) {
+                if (pos + 4 > input.size()) {
+                    return false;
+                }
+                out_len = static_cast<size_t>(read_uint(input, pos, 4, Endian::Big));
+                pos += 4;
+                return pos + out_len <= input.size();
+            }
+            if (spec.session_framing == SessionFraming::U32Le) {
+                if (pos + 4 > input.size()) {
+                    return false;
+                }
+                out_len = static_cast<size_t>(read_uint(input, pos, 4, Endian::Little));
+                pos += 4;
+                return pos + out_len <= input.size();
+            }
+            out_len = input.size() - pos;
+            return true;
+        };
+        while (pos < input.size()) {
+            size_t flen = 0;
+            if (!read_flen(flen)) {
+                return fail("session frame length header truncated or out of bounds");
+            }
+            bool matched = false;
+            std::string last_err;
+            for (const auto& fp : plan->session_frame_plans) {
+                if (spec.session_framing != SessionFraming::Raw) {
+                    if (validate_sample_strict(fp->spec, input.subspan(pos, flen), &last_err)) {
+                        pos += flen;
+                        matched = true;
+                        break;
+                    }
+                } else {
+                    std::vector<FieldValue> tmp;
+                    size_t used = 0;
+                    if (internal::parse_values_prefix_compiled(*fp, input.subspan(pos), tmp, used) && used > 0) {
+                        pos += used;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) {
+                return fail("session frame #" + std::to_string(frames) + " did not match any declared frame" +
+                            (last_err.empty() ? "" : (": " + last_err)));
+            }
+            ++frames;
+            if (frames > spec.session_max_frames) {
+                return fail("session frame count exceeds max_frames");
+            }
+        }
+        if (frames < spec.session_min_frames) {
+            return fail("session frame count below min_frames");
+        }
+        return true;
+    }
+
     auto plan = CompiledSpec::compile(spec);
     std::vector<FieldValue> parsed;
     if (!internal::parse_values_compiled(*plan, input, parsed)) {
@@ -527,6 +633,10 @@ FrameInspectReport inspect_frame(const FrameSpec& spec, std::span<const uint8_t>
     FrameInspectReport rep;
     rep.spec_name = spec.name;
     rep.input_bytes = input.size();
+
+    if (spec.mode == FrameMode::Session) {
+        throw std::runtime_error("inspect_frame() does not support experimental mode 'session'; use StructureMutator");
+    }
 
     auto plan = CompiledSpec::compile(spec);
     std::vector<FieldValue> parsed;

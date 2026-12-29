@@ -2,6 +2,7 @@
 
 #include <mutforge/json.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -29,6 +30,7 @@ struct FrontierBranch {
     std::string snippet;    // source context lines around line_start
     std::string blocker_hint;
     std::vector<std::string> extracted_literals;
+    std::vector<uint64_t> extracted_numbers;
 };
 
 struct FrontierOptions {

@@ -1,10 +1,15 @@
 #pragma once
 
+#include <concepts>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -24,9 +29,12 @@ class Json {
     Json() noexcept : data_(nullptr) {}
     Json(std::nullptr_t) noexcept : data_(nullptr) {}
     Json(bool v) noexcept : data_(v) {}
-    Json(int v) noexcept : data_(static_cast<int64_t>(v)) {}
-    Json(int64_t v) noexcept : data_(v) {}
-    Json(uint64_t v) noexcept : data_(v) {}
+    template <std::signed_integral T>
+    requires(!std::same_as<std::remove_cv_t<T>, bool>) Json(T v)
+    noexcept : data_(static_cast<int64_t>(v)) {}
+    template <std::unsigned_integral T>
+    requires(!std::same_as<std::remove_cv_t<T>, bool>) Json(T v)
+    noexcept : data_(static_cast<uint64_t>(v)) {}
     Json(double v) noexcept : data_(v) {}
     Json(const char* s) : data_(std::string(s)) {}
     Json(std::string s) noexcept : data_(std::move(s)) {}
