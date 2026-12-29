@@ -13,6 +13,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char** environ;
 #ifdef __linux__
 #include <sys/personality.h>
 #endif
@@ -71,7 +73,7 @@ struct ScopedChildSignalForwarder {
 };
 
 struct LaunchFailureMsg {
-    int stage = 0; // 1 = chdir, 2 = execvp
+    int stage = 0; // 1 = chdir, 2 = execvp, 3 = stdin open
     int err = 0;
 };
 
@@ -108,7 +110,7 @@ void append_capped(std::string& dst, const char* data, size_t n, size_t cap, boo
 ProcessResult run_process(const std::vector<std::string>& argv,
                           const std::vector<std::pair<std::string, std::string>>& env_overrides, int timeout_sec,
                           bool capture_stderr, bool disable_aslr, const OutputCallback& on_stdout,
-                          const std::string& working_directory) {
+                          const std::string& working_directory, const std::string& stdin_file_path) {
     if (argv.empty()) {
         throw std::runtime_error("run_process: empty argv");
     }
@@ -134,6 +136,49 @@ ProcessResult run_process(const std::vector<std::string>& argv,
         close(exec_pipe[1]);
         throw std::runtime_error("run_process: stderr pipe() failed");
     }
+
+    // Prepare argv and merged envp BEFORE fork() so child stays strictly async-signal-safe.
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto& arg : argv) {
+        cargv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    cargv.push_back(nullptr);
+
+    std::vector<std::string> env_storage;
+    std::vector<char*> cenvp;
+    if (!env_overrides.empty()) {
+        if (environ) {
+            for (char** ep = environ; *ep != nullptr; ++ep) {
+                std::string entry(*ep);
+                const size_t eq = entry.find('=');
+                const std::string_view key =
+                    (eq == std::string::npos) ? std::string_view(entry) : std::string_view(entry).substr(0, eq);
+                bool overridden = false;
+                for (const auto& [k, v] : env_overrides) {
+                    (void)v;
+                    if (k == key) {
+                        overridden = true;
+                        break;
+                    }
+                }
+                if (!overridden) {
+                    env_storage.push_back(std::move(entry));
+                }
+            }
+        }
+        for (const auto& [k, v] : env_overrides) {
+            env_storage.push_back(k + "=" + v);
+        }
+        cenvp.reserve(env_storage.size() + 1);
+        for (auto& e : env_storage) {
+            cenvp.push_back(e.data());
+        }
+        cenvp.push_back(nullptr);
+    }
+
+    const char* chdir_cstr = working_directory.empty() ? nullptr : working_directory.c_str();
+    const char* stdin_cstr = stdin_file_path.empty() ? nullptr : stdin_file_path.c_str();
 
     const pid_t pid = fork();
     if (pid < 0) {
@@ -163,16 +208,29 @@ ProcessResult run_process(const std::vector<std::string>& argv,
         }
         close(out_pipe[1]);
 
-        for (const auto& [k, v] : env_overrides) {
-            setenv(k.c_str(), v.c_str(), 1);
+        if (!cenvp.empty()) {
+            environ = cenvp.data();
         }
-        if (!working_directory.empty() && ::chdir(working_directory.c_str()) != 0) {
+        if (chdir_cstr != nullptr && ::chdir(chdir_cstr) != 0) {
             const LaunchFailureMsg msg{1, errno};
             if (write(exec_pipe[1], &msg, sizeof(msg)) < 0) {
                 // Best-effort errno propagation; child immediately exits with 127.
             }
             close(exec_pipe[1]);
             _exit(127);
+        }
+        if (stdin_cstr != nullptr) {
+            const int in_fd = ::open(stdin_cstr, O_RDONLY);
+            if (in_fd < 0) {
+                const LaunchFailureMsg msg{3, errno};
+                if (write(exec_pipe[1], &msg, sizeof(msg)) < 0) {
+                    // Best-effort errno propagation; child immediately exits with 127.
+                }
+                close(exec_pipe[1]);
+                _exit(127);
+            }
+            (void)dup2(in_fd, STDIN_FILENO);
+            close(in_fd);
         }
 #ifdef __linux__
         if (disable_aslr) {
@@ -184,13 +242,6 @@ ProcessResult run_process(const std::vector<std::string>& argv,
 #else
         (void)disable_aslr;
 #endif
-
-        std::vector<char*> cargv;
-        cargv.reserve(argv.size() + 1);
-        for (const auto& arg : argv) {
-            cargv.push_back(const_cast<char*>(arg.c_str()));
-        }
-        cargv.push_back(nullptr);
 
         execvp(cargv[0], cargv.data());
         const LaunchFailureMsg msg{2, errno};
@@ -215,7 +266,10 @@ ProcessResult run_process(const std::vector<std::string>& argv,
 
     ProcessResult result;
     LaunchFailureMsg fail_msg{};
-    const ssize_t er = read(exec_pipe[0], &fail_msg, sizeof(fail_msg));
+    ssize_t er = -1;
+    do {
+        er = read(exec_pipe[0], &fail_msg, sizeof(fail_msg));
+    } while (er < 0 && errno == EINTR);
     close(exec_pipe[0]);
     if (er == static_cast<ssize_t>(sizeof(fail_msg)) && fail_msg.err != 0) {
         result.launch_failed = true;
@@ -223,6 +277,9 @@ ProcessResult run_process(const std::vector<std::string>& argv,
         if (fail_msg.stage == 1) {
             result.launch_error =
                 "chdir('" + working_directory + "') failed: " + std::string(std::strerror(fail_msg.err));
+        } else if (fail_msg.stage == 3) {
+            result.launch_error =
+                "open stdin('" + stdin_file_path + "') failed: " + std::string(std::strerror(fail_msg.err));
         } else {
             result.launch_error = "execvp('" + argv[0] + "') failed: " + std::string(std::strerror(fail_msg.err));
         }
@@ -314,10 +371,37 @@ ProcessResult run_process(const std::vector<std::string>& argv,
     }
 
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
+    bool reaped = false;
+    bool killed_after_close = false;
+    while (!reaped) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            reaped = true;
             break;
         }
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (g_interrupted_sig != 0) {
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+        } else if (timeout_sec > 0 && !killed_after_close) {
+            const int64_t elapsed = monotonic_ms() - start_ms;
+            const int64_t limit_ms = static_cast<int64_t>(timeout_sec) * 1000;
+            if (elapsed >= limit_ms) {
+                result.timed_out = true;
+                killed_after_close = true;
+                kill(-pid, SIGKILL);
+                kill(pid, SIGKILL);
+            }
+        }
+        struct timespec req {
+            0, 10000000L
+        }; // 10 ms
+        nanosleep(&req, nullptr);
     }
 
     if (WIFEXITED(status)) {

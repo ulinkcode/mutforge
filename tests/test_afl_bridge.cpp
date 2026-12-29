@@ -89,17 +89,30 @@ MF_TEST(afl_bridge_dlopen_fuzz_havoc_handshake_and_post_process) {
     MF_EXPECT(havoc_ptr != nullptr);
     MF_EXPECT(havoc_len >= 14 && havoc_len <= 1024);
 
-    // Corrupt trailing CRC32 and verify fast afl_custom_post_process repairs it cleanly.
+    // Default afl_custom_post_process is pass-through (preserves intentional bad checksums & SpanTape speed).
     std::vector<uint8_t> corrupted = seed;
     corrupted[corrupted.size() - 1] ^= 0xFFU;
+    const uint8_t orig_last = corrupted.back();
     uint8_t* repaired_ptr = nullptr;
-    const size_t repaired_len = post_fn(state, corrupted.data(), corrupted.size(), &repaired_ptr);
+    size_t repaired_len = post_fn(state, corrupted.data(), corrupted.size(), &repaired_ptr);
+    MF_EXPECT(repaired_ptr != nullptr);
+    MF_EXPECT_EQ(repaired_len, corrupted.size());
+    MF_EXPECT_EQ(repaired_ptr[repaired_len - 1], orig_last);
+    deinit_fn(state);
+
+    // With MUTFORGE_AFL_POST_PROCESS=1, afl_custom_post_process repairs corrupted trailing CRC32.
+    setenv("MUTFORGE_AFL_POST_PROCESS", "1", 1);
+    state = init_fn(nullptr, 1337U);
+    MF_EXPECT(state != nullptr);
+    repaired_ptr = nullptr;
+    repaired_len = post_fn(state, corrupted.data(), corrupted.size(), &repaired_ptr);
     MF_EXPECT(repaired_ptr != nullptr);
     MF_EXPECT_EQ(repaired_len, corrupted.size());
     const uint32_t calc = crc32_ieee(std::span<const uint8_t>(repaired_ptr, repaired_len - 4));
     const uint64_t wire =
         read_uint(std::span<const uint8_t>(repaired_ptr, repaired_len), repaired_len - 4, 4, Endian::Big);
     MF_EXPECT_EQ(wire, static_cast<uint64_t>(calc));
+    unsetenv("MUTFORGE_AFL_POST_PROCESS");
 
     // Fail closed: invalid MUTFORGE_DICT must return nullptr.
     setenv("MUTFORGE_SPEC", spec_path.c_str(), 1);

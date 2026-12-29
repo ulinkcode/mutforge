@@ -1,4 +1,5 @@
 #include "frame_internal.hpp"
+#include "frame_v3.hpp"
 
 #include <algorithm>
 #include <array>
@@ -130,6 +131,9 @@ uint64_t pack_bit_parts(const FieldSpec& f, std::span<const uint64_t> vals) noex
 } // namespace
 
 uint64_t read_uint(std::span<const uint8_t> buf, size_t offset, size_t width, Endian endian) noexcept {
+    if (width == 0 || width > 8 || offset > buf.size() || width > buf.size() - offset) {
+        return 0;
+    }
     uint64_t val = 0;
     if (endian == Endian::Big) {
         for (size_t i = 0; i < width; ++i) {
@@ -144,6 +148,9 @@ uint64_t read_uint(std::span<const uint8_t> buf, size_t offset, size_t width, En
 }
 
 void write_uint(std::vector<uint8_t>& buf, size_t offset, uint64_t val, size_t width, Endian endian) {
+    if (width == 0 || width > 8 || offset > SIZE_MAX - width) {
+        return;
+    }
     if (offset + width > buf.size()) {
         buf.resize(offset + width, 0);
     }
@@ -346,6 +353,7 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
         }
         case FieldKind::UInt:
         case FieldKind::CountOf:
+        case FieldKind::OffsetOf:
         case FieldKind::Checksum: {
             if (f.width > input.size() - pos) {
                 return false;
@@ -429,6 +437,42 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             pos += f.width;
             break;
         }
+        case FieldKind::Align: {
+            if (f.alignment == 0) {
+                return false;
+            }
+            const size_t pad = (f.alignment - (pos % f.alignment)) % f.alignment;
+            if (pad > input.size() - pos) {
+                return false;
+            }
+            val.uint_val = pad;
+            pos += pad;
+            break;
+        }
+        case FieldKind::JsonBlock: {
+            size_t len = 0;
+            if (!f.length_field.empty()) {
+                if (!resolve_length_bound(plan, out, i, cf, input.size() - pos, len)) {
+                    return false;
+                }
+            } else {
+                if (cf.trailing_fixed_bytes > input.size() - pos) {
+                    return false;
+                }
+                len = input.size() - pos - cf.trailing_fixed_bytes;
+            }
+            if (len < f.min_len || len > f.max_len) {
+                return false;
+            }
+            try {
+                (void)Json::parse(std::string_view(reinterpret_cast<const char*>(input.data() + pos), len));
+            } catch (...) {
+                return false;
+            }
+            reuse_assign_bytes(val.bytes_val, input.data() + pos, len);
+            pos += len;
+            break;
+        }
         case FieldKind::Bytes: {
             size_t len = 0;
             if (!f.length_field.empty()) {
@@ -449,7 +493,18 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
             if (len < f.min_len || len > f.max_len) {
                 return false;
             }
-            reuse_assign_bytes(val.bytes_val, input.data() + pos, len);
+            val.raw_transform_passthrough = false;
+            if (f.transform == TransformKind::Zlib) {
+                std::vector<uint8_t> raw;
+                if (zlib_try_unwrap_stored(input.subspan(pos, len), raw)) {
+                    val.bytes_val = std::move(raw);
+                } else {
+                    reuse_assign_bytes(val.bytes_val, input.data() + pos, len);
+                    val.raw_transform_passthrough = true;
+                }
+            } else {
+                reuse_assign_bytes(val.bytes_val, input.data() + pos, len);
+            }
             pos += len;
             break;
         }
@@ -538,7 +593,16 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
                     return false;
                 }
                 const size_t vlen = static_cast<size_t>(vlen_u);
-                reuse_assign_bytes(item.value, input.data() + pos, vlen);
+                if (f.transform == TransformKind::Zlib) {
+                    std::vector<uint8_t> raw;
+                    if (zlib_try_unwrap_stored(input.subspan(pos, vlen), raw)) {
+                        item.value = std::move(raw);
+                    } else {
+                        reuse_assign_bytes(item.value, input.data() + pos, vlen);
+                    }
+                } else {
+                    reuse_assign_bytes(item.value, input.data() + pos, vlen);
+                }
                 pos += vlen + csum_w;
                 ++parsed_items;
                 if (parsed_items > f.max_items) {
@@ -558,34 +622,51 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
                                       unused_bias)) {
                 return false;
             }
-            size_t end = 0;
-            if (!f.length_field.empty()) {
-                size_t len = 0;
-                if (!resolve_length_bound(plan, out, i, cf, input.size() - pos, len)) {
-                    return false;
-                }
-                end = pos + len;
-            } else {
-                if (cf.trailing_fixed_bytes > input.size() - pos) {
-                    return false;
-                }
-                end = input.size() - cf.trailing_fixed_bytes;
-            }
             const auto [case_idx, branch_plan] = resolve_compiled_switch(f, cf, disc_val);
             val.switch_case_idx = case_idx;
             if (prev_switch_case != case_idx) {
                 val.switch_values.clear();
             }
-            if (!branch_plan) {
-                if (pos != end) {
+            if (!f.length_field.empty()) {
+                size_t len = 0;
+                if (!resolve_length_bound(plan, out, i, cf, input.size() - pos, len)) {
                     return false;
                 }
-                val.switch_values.clear();
+                const size_t end = pos + len;
+                if (!branch_plan) {
+                    if (pos != end) {
+                        return false;
+                    }
+                    val.switch_values.clear();
+                } else {
+                    if (!parse_values_compiled(*branch_plan, input.subspan(pos, end - pos), val.switch_values)) {
+                        return false;
+                    }
+                    pos = end;
+                }
+            } else if (cf.trailing_fixed_bytes == 0 && branch_plan &&
+                       internal::is_prefix_self_delimited_spec(branch_plan->spec)) {
+                size_t sub_used = 0;
+                if (!parse_values_prefix_compiled(*branch_plan, input.subspan(pos), val.switch_values, sub_used)) {
+                    return false;
+                }
+                pos += sub_used;
             } else {
-                if (!parse_values_compiled(*branch_plan, input.subspan(pos, end - pos), val.switch_values)) {
+                if (cf.trailing_fixed_bytes > input.size() - pos) {
                     return false;
                 }
-                pos = end;
+                const size_t end = input.size() - cf.trailing_fixed_bytes;
+                if (!branch_plan) {
+                    if (pos != end) {
+                        return false;
+                    }
+                    val.switch_values.clear();
+                } else {
+                    if (!parse_values_compiled(*branch_plan, input.subspan(pos, end - pos), val.switch_values)) {
+                        return false;
+                    }
+                    pos = end;
+                }
             }
             break;
         }
@@ -623,14 +704,27 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
                 if (target_cnt < f.min_items || target_cnt > f.max_items) {
                     return false;
                 }
+                // Prevent tiny wire inputs from amplifying into massive AST allocations via zero-byte items.
+                const size_t max_possible = input.size() + 64;
+                if (target_cnt > max_possible) {
+                    return false;
+                }
                 if (val.repeat_values.size() < target_cnt) {
                     val.repeat_values.resize(target_cnt);
                 }
+                size_t zero_byte_streak = 0;
                 for (size_t k = 0; k < target_cnt; ++k) {
                     size_t sub_used = 0;
                     if (!parse_values_prefix_compiled(*cf.sub_plan, input.subspan(pos), val.repeat_values[k],
                                                       sub_used)) {
                         return false;
+                    }
+                    if (sub_used == 0) {
+                        if (++zero_byte_streak > 64) {
+                            return false;
+                        }
+                    } else {
+                        zero_byte_streak = 0;
                     }
                     pos += sub_used;
                 }
@@ -711,6 +805,7 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
         }
         case FieldKind::UInt:
         case FieldKind::CountOf:
+        case FieldKind::OffsetOf:
         case FieldKind::Checksum: {
             append_uint(res.bytes, val.uint_val, f.width, f.endian);
             break;
@@ -759,6 +854,22 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
             break;
         }
         case FieldKind::Bytes: {
+            if (f.transform == TransformKind::Zlib && !val.raw_transform_passthrough) {
+                const auto z = zlib_wrap_stored(val.bytes_val);
+                append_bytes(res.bytes, z.data(), z.size());
+            } else {
+                append_bytes(res.bytes, val.bytes_val.data(), val.bytes_val.size());
+            }
+            break;
+        }
+        case FieldKind::Align: {
+            const size_t pad = (f.alignment - (res.bytes.size() % f.alignment)) % f.alignment;
+            if (pad > 0) {
+                res.bytes.insert(res.bytes.end(), pad, f.align_fill);
+            }
+            break;
+        }
+        case FieldKind::JsonBlock: {
             append_bytes(res.bytes, val.bytes_val.data(), val.bytes_val.size());
             break;
         }
@@ -776,17 +887,23 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
             for (const auto& item : val.tlv_val) {
                 const size_t chunk_start = res.bytes.size();
                 size_t tag_off = 0;
+                std::vector<uint8_t> zbuf;
+                std::span<const uint8_t> wire_val = item.value;
+                if (f.transform == TransformKind::Zlib && !looks_like_zlib_header(item.value)) {
+                    zbuf = zlib_wrap_stored(item.value);
+                    wire_val = zbuf;
+                }
                 if (len_first) {
-                    append_uint(res.bytes, item.value.size(), f.len_width, f.tlv_endian);
+                    append_uint(res.bytes, wire_val.size(), f.len_width, f.tlv_endian);
                     tag_off = res.bytes.size();
                     append_uint(res.bytes, item.tag, f.tag_width, f.tlv_endian);
                 } else {
                     tag_off = res.bytes.size();
                     append_uint(res.bytes, item.tag, f.tag_width, f.tlv_endian);
-                    append_uint(res.bytes, item.value.size(), f.len_width, f.tlv_endian);
+                    append_uint(res.bytes, wire_val.size(), f.len_width, f.tlv_endian);
                 }
                 const size_t val_off = res.bytes.size();
-                append_bytes(res.bytes, item.value.data(), item.value.size());
+                append_bytes(res.bytes, wire_val.data(), wire_val.size());
                 const size_t val_end = res.bytes.size();
                 if (f.chunk_has_checksum) {
                     uint64_t csum = 0;
@@ -807,7 +924,7 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
                             // Tlvc + TagAndValue: concatenate [tag || value] into reusable scratch (zero alloc).
                             ws.chunk_csum_scratch.clear();
                             append_bytes(ws.chunk_csum_scratch, res.bytes.data() + tag_off, f.tag_width);
-                            append_bytes(ws.chunk_csum_scratch, item.value.data(), item.value.size());
+                            append_bytes(ws.chunk_csum_scratch, wire_val.data(), wire_val.size());
                             csum = compute_checksum(f.chunk_checksum_kind, ws.chunk_csum_scratch);
                         }
                     }
@@ -896,28 +1013,78 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
                     if (pass == 0 && cf.count_target_field >= 0) {
                         const size_t tidx = static_cast<size_t>(cf.count_target_field);
                         if (tidx < values.size() && tidx < spec.fields.size()) {
-                            const int64_t computed =
-                                f.length_bias +
+                            const int64_t cnt =
                                 static_cast<int64_t>(count_field_items(values[tidx], spec.fields[tidx].kind));
+                            const int64_t computed = (f.length_bias > 0 && cnt > INT64_MAX - f.length_bias)
+                                                         ? INT64_MAX
+                                                         : (cnt + f.length_bias);
                             const uint64_t clamped =
                                 computed < 0 ? 0 : (static_cast<uint64_t>(computed) & width_mask(f.width));
                             write_uint(res.bytes, res.field_spans[i].first, clamped, f.width, f.endian);
                         }
                     }
+                } else if (f.kind == FieldKind::OffsetOf) {
+                    if (cf.offset_target_idx >= 0 &&
+                        static_cast<size_t>(cf.offset_target_idx) < res.field_spans.size()) {
+                        const uint64_t t_off =
+                            static_cast<uint64_t>(res.field_spans[static_cast<size_t>(cf.offset_target_idx)].first);
+                        uint64_t base_off = 0;
+                        if (cf.offset_base_idx >= 0 &&
+                            static_cast<size_t>(cf.offset_base_idx) < res.field_spans.size()) {
+                            base_off =
+                                static_cast<uint64_t>(res.field_spans[static_cast<size_t>(cf.offset_base_idx)].first);
+                        }
+                        uint64_t mag = 0;
+                        bool neg = false;
+                        if (t_off >= base_off) {
+                            mag = t_off - base_off;
+                        } else {
+                            mag = base_off - t_off;
+                            neg = true;
+                        }
+                        uint64_t result = 0;
+                        if (f.length_bias >= 0) {
+                            const uint64_t b = static_cast<uint64_t>(f.length_bias);
+                            if (neg) {
+                                result = (b > mag) ? (b - mag) : 0ULL;
+                            } else {
+                                result = (mag > UINT64_MAX - b) ? UINT64_MAX : (mag + b);
+                            }
+                        } else {
+                            const uint64_t b = (f.length_bias == INT64_MIN) ? (static_cast<uint64_t>(INT64_MAX) + 1ULL)
+                                                                            : static_cast<uint64_t>(-f.length_bias);
+                            if (neg) {
+                                result = 0ULL;
+                            } else {
+                                result = (mag > b) ? (mag - b) : 0ULL;
+                            }
+                        }
+                        write_uint(res.bytes, res.field_spans[i].first, result & width_mask(f.width), f.width,
+                                   f.endian);
+                    }
                 } else if (f.kind == FieldKind::LengthOf) {
-                    int64_t computed = f.length_bias;
+                    uint64_t total_len = 0;
                     if (f.targets.empty()) {
                         const size_t after = res.field_spans[i].first + res.field_spans[i].second;
-                        computed += static_cast<int64_t>(res.bytes.size() - after);
+                        total_len = static_cast<uint64_t>(res.bytes.size() - after);
                     } else {
                         for (size_t tidx : cf.length_targets) {
-                            computed += static_cast<int64_t>(res.field_spans[tidx].second);
+                            const uint64_t s = static_cast<uint64_t>(res.field_spans[tidx].second);
+                            total_len = (total_len > UINT64_MAX - s) ? UINT64_MAX : (total_len + s);
                         }
                     }
+                    uint64_t computed_u = 0;
+                    if (f.length_bias >= 0) {
+                        const uint64_t b = static_cast<uint64_t>(f.length_bias);
+                        computed_u = (total_len > UINT64_MAX - b) ? UINT64_MAX : (total_len + b);
+                    } else {
+                        const uint64_t b = (f.length_bias == INT64_MIN) ? (static_cast<uint64_t>(INT64_MAX) + 1ULL)
+                                                                        : static_cast<uint64_t>(-f.length_bias);
+                        computed_u = (total_len > b) ? (total_len - b) : 0ULL;
+                    }
                     if (f.varint_encoding != VarIntEncoding::Fixed) {
-                        const uint64_t uval = computed < 0 ? 0 : static_cast<uint64_t>(computed);
                         uint8_t encoded[10];
-                        const size_t new_w = encode_varint(uval, f.varint_encoding, encoded);
+                        const size_t new_w = encode_varint(computed_u, f.varint_encoding, encoded);
                         const auto [off, old_w] = res.field_spans[i];
                         if (new_w == old_w) {
                             std::memcpy(res.bytes.data() + off, encoded, new_w);
@@ -934,9 +1101,8 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
                             width_changed = true;
                         }
                     } else {
-                        const uint64_t clamped =
-                            computed < 0 ? 0 : (static_cast<uint64_t>(computed) & width_mask(f.width));
-                        write_uint(res.bytes, res.field_spans[i].first, clamped, f.width, f.endian);
+                        write_uint(res.bytes, res.field_spans[i].first, computed_u & width_mask(f.width), f.width,
+                                   f.endian);
                     }
                 } else {
                     std::array<uint64_t, 64> parts_buf{};
@@ -995,9 +1161,543 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
     }
 }
 
+namespace {
+
+bool read_tape_scalar(const SpanTapeWorkspace& tape, size_t depth, const CompiledSpec& plan, size_t cur_idx,
+                      int source_field, int source_bit_part, uint64_t& out_val, int64_t& out_bias) noexcept {
+    if (source_field < 0 || depth >= tape.scalars.size()) {
+        return false;
+    }
+    const size_t sf = static_cast<size_t>(source_field);
+    if (sf >= cur_idx || sf >= tape.scalar_valid[depth].size() || !tape.scalar_valid[depth][sf]) {
+        return false;
+    }
+    if (source_bit_part >= 0) {
+        const size_t bp = static_cast<size_t>(source_bit_part);
+        if (bp >= tape.bit_count[depth][sf] || bp >= plan.spec.fields[sf].bit_parts.size()) {
+            return false;
+        }
+        out_val = tape.bit_scalars[depth][sf][bp];
+        out_bias = plan.spec.fields[sf].bit_parts[bp].length_bias;
+        return true;
+    }
+    out_val = tape.scalars[depth][sf];
+    out_bias = plan.spec.fields[sf].length_bias;
+    return true;
+}
+
+bool resolve_tape_bound(const SpanTapeWorkspace& tape, size_t depth, const CompiledSpec& plan, size_t cur_idx,
+                        int src_field, int src_bit_part, size_t max_val, size_t& out_val) noexcept {
+    uint64_t raw_u = 0;
+    int64_t bias = 0;
+    if (!read_tape_scalar(tape, depth, plan, cur_idx, src_field, src_bit_part, raw_u, bias)) {
+        return false;
+    }
+    uint64_t computed = 0;
+    if (bias >= 0) {
+        const uint64_t ub = static_cast<uint64_t>(bias);
+        if (raw_u < ub) {
+            return false;
+        }
+        computed = raw_u - ub;
+    } else {
+        const uint64_t add = static_cast<uint64_t>(-(bias + 1)) + 1ULL;
+        if (raw_u > UINT64_MAX - add) {
+            return false;
+        }
+        computed = raw_u + add;
+    }
+    if (computed > static_cast<uint64_t>(max_val)) {
+        return false;
+    }
+    out_val = static_cast<size_t>(computed);
+    return true;
+}
+
+bool scan_plan_into_tape(const CompiledSpec& plan, std::span<const uint8_t> input, size_t base_off, size_t depth,
+                         uint16_t top_field_idx, bool exact_end, bool allow_inplace, SpanTapeWorkspace& tape,
+                         size_t& consumed_out) {
+    consumed_out = 0;
+    if (depth >= tape.scalars.size()) {
+        return false;
+    }
+    const bool cur_inplace = allow_inplace && (depth == 0 || plan.pass3_checksum_fields.empty());
+    const auto& spec = plan.spec;
+    const size_t nf = spec.fields.size();
+    auto& sc = tape.scalars[depth];
+    auto& sv = tape.scalar_valid[depth];
+    auto& bs = tape.bit_scalars[depth];
+    auto& bc = tape.bit_count[depth];
+    if (sc.size() < nf) {
+        sc.resize(nf);
+        sv.resize(nf);
+        bs.resize(nf);
+        bc.resize(nf);
+    }
+    if (depth == 0) {
+        tape.top_spans.assign(nf, {0U, 0U});
+    }
+
+    size_t pos = 0;
+    for (size_t i = 0; i < nf; ++i) {
+        const auto& f = spec.fields[i];
+        const auto& cf = plan.fields[i];
+        const size_t field_start = pos;
+        const uint16_t eff_top = (depth == 0) ? static_cast<uint16_t>(i) : top_field_idx;
+        sv[i] = 0;
+
+        switch (f.kind) {
+        case FieldKind::ConstBytes: {
+            if (f.const_bytes.size() > input.size() - pos) {
+                return false;
+            }
+            if (!std::equal(f.const_bytes.begin(), f.const_bytes.end(), input.begin() + static_cast<ptrdiff_t>(pos))) {
+                return false;
+            }
+            pos += f.const_bytes.size();
+            break;
+        }
+        case FieldKind::UInt:
+        case FieldKind::CountOf:
+        case FieldKind::OffsetOf:
+        case FieldKind::Checksum: {
+            if (f.width > input.size() - pos) {
+                return false;
+            }
+            sc[i] = read_uint(input, pos, f.width, f.endian);
+            sv[i] = 1;
+            if (cur_inplace && cf.is_inplace_safe && tape.entries.size() < 65000U) {
+                const uint16_t eidx = static_cast<uint16_t>(tape.entries.size());
+                tape.entries.push_back({static_cast<uint32_t>(base_off + pos), static_cast<uint32_t>(f.width),
+                                        cf.global_field_id, static_cast<uint16_t>(i), eff_top, 0xFFFFU, &plan,
+                                        kSpanInPlaceSafe});
+                tape.safe_indices.push_back(eidx);
+            }
+            pos += f.width;
+            break;
+        }
+        case FieldKind::LengthOf: {
+            if (f.varint_encoding != VarIntEncoding::Fixed) {
+                uint64_t v = 0;
+                size_t used = 0;
+                if (!decode_varint(input, pos, f.varint_encoding, v, used)) {
+                    return false;
+                }
+                sc[i] = v;
+                sv[i] = 1;
+                pos += used;
+            } else {
+                if (f.width > input.size() - pos) {
+                    return false;
+                }
+                sc[i] = read_uint(input, pos, f.width, f.endian);
+                sv[i] = 1;
+                pos += f.width;
+            }
+            break;
+        }
+        case FieldKind::VarInt: {
+            uint64_t v = 0;
+            size_t used = 0;
+            if (!decode_varint(input, pos, f.varint_encoding, v, used)) {
+                return false;
+            }
+            sc[i] = v;
+            sv[i] = 1;
+            pos += used;
+            break;
+        }
+        case FieldKind::Align: {
+            if (f.alignment == 0) {
+                return false;
+            }
+            const size_t pad = (f.alignment - (pos % f.alignment)) % f.alignment;
+            if (pad > input.size() - pos) {
+                return false;
+            }
+            pos += pad;
+            break;
+        }
+        case FieldKind::JsonBlock: {
+            return false; // JsonBlock uses syntax-preserving AST mutation in structural arm
+        }
+        case FieldKind::BitField: {
+            if (f.width > input.size() - pos || f.bit_parts.size() > 64) {
+                return false;
+            }
+            const uint64_t raw = read_uint(input, pos, f.width, f.endian);
+            sc[i] = raw;
+            sv[i] = 1;
+            bc[i] = static_cast<uint8_t>(f.bit_parts.size());
+            size_t shift = f.width * 8;
+            for (size_t p = 0; p < f.bit_parts.size(); ++p) {
+                const auto& part = f.bit_parts[p];
+                shift -= part.bits;
+                const uint64_t pv = (raw >> shift) & bit_mask(part.bits);
+                if (part.has_const && pv != part.const_val) {
+                    return false;
+                }
+                bs[i][p] = pv;
+            }
+            if (cur_inplace && cf.is_inplace_safe && tape.entries.size() < 65000U) {
+                const uint16_t eidx = static_cast<uint16_t>(tape.entries.size());
+                tape.entries.push_back({static_cast<uint32_t>(base_off + pos), static_cast<uint32_t>(f.width),
+                                        cf.global_field_id, static_cast<uint16_t>(i), eff_top, 0xFFFFU, &plan,
+                                        kSpanInPlaceSafe});
+                tape.safe_indices.push_back(eidx);
+            }
+            pos += f.width;
+            break;
+        }
+        case FieldKind::CString: {
+            size_t bound = input.size();
+            if (!f.length_field.empty()) {
+                size_t len = 0;
+                if (!resolve_tape_bound(tape, depth, plan, i, cf.length_source_field, cf.length_source_bit_part,
+                                        input.size() - pos, len)) {
+                    return false;
+                }
+                bound = pos + len;
+            }
+            size_t term_pos = pos;
+            while (term_pos < bound && input[term_pos] != f.terminator) {
+                ++term_pos;
+            }
+            if (term_pos >= bound) {
+                return false;
+            }
+            const size_t slen = term_pos - pos;
+            if (slen < f.min_len || slen > f.max_len) {
+                return false;
+            }
+            if (!f.length_field.empty() && term_pos + 1 != bound) {
+                return false;
+            }
+            if (cur_inplace && slen > 0 && cf.is_inplace_safe && tape.entries.size() < 65000U) {
+                const uint16_t eidx = static_cast<uint16_t>(tape.entries.size());
+                tape.entries.push_back({static_cast<uint32_t>(base_off + pos), static_cast<uint32_t>(slen),
+                                        cf.global_field_id, static_cast<uint16_t>(i), eff_top, 0xFFFFU, &plan,
+                                        kSpanInPlaceSafe});
+                tape.safe_indices.push_back(eidx);
+            }
+            pos = term_pos + 1;
+            break;
+        }
+        case FieldKind::Bytes: {
+            size_t len = 0;
+            if (!f.length_field.empty()) {
+                if (!resolve_tape_bound(tape, depth, plan, i, cf.length_source_field, cf.length_source_bit_part,
+                                        input.size() - pos, len)) {
+                    return false;
+                }
+            } else if (f.min_len == f.max_len) {
+                if (f.min_len > input.size() - pos) {
+                    return false;
+                }
+                len = f.min_len;
+            } else {
+                if (cf.trailing_fixed_bytes > input.size() - pos) {
+                    return false;
+                }
+                len = input.size() - pos - cf.trailing_fixed_bytes;
+            }
+            if (len < f.min_len || len > f.max_len) {
+                return false;
+            }
+            if (cur_inplace && len > 0 && cf.is_inplace_safe && f.transform == TransformKind::None &&
+                tape.entries.size() < 65000U) {
+                const uint16_t eidx = static_cast<uint16_t>(tape.entries.size());
+                tape.entries.push_back({static_cast<uint32_t>(base_off + pos), static_cast<uint32_t>(len),
+                                        cf.global_field_id, static_cast<uint16_t>(i), eff_top, 0xFFFFU, &plan,
+                                        kSpanInPlaceSafe});
+                tape.safe_indices.push_back(eidx);
+            }
+            pos += len;
+            break;
+        }
+        case FieldKind::TlvList: {
+            size_t end = 0;
+            if (!f.length_field.empty()) {
+                size_t len = 0;
+                if (!resolve_tape_bound(tape, depth, plan, i, cf.length_source_field, cf.length_source_bit_part,
+                                        input.size() - pos, len)) {
+                    return false;
+                }
+                end = pos + len;
+            } else {
+                if (cf.trailing_fixed_bytes > input.size() - pos) {
+                    return false;
+                }
+                end = input.size() - cf.trailing_fixed_bytes;
+            }
+            size_t items = 0;
+            while (pos < end) {
+                if (end - pos < f.tag_width + f.len_width) {
+                    return false;
+                }
+                pos += f.tag_width;
+                const uint64_t vlen_u = read_uint(input, pos, f.len_width, f.tlv_endian);
+                pos += f.len_width;
+                if (vlen_u > static_cast<uint64_t>(end - pos)) {
+                    return false;
+                }
+                const size_t vlen = static_cast<size_t>(vlen_u);
+                if (cur_inplace && f.transform == TransformKind::None && vlen > 0 && tape.entries.size() < 65000U) {
+                    const uint16_t eidx = static_cast<uint16_t>(tape.entries.size());
+                    tape.entries.push_back({static_cast<uint32_t>(base_off + pos), static_cast<uint32_t>(vlen),
+                                            cf.global_field_id, static_cast<uint16_t>(i), eff_top, 0xFFFFU, &plan,
+                                            static_cast<uint8_t>(kSpanInPlaceSafe | kSpanIsChunkVal)});
+                    tape.safe_indices.push_back(eidx);
+                }
+                pos += vlen;
+                if (++items > f.max_items) {
+                    return false;
+                }
+            }
+            if (items < f.min_items) {
+                return false;
+            }
+            break;
+        }
+        case FieldKind::ChunkList: {
+            size_t end = 0;
+            if (!f.length_field.empty()) {
+                size_t len = 0;
+                if (!resolve_tape_bound(tape, depth, plan, i, cf.length_source_field, cf.length_source_bit_part,
+                                        input.size() - pos, len)) {
+                    return false;
+                }
+                end = pos + len;
+            } else {
+                if (cf.trailing_fixed_bytes > input.size() - pos) {
+                    return false;
+                }
+                end = input.size() - cf.trailing_fixed_bytes;
+            }
+            const size_t csum_w = f.chunk_has_checksum ? checksum_width(f.chunk_checksum_kind) : 0;
+            const bool len_first = (f.chunk_layout == ChunkLayout::Ltv || f.chunk_layout == ChunkLayout::Ltvc);
+            size_t items = 0;
+            while (pos < end) {
+                if (end - pos < f.tag_width + f.len_width + csum_w) {
+                    return false;
+                }
+                const size_t c_start = pos;
+                size_t tag_off = 0;
+                uint64_t vlen_u = 0;
+                if (len_first) {
+                    vlen_u = read_uint(input, pos, f.len_width, f.tlv_endian);
+                    pos += f.len_width;
+                    tag_off = pos;
+                    pos += f.tag_width;
+                } else {
+                    tag_off = pos;
+                    pos += f.tag_width;
+                    vlen_u = read_uint(input, pos, f.len_width, f.tlv_endian);
+                    pos += f.len_width;
+                }
+                if (vlen_u > static_cast<uint64_t>(end - pos) || static_cast<size_t>(vlen_u) > (end - pos) - csum_w) {
+                    return false;
+                }
+                const size_t vlen = static_cast<size_t>(vlen_u);
+                const size_t val_off = pos;
+                const size_t val_end = pos + vlen;
+                const size_t csum_off = val_end;
+                if (cur_inplace && f.transform == TransformKind::None && vlen > 0 && tape.entries.size() < 65000U) {
+                    uint16_t cc_idx = 0xFFFFU;
+                    uint8_t flags = static_cast<uint8_t>(kSpanInPlaceSafe | kSpanIsChunkVal);
+                    if (f.chunk_has_checksum && tape.chunk_csums.size() < 65000U) {
+                        cc_idx = static_cast<uint16_t>(tape.chunk_csums.size());
+                        tape.chunk_csums.push_back(
+                            {static_cast<uint32_t>(base_off + c_start), static_cast<uint32_t>(base_off + tag_off),
+                             static_cast<uint32_t>(base_off + val_off), static_cast<uint32_t>(base_off + val_end),
+                             static_cast<uint32_t>(base_off + csum_off), static_cast<uint8_t>(f.tag_width),
+                             static_cast<uint8_t>(csum_w), f.chunk_checksum_kind, f.tlv_endian, f.chunk_layout,
+                             f.chunk_checksum_scope});
+                        flags |= kSpanHasChunkCsum;
+                    }
+                    const uint16_t eidx = static_cast<uint16_t>(tape.entries.size());
+                    tape.entries.push_back({static_cast<uint32_t>(base_off + val_off), static_cast<uint32_t>(vlen),
+                                            cf.global_field_id, static_cast<uint16_t>(i), eff_top, cc_idx, &plan,
+                                            flags});
+                    tape.safe_indices.push_back(eidx);
+                }
+                pos = val_end + csum_w;
+                if (++items > f.max_items) {
+                    return false;
+                }
+            }
+            if (items < f.min_items) {
+                return false;
+            }
+            break;
+        }
+        case FieldKind::Switch: {
+            uint64_t disc_val = 0;
+            int64_t unused_bias = 0;
+            if (!read_tape_scalar(tape, depth, plan, i, cf.switch_source_field, cf.switch_source_bit_part, disc_val,
+                                  unused_bias)) {
+                return false;
+            }
+            const auto [case_idx, branch_plan] = resolve_compiled_switch(f, cf, disc_val);
+            (void)case_idx;
+            if (!f.length_field.empty()) {
+                size_t len = 0;
+                if (!resolve_tape_bound(tape, depth, plan, i, cf.length_source_field, cf.length_source_bit_part,
+                                        input.size() - pos, len)) {
+                    return false;
+                }
+                const size_t end = pos + len;
+                if (!branch_plan) {
+                    if (pos != end) {
+                        return false;
+                    }
+                } else {
+                    size_t sub_used = 0;
+                    if (!scan_plan_into_tape(*branch_plan, input.subspan(pos, end - pos), base_off + pos, depth + 1,
+                                             eff_top, true, cur_inplace, tape, sub_used)) {
+                        return false;
+                    }
+                    pos = end;
+                }
+            } else if (cf.trailing_fixed_bytes == 0 && branch_plan &&
+                       internal::is_prefix_self_delimited_spec(branch_plan->spec)) {
+                size_t sub_used = 0;
+                if (!scan_plan_into_tape(*branch_plan, input.subspan(pos), base_off + pos, depth + 1, eff_top, false,
+                                         cur_inplace, tape, sub_used)) {
+                    return false;
+                }
+                pos += sub_used;
+            } else {
+                if (cf.trailing_fixed_bytes > input.size() - pos) {
+                    return false;
+                }
+                const size_t end = input.size() - cf.trailing_fixed_bytes;
+                if (!branch_plan) {
+                    if (pos != end) {
+                        return false;
+                    }
+                } else {
+                    size_t sub_used = 0;
+                    if (!scan_plan_into_tape(*branch_plan, input.subspan(pos, end - pos), base_off + pos, depth + 1,
+                                             eff_top, true, cur_inplace, tape, sub_used)) {
+                        return false;
+                    }
+                    pos = end;
+                }
+            }
+            break;
+        }
+        case FieldKind::Struct: {
+            if (!cf.sub_plan) {
+                return false;
+            }
+            if (!f.length_field.empty()) {
+                size_t len = 0;
+                if (!resolve_tape_bound(tape, depth, plan, i, cf.length_source_field, cf.length_source_bit_part,
+                                        input.size() - pos, len)) {
+                    return false;
+                }
+                size_t sub_used = 0;
+                if (!scan_plan_into_tape(*cf.sub_plan, input.subspan(pos, len), base_off + pos, depth + 1, eff_top,
+                                         true, cur_inplace, tape, sub_used)) {
+                    return false;
+                }
+                pos += len;
+            } else {
+                size_t sub_used = 0;
+                if (!scan_plan_into_tape(*cf.sub_plan, input.subspan(pos), base_off + pos, depth + 1, eff_top, false,
+                                         cur_inplace, tape, sub_used)) {
+                    return false;
+                }
+                pos += sub_used;
+            }
+            break;
+        }
+        case FieldKind::Repeat: {
+            if (!cf.sub_plan) {
+                return false;
+            }
+            if (!f.count_field.empty()) {
+                size_t target_cnt = 0;
+                if (!resolve_tape_bound(tape, depth, plan, i, cf.count_source_field, cf.count_source_bit_part, SIZE_MAX,
+                                        target_cnt)) {
+                    return false;
+                }
+                if (target_cnt < f.min_items || target_cnt > f.max_items) {
+                    return false;
+                }
+                for (size_t k = 0; k < target_cnt; ++k) {
+                    size_t sub_used = 0;
+                    if (!scan_plan_into_tape(*cf.sub_plan, input.subspan(pos), base_off + pos, depth + 1, eff_top,
+                                             false, cur_inplace, tape, sub_used)) {
+                        return false;
+                    }
+                    pos += sub_used;
+                }
+            } else {
+                size_t end = 0;
+                if (!f.length_field.empty()) {
+                    size_t len = 0;
+                    if (!resolve_tape_bound(tape, depth, plan, i, cf.length_source_field, cf.length_source_bit_part,
+                                            input.size() - pos, len)) {
+                        return false;
+                    }
+                    end = pos + len;
+                } else {
+                    if (cf.trailing_fixed_bytes > input.size() - pos) {
+                        return false;
+                    }
+                    end = input.size() - cf.trailing_fixed_bytes;
+                }
+                size_t items = 0;
+                while (pos < end) {
+                    if (items >= f.max_items) {
+                        return false;
+                    }
+                    size_t sub_used = 0;
+                    if (!scan_plan_into_tape(*cf.sub_plan, input.subspan(pos, end - pos), base_off + pos, depth + 1,
+                                             eff_top, false, cur_inplace, tape, sub_used) ||
+                        sub_used == 0) {
+                        return false;
+                    }
+                    pos += sub_used;
+                    ++items;
+                }
+                if (items < f.min_items) {
+                    return false;
+                }
+            }
+            break;
+        }
+        }
+
+        if (depth == 0) {
+            tape.top_spans[i] = {static_cast<uint32_t>(base_off + field_start),
+                                 static_cast<uint32_t>(pos - field_start)};
+        }
+    }
+
+    if (exact_end && pos != input.size()) {
+        return false;
+    }
+    consumed_out = pos;
+    return true;
+}
+
+} // namespace
+
+bool scan_span_tape_compiled(const CompiledSpec& root, std::span<const uint8_t> input, SpanTapeWorkspace& tape) {
+    tape.clear_fast();
+    size_t consumed = 0;
+    return scan_plan_into_tape(root, input, 0, 0, 0, true, true, tape, consumed) && consumed == input.size();
+}
+
 } // namespace internal
 
 bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameInstance& out) {
+    if (spec.mode == FrameMode::Session) {
+        throw std::runtime_error("parse_frame() does not support experimental mode 'session'; use StructureMutator");
+    }
     auto plan = internal::CompiledSpec::compile(spec);
     std::vector<FieldValue> parsed;
     if (!internal::parse_values_compiled(*plan, input, parsed)) {
@@ -1008,6 +1708,10 @@ bool parse_frame(const FrameSpec& spec, std::span<const uint8_t> input, FrameIns
 }
 
 SerializeResult serialize_frame(const FrameSpec& spec, const FrameInstance& inst, bool auto_repair) {
+    if (spec.mode == FrameMode::Session) {
+        throw std::runtime_error(
+            "serialize_frame() does not support experimental mode 'session'; use StructureMutator");
+    }
     auto plan = internal::CompiledSpec::compile(spec);
     SerializeResult res;
     internal::SerializeWorkspace ws;
