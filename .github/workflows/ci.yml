@@ -15,11 +15,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Clang, LLVM, Ninja
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm ninja-build cmake python3
+          sudo apt-get install -y clang clang-format llvm ninja-build cmake python3
+
+      - name: Check formatting
+        run: |
+          clang-format --dry-run --Werror include/mutforge/*.hpp src/*.hpp src/*.cpp src/cli/*.hpp src/cli/*.cpp \
+            tests/*.hpp tests/*.cpp benchmarks/mutator_microbench.cpp
 
       - name: Configure and build (Clang + ASan/UBSan + Demo & Self Fuzzers)
         run: |
@@ -35,7 +42,9 @@ jobs:
 
       - name: Validate FrameSpecs, JSON Schema parity, CLI contracts, and Python syntax
         run: |
-          python3 -m py_compile mcp/mutforge_mcp.py tests/test_mcp.py tests/test_schema_parity.py tests/test_cli_contracts.py benchmarks/run_mutator_evidence.py benchmarks/libmodbus/run_evidence.py benchmarks/c-ares/run_evidence.py
+          python3 -m py_compile contrib/agent/mcp/mutforge_mcp.py tests/test_mcp.py tests/test_schema_parity.py tests/test_cli_contracts.py benchmarks/run_ablation.py benchmarks/libmodbus/run_evidence.py benchmarks/c-ares/run_evidence.py
+          sh -n scripts/install.sh
+          setarch x86_64 -R ./build/mutforge spec check-all
           setarch x86_64 -R python3 tests/test_schema_parity.py build/mutforge
           setarch x86_64 -R python3 tests/test_cli_contracts.py \
             build/mutforge build/demo_fuzzer_plain build/demo_fuzzer_mutforge targets/demo_proto/demo_proto.spec.json
@@ -78,18 +87,27 @@ jobs:
           setarch x86_64 -R ./build/mutforge prove \
             --binary ./build/demo_fuzzer_mutforge \
             --crash "$CRASH" \
-            --minimize /tmp/mf_ci_bench/min.bin \
-            --emit-repro /tmp/mf_ci_bench/repro.c \
+            --bundle /tmp/mf_ci_bundle \
+            --runs 5 \
             --target-fn demo_proto_parse
-          setarch x86_64 -R ./build/mutforge verify-patch \
+          test -f /tmp/mf_ci_bundle/evidence.json
+          test -f /tmp/mf_ci_bundle/advisory.md
+          setarch x86_64 -R ./build/mutforge verify \
             --before ./build/demo_fuzzer_plain \
             --after ./build/demo_fuzzer_patched \
-            --poc /tmp/mf_ci_bench/min.bin
+            --poc /tmp/mf_ci_bundle/min_poc.bin
+          setarch x86_64 -R ./build/mutforge setup build \
+            targets/demo_proto/demo_proto.c targets/demo_proto/fuzz_demo.cpp -o /tmp/mf_ci_setup_build
+          setarch x86_64 -R ./build/mutforge spec seed targets/demo_proto/demo_proto.spec.json -o /tmp/mf_ci_seeds --count 4
+          setarch x86_64 -R ./build/mutforge mutate /tmp/mf_ci_seeds -n 10 -o /tmp/mf_ci_mut --json
+          setarch x86_64 -R ./build/mutforge setup doctor --json
 
   gcc-release-install:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install GCC, Clang (for proto-extract test), Ninja
         run: |
@@ -110,14 +128,18 @@ jobs:
 
       - name: Verify downstream find_package(mutforge) SDK (core + fuzzer_rt + combined ODR check)
         run: |
-          test -f /tmp/mf_install/share/mutforge/mutforge_mcp.py
           test -f /tmp/mf_install/share/mutforge/framespec.schema.json
-          test -f /tmp/mf_install/share/mutforge/examples/png.spec.json
+          test -f /tmp/mf_install/share/mutforge/specs/files/png.spec.json
+          test -f /tmp/mf_install/share/mutforge/specs/files/zlib.spec.json
+          test -f /tmp/mf_install/share/mutforge/specs/ai_infra/safetensors.spec.json
+          test -f /tmp/mf_install/share/mutforge/specs/automotive/someip_sd.spec.json
+          test ! -f /tmp/mf_install/share/mutforge/mutforge_mcp.py
+          test ! -d /tmp/mf_install/share/mutforge/skills
           mkdir -p /tmp/mf_consumer
           cat > /tmp/mf_consumer/CMakeLists.txt << 'EOF'
           cmake_minimum_required(VERSION 3.20)
           project(consumer LANGUAGES CXX)
-          find_package(mutforge 0.6 REQUIRED)
+          find_package(mutforge 0.7 REQUIRED)
           add_executable(consumer_rt main_rt.cpp)
           target_link_libraries(consumer_rt PRIVATE mutforge::fuzzer_rt)
           add_executable(consumer_core main_core.cpp)
@@ -170,6 +192,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Build pinned libmodbus quickstart image
         run: docker build -f benchmarks/libmodbus/Dockerfile -t mutforge-libmodbus .
@@ -177,10 +201,51 @@ jobs:
       - name: Run quickstart smoke
         run: docker run --rm -e MUTFORGE_QUICKSTART_SECONDS=2 mutforge-libmodbus
 
+  tsan-concurrency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Clang and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake
+      - name: Build and run mutator/scheduler tests under TSan
+        run: |
+          CC=clang CXX=clang++ cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DMUTFORGE_BUILD_DEMO_FUZZERS=OFF
+          cmake --build build-tsan --target test_mutator test_inplace_scheduler -j"$(nproc)"
+          setarch x86_64 -R ./build-tsan/test_mutator
+          setarch x86_64 -R ./build-tsan/test_inplace_scheduler
+
+  macos-arm64-build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Ninja
+        run: brew install ninja
+      - name: Build and test core CLI on macOS arm64
+        run: |
+          cmake -S . -B build-mac -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMUTFORGE_BUILD_DEMO_FUZZERS=OFF \
+            -DMUTFORGE_BUILD_TESTS=ON
+          cmake --build build-mac -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build-mac --output-on-failure
+          ./build-mac/mutforge spec check-all
+
   aflpp-e2e:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install AFL++, Clang, Ninja, CMake
         run: |
