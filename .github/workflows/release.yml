@@ -24,7 +24,7 @@ jobs:
             cc: gcc
             cxx: g++
           - platform: macos-arm64
-            os: macos-latest
+            os: macos-15
             container: ""
             cc: clang
             cxx: clang++
