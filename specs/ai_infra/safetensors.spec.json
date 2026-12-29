@@ -1,0 +1,41 @@
+{
+  "$schema": "../../docs/framespec.schema.json",
+  "name": "safetensors_container",
+  "description": "SafeTensors binary format ([u64_le header_len][JSON metadata][raw tensor data]) using FrameSpec v3 json_block.",
+  "max_frame_size": 4096,
+  "fields": [
+    {
+      "name": "header_len",
+      "type": "length_of",
+      "width": 8,
+      "endian": "le",
+      "target": "header"
+    },
+    {
+      "name": "header",
+      "type": "json_block",
+      "length_field": "header_len",
+      "min_len": 2,
+      "max_len": 512,
+      "template": {
+        "w": {
+          "dtype": "F32",
+          "shape": [
+            2,
+            2
+          ],
+          "data_offsets": [
+            0,
+            16
+          ]
+        }
+      }
+    },
+    {
+      "name": "tensors",
+      "type": "bytes",
+      "min_len": 16,
+      "max_len": 512
+    }
+  ]
+}
