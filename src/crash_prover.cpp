@@ -163,7 +163,7 @@ bool is_ubsan_runtime_error_line(std::string_view line) noexcept {
 }
 
 double monotonic_seconds() noexcept {
-    struct timespec ts {};
+    timespec ts{};
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0.0;
     }

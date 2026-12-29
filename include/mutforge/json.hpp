@@ -15,6 +15,13 @@
 
 namespace mutforge {
 
+namespace detail {
+template <typename T>
+concept SignedNonBoolIntegral = std::signed_integral<T> && !std::same_as<std::remove_cv_t<T>, bool>;
+template <typename T>
+concept UnsignedNonBoolIntegral = std::unsigned_integral<T> && !std::same_as<std::remove_cv_t<T>, bool>;
+} // namespace detail
+
 class JsonError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
@@ -29,12 +36,8 @@ class Json {
     Json() noexcept : data_(nullptr) {}
     Json(std::nullptr_t) noexcept : data_(nullptr) {}
     Json(bool v) noexcept : data_(v) {}
-    template <std::signed_integral T>
-    requires(!std::same_as<std::remove_cv_t<T>, bool>) Json(T v)
-    noexcept : data_(static_cast<int64_t>(v)) {}
-    template <std::unsigned_integral T>
-    requires(!std::same_as<std::remove_cv_t<T>, bool>) Json(T v)
-    noexcept : data_(static_cast<uint64_t>(v)) {}
+    template <detail::SignedNonBoolIntegral T> Json(T v) noexcept : data_(static_cast<int64_t>(v)) {}
+    template <detail::UnsignedNonBoolIntegral T> Json(T v) noexcept : data_(static_cast<uint64_t>(v)) {}
     Json(double v) noexcept : data_(v) {}
     Json(const char* s) : data_(std::string(s)) {}
     Json(std::string s) noexcept : data_(std::move(s)) {}

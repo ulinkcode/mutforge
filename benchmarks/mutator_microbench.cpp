@@ -63,7 +63,7 @@ struct CaseConfig {
 
 std::optional<uint64_t> peak_rss_kib() {
 #ifdef __APPLE__
-    struct rusage ru {};
+    rusage ru{};
     if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
         return static_cast<uint64_t>(ru.ru_maxrss) / 1024ULL;
     }

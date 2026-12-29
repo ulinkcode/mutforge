@@ -38,15 +38,15 @@ void forward_cancel_signal(int sig) noexcept {
 }
 
 struct ScopedChildSignalForwarder {
-    struct sigaction prev_int {};
-    struct sigaction prev_term {};
+    struct sigaction prev_int = {};
+    struct sigaction prev_term = {};
     bool installed_int = false;
     bool installed_term = false;
 
     explicit ScopedChildSignalForwarder(pid_t pgid) {
         g_interrupted_sig = 0;
         g_active_child_pgid = static_cast<sig_atomic_t>(pgid);
-        struct sigaction sa {};
+        struct sigaction sa = {};
         sa.sa_handler = &forward_cancel_signal;
         sigemptyset(&sa.sa_mask);
         sa.sa_flags = 0;
@@ -286,7 +286,7 @@ ProcessResult run_process(const std::vector<std::string>& argv,
     }
 
     auto monotonic_ms = []() -> int64_t {
-        struct timespec ts {};
+        timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
         return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec) / 1000000;
     };
@@ -398,9 +398,7 @@ ProcessResult run_process(const std::vector<std::string>& argv,
                 kill(pid, SIGKILL);
             }
         }
-        struct timespec req {
-            0, 10000000L
-        }; // 10 ms
+        timespec req{0, 10000000L}; // 10 ms
         nanosleep(&req, nullptr);
     }
 
