@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -30,14 +31,38 @@ def validate_against_schema(root: dict[str, Any], schema: dict[str, Any], inst: 
         errs.append(f"{path}: value {inst!r} not in enum {schema['enum']!r}")
 
     expected_type = schema.get("type")
-    if expected_type == "object" and not isinstance(inst, dict):
-        return [f"{path}: expected object"]
-    if expected_type == "array" and not isinstance(inst, list):
-        return [f"{path}: expected array"]
-    if expected_type == "string" and not isinstance(inst, str):
-        return [f"{path}: expected string"]
-    if expected_type == "integer" and (not isinstance(inst, int) or isinstance(inst, bool)):
-        return [f"{path}: expected integer"]
+    if isinstance(expected_type, list):
+        type_ok = False
+        for t in expected_type:
+            if t == "object" and isinstance(inst, dict):
+                type_ok = True
+            elif t == "array" and isinstance(inst, list):
+                type_ok = True
+            elif t == "string" and isinstance(inst, str):
+                type_ok = True
+            elif t == "integer" and isinstance(inst, int) and not isinstance(inst, bool):
+                type_ok = True
+            elif t == "number" and isinstance(inst, (int, float)) and not isinstance(inst, bool):
+                type_ok = True
+            elif t == "boolean" and isinstance(inst, bool):
+                type_ok = True
+            elif t == "null" and inst is None:
+                type_ok = True
+        if not type_ok:
+            return [f"{path}: expected one of types {expected_type}"]
+    else:
+        if expected_type == "object" and not isinstance(inst, dict):
+            return [f"{path}: expected object"]
+        if expected_type == "array" and not isinstance(inst, list):
+            return [f"{path}: expected array"]
+        if expected_type == "string" and not isinstance(inst, str):
+            return [f"{path}: expected string"]
+        if expected_type == "integer" and (not isinstance(inst, int) or isinstance(inst, bool)):
+            return [f"{path}: expected integer"]
+        if expected_type == "number" and (not isinstance(inst, (int, float)) or isinstance(inst, bool)):
+            return [f"{path}: expected number"]
+        if expected_type == "boolean" and not isinstance(inst, bool):
+            return [f"{path}: expected boolean"]
 
     if isinstance(inst, dict):
         for req in schema.get("required", []):
@@ -104,8 +129,8 @@ def main() -> int:
     repo = Path(__file__).resolve().parent.parent
     schema = json.loads((repo / "docs" / "framespec.schema.json").read_text(encoding="utf-8"))
 
-    # 1. Every bundled spec MUST pass both JSON Schema and native CLI validate.
-    bundled = [repo / "targets" / "demo_proto" / "demo_proto.spec.json", *sorted((repo / "examples").glob("*.spec.json"))]
+    # 1. Every bundled spec in specs/ (+ demo_proto) MUST pass both JSON Schema and native CLI validate.
+    bundled = [repo / "targets" / "demo_proto" / "demo_proto.spec.json", *sorted((repo / "specs").rglob("*.spec.json"))]
     for sp in bundled:
         doc = json.loads(sp.read_text(encoding="utf-8"))
         s_errs = validate_against_schema(schema, schema, doc)
@@ -233,6 +258,25 @@ def main() -> int:
             False,
             {"name": "bad_bytes_cs", "fields": [{"name": "b", "type": "bytes", "charset": "latin1"}]},
         ),
+        (
+            "valid_v3_align_offset_json_zlib",
+            True,
+            {
+                "name": "ok_v3",
+                "fields": [
+                    {"name": "off", "type": "offset_of", "width": 2, "endian": "be", "target": "z"},
+                    {"name": "jlen", "type": "length_of", "width": 2, "endian": "be", "target": "j"},
+                    {"name": "j", "type": "json_block", "length_field": "jlen", "min_len": 2, "max_len": 64, "template": {"k": 1}},
+                    {"name": "p", "type": "align", "alignment": 4, "fill": 0},
+                    {"name": "z", "type": "bytes", "transform": "zlib", "min_len": 0, "max_len": 64},
+                ],
+            },
+        ),
+        (
+            "invalid_v3_align_zero",
+            False,
+            {"name": "bad_align", "fields": [{"name": "p", "type": "align", "alignment": 0}]},
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="mf_schema_parity_") as tmp:
@@ -243,6 +287,33 @@ def main() -> int:
             cli_ok = subprocess.run([str(mf_bin), "validate", str(p)], capture_output=True, text=True, check=False).returncode == 0
             assert s_ok == expect_ok, f"{label}: schema expected {expect_ok}, got {s_ok}"
             assert cli_ok == expect_ok, f"{label}: CLI expected {expect_ok}, got {cli_ok}"
+
+        # Real-parser verification: zlib frames must decompress cleanly with stdlib zlib.
+        zdir = Path(tmp) / "zlib_seeds"
+        subprocess.run([str(mf_bin), "seed", str(repo / "specs/files/zlib.spec.json"), "-o", str(zdir), "--count", "8"], check=True, capture_output=True)
+        for zf in sorted(zdir.glob("*.bin")):
+            _ = zlib.decompress(zf.read_bytes())
+
+        # Real-parser verification: safetensors header must parse cleanly with stdlib json
+        # and every tensor's data_offsets must stay strictly within the tensors payload.
+        sdir = Path(tmp) / "st_seeds"
+        subprocess.run([str(mf_bin), "seed", str(repo / "specs/ai_infra/safetensors.spec.json"), "-o", str(sdir), "--count", "20"], check=True, capture_output=True)
+        for sf in sorted(sdir.glob("*.bin")):
+            raw = sf.read_bytes()
+            hlen = int.from_bytes(raw[:8], "little")
+            assert 8 + hlen <= len(raw), f"safetensors header overflows frame: {hlen} > {len(raw) - 8}"
+            tensors_len = len(raw) - (8 + hlen)
+            obj = json.loads(raw[8 : 8 + hlen].decode("utf-8"))
+            assert isinstance(obj, dict)
+            for tname, meta in obj.items():
+                if tname == "__metadata__":
+                    continue
+                assert isinstance(meta, dict) and "data_offsets" in meta, f"missing data_offsets for {tname}"
+                start, end = meta["data_offsets"]
+                assert isinstance(start, int) and isinstance(end, int)
+                assert 0 <= start <= end <= tensors_len, (
+                    f"safetensors data_offsets out of bounds for {tname}: [{start}, {end}] vs payload={tensors_len}"
+                )
 
     print(f"SCHEMA_PARITY_PASS ({len(bundled)} bundled + {len(cases)} matrix cases)")
     return 0

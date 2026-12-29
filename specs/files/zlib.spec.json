@@ -1,0 +1,15 @@
+{
+  "$schema": "../../docs/framespec.schema.json",
+  "name": "rfc1950_zlib_stream",
+  "description": "RFC 1950 zlib stream using FrameSpec v3 transform: \"zlib\" (RFC 1950 header + RFC 1951 stored blocks + Adler-32 over uncompressed payload; decompresses with standard zlib).",
+  "max_frame_size": 1024,
+  "fields": [
+    {
+      "name": "stream",
+      "type": "bytes",
+      "transform": "zlib",
+      "min_len": 0,
+      "max_len": 256
+    }
+  ]
+}
