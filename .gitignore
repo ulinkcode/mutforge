@@ -21,3 +21,4 @@ __pycache__/
 mutforge_bench/
 mutforge_out/
 mutforge_runs/
+mutforge_crashes/
