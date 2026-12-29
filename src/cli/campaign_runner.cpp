@@ -5,6 +5,9 @@
 #include <mutforge/process.hpp>
 
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -308,9 +311,18 @@ std::optional<std::string> locate_afl_mutator_lib() {
         return std::nullopt;
     }
     char exe_buf[4096];
+    bool have_exe = false;
+#ifdef __APPLE__
+    uint32_t exe_size = static_cast<uint32_t>(sizeof(exe_buf));
+    have_exe = (_NSGetExecutablePath(exe_buf, &exe_size) == 0);
+#else
     const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
     if (n > 0) {
         exe_buf[n] = '\0';
+        have_exe = true;
+    }
+#endif
+    if (have_exe) {
         const fs::path exe_dir = fs::path(exe_buf).parent_path();
         const fs::path candidates[] = {
             exe_dir / "libmutforge_afl.so",
@@ -469,6 +481,12 @@ CampaignStats run_aflpp_campaign(const CampaignOptions& opt, ResolvedCampaign& r
         env.emplace_back("MUTFORGE_HANDSHAKE_NONCE", campaign_nonce);
         if (!rc.abs_dict.empty()) {
             env.emplace_back("MUTFORGE_DICT", rc.abs_dict);
+        }
+        if (!opt.overlay_path.empty()) {
+            env.emplace_back("MUTFORGE_OVERLAY", fs::absolute(opt.overlay_path).lexically_normal().string());
+        }
+        if (!opt.stats_out_path.empty()) {
+            env.emplace_back("MUTFORGE_STATS_OUT", fs::absolute(opt.stats_out_path).lexically_normal().string());
         }
         if (rc.afl_only) {
             env.emplace_back("AFL_CUSTOM_MUTATOR_ONLY", "1");
@@ -688,6 +706,12 @@ CampaignStats run_campaign(const CampaignOptions& opt) {
         env.emplace_back("MUTFORGE_HANDSHAKE_NONCE", campaign_nonce);
         if (!rc.abs_dict.empty()) {
             env.emplace_back("MUTFORGE_DICT", rc.abs_dict);
+        }
+        if (!opt.overlay_path.empty()) {
+            env.emplace_back("MUTFORGE_OVERLAY", fs::absolute(opt.overlay_path).lexically_normal().string());
+        }
+        if (!opt.stats_out_path.empty()) {
+            env.emplace_back("MUTFORGE_STATS_OUT", fs::absolute(opt.stats_out_path).lexically_normal().string());
         }
     }
 

@@ -200,7 +200,8 @@ ResolvedCampaign resolve_and_validate_campaign(const CampaignOptions& opt) {
                                      rc.engine + "')");
         }
         const std::string eff_bin = !opt.bin_path.empty() ? opt.bin_path : json_str_or(prev, "binary_path_abs");
-        const std::string eff_spec = !opt.spec_path.empty() ? opt.spec_path : json_str_or(prev, "spec_path_abs");
+        const std::string eff_spec =
+            !opt.spec_path.empty() ? resolve_spec_path(opt.spec_path) : json_str_or(prev, "spec_path_abs");
         const std::string eff_dict = !norm.dict_path.empty() ? norm.dict_path : json_str_or(prev, "dict_path_abs");
 
         ensure_executable_file(eff_bin, "fuzzer binary");
@@ -342,7 +343,7 @@ ResolvedCampaign resolve_and_validate_campaign(const CampaignOptions& opt) {
     rc.bin_sha256 = sha256_file_hex(rc.abs_binary);
 
     if (!opt.spec_path.empty()) {
-        rc.abs_spec = fs::absolute(opt.spec_path).lexically_normal().string();
+        rc.abs_spec = fs::absolute(resolve_spec_path(opt.spec_path)).lexically_normal().string();
         rc.loaded_spec = FrameSpec::load_file(rc.abs_spec);
         rc.spec_sha256 = sha256_file_hex(rc.abs_spec);
     }

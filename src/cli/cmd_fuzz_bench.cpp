@@ -1,8 +1,10 @@
+#include "../evolve.hpp"
 #include "campaign.hpp"
 #include "cli_common.hpp"
 
 #include <mutforge/checksum.hpp>
 #include <mutforge/json.hpp>
+#include <mutforge/mutator.hpp>
 
 #include <iomanip>
 #include <iostream>
@@ -35,6 +37,10 @@ void print_fuzz_help() {
         << "  --afl-only                Set AFL_CUSTOM_MUTATOR_ONLY=1 when --engine aflpp\n"
         << "  --target-arg <arg>        Target argument for --engine aflpp (repeatable, default: @@)\n"
         << "  --target-cwd <dir>        Run the target with this cwd (default: caller cwd; multi-job: job_logs/)\n"
+        << "  --evolve                  Enable closed-loop frontier -> MutatorOverlay evolution waves\n"
+        << "  --waves <N>               Number of evolution waves (1..20, default: 4)\n"
+        << "  --wave-time <sec>         Seconds per evolution wave (default: --time)\n"
+        << "  --json                    Force machine-readable JSON output\n"
         << "  -o, --out <dir>           Output directory (default: ./mutforge_runs/fuzz_<timestamp>_<pid>)\n"
         << "  --resume                  Resume existing run in --out (restores & verifies run.json identity)\n"
         << "  --overwrite               Clear managed corpus/artifacts/logs in --out before starting\n"
@@ -78,6 +84,10 @@ int cmd_fuzz(const std::vector<std::string>& args) {
     CampaignOptions opt;
     opt.engine.clear(); // empty lets --resume inherit recorded engine from run.json
     std::string out_dir;
+    bool evolve = false;
+    bool force_json = false;
+    int waves = 4;
+    int wave_time = 0;
     size_t start_idx = 0;
     if (!args.empty() && !args[0].empty() && args[0][0] != '-') {
         opt.bin_path = args[0];
@@ -132,6 +142,15 @@ int cmd_fuzz(const std::vector<std::string>& args) {
             opt.resume = true;
         } else if (args[i] == "--overwrite") {
             opt.overwrite = true;
+        } else if (args[i] == "--evolve") {
+            evolve = true;
+        } else if (args[i] == "--waves") {
+            waves = static_cast<int>(parse_int_strict(require_value(args, i, "--waves"), "--waves", 1, 20));
+        } else if (args[i] == "--wave-time") {
+            wave_time =
+                static_cast<int>(parse_int_strict(require_value(args, i, "--wave-time"), "--wave-time", 1, 86400));
+        } else if (args[i] == "--json") {
+            force_json = true;
         } else {
             throw CliUsageError("unknown option for fuzz: " + args[i]);
         }
@@ -147,8 +166,79 @@ int cmd_fuzz(const std::vector<std::string>& args) {
         throw CliUsageError("--resume requires --out <run_dir>");
     }
     opt.work_dir = out_dir.empty() ? make_default_run_dir("fuzz") : fs::path(out_dir);
+    if (!opt.spec_path.empty()) {
+        opt.stats_out_path = (opt.work_dir / "mutator_stats.json").string();
+    }
 
-    auto st = run_campaign(opt);
+    CampaignStats st;
+    Json waves_arr = Json::array();
+    if (evolve && !opt.spec_path.empty()) {
+        if (opt.engine == "aflpp") {
+            throw CliUsageError("--evolve currently supports --engine libfuzzer only (AFL++ coverage wave feedback is "
+                                "not yet wired)");
+        }
+        const std::string resolved_spec = resolve_spec_path(opt.spec_path);
+        const FrameSpec spec = FrameSpec::load_file(resolved_spec);
+        const int per_wave_sec = (wave_time > 0) ? wave_time : opt.duration_sec;
+        MutatorOverlay cur_ov;
+        uint64_t best_branches = 0;
+        int stagnant = 0;
+        const fs::path evolve_dir = opt.work_dir / "evolve";
+        fs::create_directories(evolve_dir);
+        const std::string base_dict_path = opt.dict_path;
+
+        for (int w = 1; w <= waves; ++w) {
+            CampaignOptions wopt = opt;
+            wopt.duration_sec = per_wave_sec;
+            wopt.stats_out_path = (evolve_dir / ("wave_" + std::to_string(w) + "_stats.json")).string();
+            if (w > 1) {
+                wopt.resume = true;
+                wopt.overwrite = false;
+            }
+            st = run_campaign(wopt);
+            Json wrec = Json::object();
+            wrec["wave"] = w;
+            wrec["stop_reason"] = st.stop_reason;
+            wrec["total_runs"] = st.total_runs;
+            wrec["execs_per_sec"] = st.execs_per_sec;
+            wrec["branches_covered"] = st.frontier.summary.branches_covered;
+            wrec["branches_total"] = st.frontier.summary.branches_total;
+            wrec["lines_covered"] = st.frontier.summary.lines_covered;
+            wrec["unique_crashes"] = st.unique_crashes;
+            if (st.frontier.summary.branches_covered > best_branches) {
+                best_branches = st.frontier.summary.branches_covered;
+                stagnant = 0;
+            } else {
+                ++stagnant;
+            }
+            if (w < waves && st.ok && st.stop_reason == "time_budget" && st.coverage_ok && stagnant < 2) {
+                auto art = synthesize_overlay(spec, st.frontier, cur_ov, w + 1, evolve_dir.string());
+                cur_ov = std::move(art.overlay);
+                // Preserve any user-provided --dict entries alongside synthesized wave tokens.
+                if (!base_dict_path.empty() && fs::exists(base_dict_path)) {
+                    const auto base_raw = read_bytes_file(base_dict_path);
+                    const auto wave_raw = read_bytes_file(art.dict_path);
+                    std::string merged(base_raw.begin(), base_raw.end());
+                    merged.push_back('\n');
+                    merged.append(wave_raw.begin(), wave_raw.end());
+                    write_text_file(art.dict_path, merged);
+                }
+                opt.overlay_path = art.overlay_json_path;
+                opt.dict_path = art.dict_path;
+                wrec["next_overlay"] = art.overlay_json_path;
+                wrec["next_dict"] = art.dict_path;
+                wrec["added_tokens"] = static_cast<uint64_t>(art.added_tokens);
+                wrec["added_numbers"] = static_cast<uint64_t>(art.added_numbers);
+                wrec["boosted_fields"] = static_cast<uint64_t>(art.boosted_fields);
+            }
+            waves_arr.as_array().push_back(std::move(wrec));
+            if (!st.ok || st.stop_reason != "time_budget" || stagnant >= 2) {
+                break;
+            }
+        }
+    } else {
+        st = run_campaign(opt);
+    }
 
     Json report = Json::object();
     report["engine"] = st.engine;
@@ -206,7 +296,31 @@ int cmd_fuzz(const std::vector<std::string>& args) {
         report["coverage_error"] = st.coverage_error;
     }
     report["coverage"] = st.frontier.to_json();
-    std::cout << report.dump(2) << "\n";
+    if (!waves_arr.as_array().empty()) {
+        report["evolve_waves"] = std::move(waves_arr);
+    }
+    if (!force_json && is_stdout_tty()) {
+        const auto& s = st.frontier.summary;
+        const double bpct =
+            s.branches_total > 0
+                ? (100.0 * static_cast<double>(s.branches_covered) / static_cast<double>(s.branches_total))
+                : 0.0;
+        std::cout << (st.ok ? "\033[1;32m[MUTFORGE]\033[0m " : "\033[1;31m[MUTFORGE ERROR]\033[0m ") << st.engine
+                  << " · " << st.stop_reason << " · " << st.total_runs << " execs (" << st.execs_per_sec << "/s)\n"
+                  << "  branches : " << s.branches_covered << "/" << s.branches_total << " (" << std::fixed
+                  << std::setprecision(2) << bpct << "%)\n"
+                  << "  crashes  : " << st.unique_crashes << " unique (" << st.crash_files << " files)\n"
+                  << "  run_dir  : " << st.run_dir << "\n";
+        if (!st.first_crash.empty()) {
+            std::cout << "  next     : mutforge prove " << opt.bin_path << " " << st.first_crash
+                      << " --bundle ./evidence\n";
+        }
+        if (!st.error.empty()) {
+            std::cout << "  error    : " << st.error << "\n";
+        }
+    } else {
+        std::cout << report.dump(2) << "\n";
+    }
     return st.ok ? 0 : 1;
 }
 
@@ -304,6 +418,7 @@ int cmd_bench(const std::vector<std::string>& args) {
 
     CampaignOptions plain_opt = make_common_opt(plain_bin, base_dir / "plain");
     CampaignOptions mf_opt = make_common_opt(mf_bin, base_dir / "mutforge");
+    spec_path = resolve_spec_path(spec_path);
     mf_opt.spec_path = spec_path;
 
     // Fast pre-flight validation BEFORE spending Plain's time budget.

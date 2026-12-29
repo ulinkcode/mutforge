@@ -5,29 +5,25 @@
 #include <vector>
 
 #ifndef MUTFORGE_VERSION
-#define MUTFORGE_VERSION "0.6.0"
+#define MUTFORGE_VERSION "0.7.0"
 #endif
 
 namespace {
 
 void print_usage() {
-    std::cout << "MutForge v" << MUTFORGE_VERSION << " - C++20 Structure-Aware Fuzzing & Crash-Proving Engine\n\n"
+    std::cout << "MutForge v" << MUTFORGE_VERSION
+              << " - Zero-dependency C++20 structure-aware mutator & sanitizer crash prover\n\n"
               << "Usage:\n"
-              << "  mutforge --version\n"
               << "  mutforge <command> --help\n\n"
-              << "Commands:\n"
-              << "  init          Scaffold a dual-mode LibFuzzer/AFL++ project with spec and CMakeLists\n"
-              << "  extract       Extract Clang AST IR (functions, structs, enums) from C/C++ source\n"
-              << "  draft         Scaffold an editable FrameSpec skeleton from a C/C++ struct\n"
-              << "  dict          Extract magic bytes, strings, and constants into a .dict file\n"
-              << "  validate      Validate FrameSpec schema, self-roundtrip, and --sample/--sample-dir files\n"
-              << "  inspect       Decode a binary sample field-by-field (optional --repair)\n"
-              << "  seed          Generate structured seed inputs into a corpus directory\n"
-              << "  fuzz          Run a fail-closed LibFuzzer or AFL++ campaign in an isolated run directory\n"
-              << "  frontier      Find stuck coverage frontier branches with blocker hints\n"
-              << "  prove         Reproduce a crash (sanitizer or fatal signal), minimize PoC, emit C harness\n"
-              << "  verify-patch  Verify a PoC crashes --before and exits cleanly on --after\n"
-              << "  bench         Fair A/B benchmark (identical initial corpus & time budget) of Plain vs MutForge\n";
+              << "Core Commands:\n"
+              << "  mutate   Zero-config structure-aware mutations from samples/.pcap (--exec)\n"
+              << "  fuzz     Run LibFuzzer/AFL++ campaign with built-in/custom spec & --evolve (alias: run)\n"
+              << "  prove    Reproduce, minimize & bundle any C/C++ crash (argv[1], --stdin, -- @@)\n"
+              << "  verify   Verify patch fixes PoC with zero --corpus regressions (alias: verify-patch)\n"
+              << "  spec     Manage specs: list | infer | validate | inspect | repair | seed | scan | check-all\n"
+              << "  setup    Toolchain helpers: build | init | doctor\n\n"
+              << "Analysis & Legacy Subcommands:\n"
+              << "  frontier, bench, init, extract, draft, dict, validate, inspect, seed, verify-patch\n";
 }
 
 } // namespace
@@ -53,6 +49,32 @@ int main(int argc, char** argv) {
             std::cout << "mutforge " << MUTFORGE_VERSION << "\n";
             return 0;
         }
+        // Core 6 verbs (+ intuitive aliases)
+        if (cmd == "mutate") {
+            return cmd_mutate(args);
+        }
+        if (cmd == "fuzz" || cmd == "run") {
+            return cmd_fuzz(args);
+        }
+        if (cmd == "prove") {
+            return cmd_prove(args);
+        }
+        if (cmd == "verify" || cmd == "verify-patch") {
+            return cmd_verify_patch(args);
+        }
+        if (cmd == "spec") {
+            return cmd_spec(args);
+        }
+        if (cmd == "setup") {
+            return cmd_setup(args);
+        }
+        // Analysis & backward-compatible legacy aliases
+        if (cmd == "frontier") {
+            return cmd_frontier(args);
+        }
+        if (cmd == "bench") {
+            return cmd_bench(args);
+        }
         if (cmd == "init") {
             return cmd_init(args);
         }
@@ -73,21 +95,6 @@ int main(int argc, char** argv) {
         }
         if (cmd == "seed") {
             return cmd_seed(args);
-        }
-        if (cmd == "fuzz") {
-            return cmd_fuzz(args);
-        }
-        if (cmd == "frontier") {
-            return cmd_frontier(args);
-        }
-        if (cmd == "prove") {
-            return cmd_prove(args);
-        }
-        if (cmd == "verify-patch") {
-            return cmd_verify_patch(args);
-        }
-        if (cmd == "bench") {
-            return cmd_bench(args);
         }
 
         std::cerr << "unknown command: " << cmd << "\n";

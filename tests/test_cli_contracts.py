@@ -385,7 +385,7 @@ def main() -> int:
         assert Path(init_json["spec_path"]).is_file()
         assert Path(init_json["harness_path"]).is_file()
         assert Path(init_json["cmake_path"]).is_file()
-        assert "find_package(mutforge 0.6 REQUIRED)" in Path(init_json["cmake_path"]).read_text(encoding="utf-8")
+        assert "find_package(mutforge 0.7 REQUIRED)" in Path(init_json["cmake_path"]).read_text(encoding="utf-8")
         assert run_cli([mutforge, "validate", init_json["spec_path"]], caller).returncode == 0
 
         # Round 3: `mutforge init --symbol` rejects invalid C identifiers, and `mutforge draft` warns on
@@ -575,6 +575,95 @@ def main() -> int:
             assert mj_rep["coverage_complete"] is False, mj_rep
         else:
             assert mj_rep["coverage_scope"] in ("campaign", "corpus_only", "corpus_and_artifacts"), mj_rep
+
+        # Round 2: full --json contract sweep across CLI subcommands (every invocation must exit 0
+        # and emit valid JSON on stdout).
+        json_out_dir = tmp / "json_sweep"
+        json_out_dir.mkdir()
+        seed_bin_sweep = str(sample_bin)
+        sweep_cmds: list[tuple[str, list[str]]] = [
+            ("spec list", [mutforge, "spec", "list", "--json"]),
+            ("spec check-all", [mutforge, "spec", "check-all", "--json"]),
+            ("spec validate", [mutforge, "spec", "validate", demo_spec, "--json"]),
+            ("spec inspect", [mutforge, "spec", "inspect", demo_spec, seed_bin_sweep, "--json"]),
+            (
+                "spec repair",
+                [mutforge, "spec", "repair", demo_spec, str(bad_sample), "-o", str(json_out_dir / "rep.bin"), "--json"],
+            ),
+            (
+                "spec seed",
+                [mutforge, "spec", "seed", demo_spec, "-o", str(json_out_dir / "seeds"), "--count", "3", "--json"],
+            ),
+            (
+                "spec infer",
+                [mutforge, "spec", "infer", str(json_out_dir / "seeds"), "-o", str(json_out_dir / "inf.spec.json"), "--json"],
+            ),
+            ("spec infer stdout", [mutforge, "spec", "infer", str(json_out_dir / "seeds"), "--json"]),
+            ("spec scan ir", [mutforge, "spec", "scan", str(src_demo), "--json"]),
+            (
+                "spec scan dict",
+                [mutforge, "spec", "scan", str(src_demo), "--dict", "-o", str(json_out_dir / "scan.dict"), "--json"],
+            ),
+            (
+                "spec scan draft",
+                [mutforge, "spec", "scan", str(src_demo), "--struct", "DemoFrameHeader", "-o", str(json_out_dir / "scan.spec.json"), "--json"],
+            ),
+            ("validate", [mutforge, "validate", demo_spec, "--json"]),
+            ("extract", [mutforge, "extract", str(src_demo), "--json"]),
+            ("draft stdout", [mutforge, "draft", str(src_demo), "--json"]),
+            ("draft out", [mutforge, "draft", str(src_demo), "-o", str(json_out_dir / "draft.spec.json"), "--json"]),
+            ("dict stdout", [mutforge, "dict", str(src_demo), "--json"]),
+            ("dict out", [mutforge, "dict", str(src_demo), "-o", str(json_out_dir / "dict.dict"), "--json"]),
+            ("init", [mutforge, "init", "--name", "swp", "-o", str(json_out_dir / "init_proj"), "--json"]),
+            ("setup init", [mutforge, "setup", "init", "--name", "swp2", "-o", str(json_out_dir / "init_proj2"), "--json"]),
+            ("setup doctor", [mutforge, "setup", "doctor", "--json"]),
+            (
+                "mutate",
+                [
+                    mutforge,
+                    "mutate",
+                    seed_bin_sweep,
+                    "--spec",
+                    demo_spec,
+                    "-n",
+                    "4",
+                    "-o",
+                    str(json_out_dir / "mut_out"),
+                    "--json",
+                ],
+            ),
+        ]
+        # Include `setup build --json` when libmutforge_fuzzer_rt.a sits next to mutforge.
+        if (Path(mutforge).parent / "libmutforge_fuzzer_rt.a").is_file():
+            tiny_harness = json_out_dir / "tiny_fuzz.c"
+            tiny_harness.write_text(
+                "#include <stddef.h>\n#include <stdint.h>\n"
+                "int LLVMFuzzerTestOneInput(const uint8_t* d, size_t s) { (void)d; (void)s; return 0; }\n",
+                encoding="utf-8",
+            )
+            sweep_cmds.append(
+                (
+                    "setup build",
+                    [
+                        mutforge,
+                        "setup",
+                        "build",
+                        str(tiny_harness),
+                        "-o",
+                        str(json_out_dir / "tiny_fuzz"),
+                        "--no-cov",
+                        "--json",
+                    ],
+                )
+            )
+        for label, cmd in sweep_cmds:
+            p = run_cli(cmd, caller)
+            assert p.returncode == 0, f"--json sweep {label!r} failed (rc={p.returncode}): {p.stderr}\n{p.stdout}"
+            try:
+                parsed = json.loads(p.stdout)
+            except json.JSONDecodeError as ex:
+                raise AssertionError(f"--json sweep {label!r} emitted invalid JSON: {ex}\nstdout={p.stdout!r}") from ex
+            assert isinstance(parsed, dict), f"--json sweep {label!r} did not emit a JSON object: {type(parsed)}"
 
     print("CLI_CONTRACTS_PASS")
     return 0
