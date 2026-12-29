@@ -1,0 +1,14 @@
+{
+  "$schema": "../../../docs/framespec.schema.json",
+  "name": "vsomeip_someip_sd_fuzz",
+  "description": "AUTOSAR SOME/IP-SD wire frame (flags + reserved + length-prefixed entries + length-prefixed options) for COVESA/vsomeip deserializer fuzzing.",
+  "max_frame_size": 1024,
+  "fields": [
+    { "name": "flags", "type": "u8", "min": 0, "max": 255 },
+    { "name": "reserved", "type": "bytes", "min_len": 3, "max_len": 3 },
+    { "name": "entries_len", "type": "length_of", "width": 4, "endian": "be", "target": "entries" },
+    { "name": "entries", "type": "bytes", "length_field": "entries_len", "min_len": 0, "max_len": 160 },
+    { "name": "options_len", "type": "length_of", "width": 4, "endian": "be", "target": "options" },
+    { "name": "options", "type": "bytes", "length_field": "options_len", "min_len": 0, "max_len": 256 }
+  ]
+}

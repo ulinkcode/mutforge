@@ -43,7 +43,7 @@ clang++ -std=c++20 $FUZZ_FLAGS $COAP_INC "$SCRIPT_DIR/fuzz_coap.cpp" "$COAP_LIB"
 "$BUILD_DIR/mutforge" bench \
   --plain "$WORK_DIR/coap_fuzzer_plain" \
   --mutforge "$WORK_DIR/coap_fuzzer_mutforge" \
-  --spec "$REPO_ROOT/examples/coap.spec.json" \
+  --spec "$REPO_ROOT/specs/network/coap.spec.json" \
   --filter "coap_pdu.c" \
   --time "$DURATION" \
   --out "$WORK_DIR/bench_$(date +%Y%m%d_%H%M%S)"

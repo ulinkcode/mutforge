@@ -1,4 +1,4 @@
-FROM ubuntu:22.04
+FROM ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -14,7 +14,7 @@ COPY CMakeLists.txt ./
 COPY cmake ./cmake
 COPY include ./include
 COPY src ./src
-COPY examples ./examples
+COPY specs ./specs
 COPY benchmarks/libmodbus ./benchmarks/libmodbus
 
 RUN CC=clang CXX=clang++ cmake -S . -B /opt/mutforge-build -G Ninja \

@@ -32,7 +32,7 @@ clang++ -std=c++20 $COMMON_FLAGS "$SCRIPT_DIR/fuzz_spng.cpp" "$WORK_DIR/spng.o" 
 "$BUILD_DIR/mutforge" bench \
   --plain "$WORK_DIR/spng_fuzzer_plain" \
   --mutforge "$WORK_DIR/spng_fuzzer_mutforge" \
-  --spec "$REPO_ROOT/examples/png.spec.json" \
+  --spec "$REPO_ROOT/specs/files/png.spec.json" \
   --filter "spng.c" \
   --time "$DURATION" \
   --out "$WORK_DIR/bench_$(date +%Y%m%d_%H%M%S)"

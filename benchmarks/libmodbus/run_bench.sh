@@ -81,7 +81,7 @@ BENCH_OUT="${MUTFORGE_BENCH_OUT:-$WORK_DIR/bench_$(date +%Y%m%d_%H%M%S)}"
 "$BUILD_DIR/mutforge" bench \
   --plain "$WORK_DIR/modbus_fuzzer_plain" \
   --mutforge "$WORK_DIR/modbus_fuzzer_mutforge" \
-  --spec "$REPO_ROOT/examples/modbus_rtu.spec.json" \
+  --spec "$REPO_ROOT/specs/network/modbus_rtu.spec.json" \
   --filter "modbus.c" \
   --time "$DURATION" \
   --out "$BENCH_OUT"
