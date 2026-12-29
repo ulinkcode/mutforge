@@ -180,6 +180,7 @@ int cmd_draft(const std::vector<std::string>& args) {
     std::string compile_db;
     std::string out_path;
     bool append_payload = true;
+    bool json_output = false;
     std::vector<std::string> clang_args;
 
     for (size_t i = 1; i < args.size(); ++i) {
@@ -195,6 +196,8 @@ int cmd_draft(const std::vector<std::string>& args) {
             clang_args.push_back(require_value(args, i, "--arg"));
         } else if (args[i] == "-o" || args[i] == "--out") {
             out_path = require_value(args, i, args[i]);
+        } else if (args[i] == "--json") {
+            json_output = true;
         } else {
             throw CliUsageError("unknown option for draft: " + args[i]);
         }
@@ -410,11 +413,24 @@ int cmd_draft(const std::vector<std::string>& args) {
     const std::string out_txt = spec.dump(2) + "\n";
     if (!out_path.empty()) {
         write_text_file(out_path, out_txt);
-        std::cerr << "[mutforge] wrote draft FrameSpec for struct '" << chosen->name << "' to " << out_path << "\n";
+        if (json_output) {
+            Json j = Json::object();
+            j["ok"] = true;
+            j["struct"] = chosen->name;
+            j["out_path"] = out_path;
+            Json notes_arr = Json::array();
+            for (const auto& n : notes) {
+                notes_arr.as_array().push_back(n);
+            }
+            j["notes"] = std::move(notes_arr);
+            std::cout << j.dump(2) << "\n";
+        } else {
+            std::cerr << "[mutforge] wrote draft FrameSpec for struct '" << chosen->name << "' to " << out_path << "\n";
+        }
     } else {
         std::cout << out_txt;
     }
-    if (!notes.empty()) {
+    if (!notes.empty() && !(json_output && !out_path.empty())) {
         std::cerr << "[mutforge] review TODOs for drafted spec:\n";
         for (const auto& n : notes) {
             std::cerr << "  - " << n << "\n";

@@ -96,6 +96,8 @@ int cmd_extract(const std::vector<std::string>& args) {
             out_path = require_value(args, i, args[i]);
         } else if (args[i] == "--arg") {
             clang_args.push_back(require_value(args, i, "--arg"));
+        } else if (args[i] == "--json") {
+            // `extract` always emits JSON.
         } else {
             throw CliUsageError("unknown option for extract: " + args[i]);
         }
@@ -121,7 +123,7 @@ int cmd_validate(const std::vector<std::string>& args) {
     if (args.empty() || (!args[0].empty() && args[0][0] == '-')) {
         throw CliUsageError("validate requires <spec.json> (see `mutforge validate --help`)");
     }
-    const std::string spec_path = args[0];
+    const std::string spec_path = resolve_spec_path(args[0]);
     std::vector<std::string> sample_paths;
     std::vector<std::string> sample_dirs;
     for (size_t i = 1; i < args.size(); ++i) {
@@ -129,6 +131,8 @@ int cmd_validate(const std::vector<std::string>& args) {
             sample_paths.push_back(require_value(args, i, "--sample"));
         } else if (args[i] == "--sample-dir") {
             sample_dirs.push_back(require_value(args, i, "--sample-dir"));
+        } else if (args[i] == "--json") {
+            // `validate` always emits JSON.
         } else {
             throw CliUsageError("unknown option for validate: " + args[i]);
         }
@@ -267,7 +271,7 @@ int cmd_inspect(const std::vector<std::string>& args) {
     if (positional.size() != 2) {
         throw CliUsageError("inspect requires <spec.json> <sample.bin> (see `mutforge inspect --help`)");
     }
-    auto spec = FrameSpec::load_file(positional[0]);
+    auto spec = FrameSpec::load_file(resolve_spec_path(positional[0]));
     auto raw = read_bytes_file(positional[1]);
     auto rep = inspect_frame(spec, raw);
 
@@ -322,9 +326,10 @@ int cmd_seed(const std::vector<std::string>& args) {
     if (args.empty() || (!args[0].empty() && args[0][0] == '-')) {
         throw CliUsageError("seed requires <spec.json> -o <corpus_dir> (see `mutforge seed --help`)");
     }
-    const std::string spec_path = args[0];
+    const std::string spec_path = resolve_spec_path(args[0]);
     std::string out_dir;
     size_t count = 16;
+    bool json_output = false;
 
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == "-o" || args[i] == "--out") {
@@ -332,6 +337,8 @@ int cmd_seed(const std::vector<std::string>& args) {
         } else if (args[i] == "--count") {
             count =
                 static_cast<size_t>(parse_int_strict(require_value(args, i, "--count"), "--count", 1, kMaxSeedCount));
+        } else if (args[i] == "--json") {
+            json_output = true;
         } else {
             throw CliUsageError("unknown option for seed: " + args[i]);
         }
@@ -358,7 +365,16 @@ int cmd_seed(const std::vector<std::string>& args) {
         std::snprintf(fname, sizeof(fname), "seed_%05zu.bin", i);
         write_bytes_file(fs::path(out_dir) / fname, generated[i]);
     }
-    std::cout << "Generated " << count << " strictly validated structured seeds in " << out_dir << "\n";
+    if (json_output) {
+        Json j = Json::object();
+        j["ok"] = true;
+        j["spec"] = spec.name;
+        j["out_dir"] = out_dir;
+        j["count"] = static_cast<uint64_t>(count);
+        std::cout << j.dump(2) << "\n";
+    } else {
+        std::cout << "Generated " << count << " strictly validated structured seeds in " << out_dir << "\n";
+    }
     return 0;
 }
 

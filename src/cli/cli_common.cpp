@@ -3,6 +3,9 @@
 #include <mutforge/checksum.hpp>
 
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -223,6 +226,102 @@ std::string extract_last_nonempty_line(std::string_view text) {
         line.resize(240);
     }
     return line;
+}
+
+fs::path get_executable_dir() {
+    char exe_buf[4096];
+#ifdef __APPLE__
+    uint32_t exe_size = static_cast<uint32_t>(sizeof(exe_buf));
+    if (_NSGetExecutablePath(exe_buf, &exe_size) == 0) {
+        return fs::path(exe_buf).parent_path();
+    }
+#else
+    const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        exe_buf[n] = '\0';
+        return fs::path(exe_buf).parent_path();
+    }
+#endif
+    return fs::current_path();
+}
+
+bool is_stdout_tty() { return ::isatty(STDOUT_FILENO) != 0; }
+
+std::optional<fs::path> find_share_subdir(std::string_view subdir) {
+    const fs::path exe_dir = get_executable_dir();
+    std::vector<fs::path> roots = {
+        exe_dir / ".." / "share" / "mutforge",
+        exe_dir,
+    };
+#ifdef MUTFORGE_SOURCE_DIR
+    roots.emplace_back(MUTFORGE_SOURCE_DIR);
+#endif
+    for (const auto& r : roots) {
+        std::error_code ec;
+        const fs::path p = (r / subdir).lexically_normal();
+        if (fs::exists(p, ec) && fs::is_directory(p, ec)) {
+            return p;
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<BuiltinSpecEntry> list_builtin_specs() {
+    std::vector<BuiltinSpecEntry> out;
+    auto specs_dir = find_share_subdir("specs");
+    if (!specs_dir) {
+        return out;
+    }
+    std::error_code ec;
+    for (const auto& entry : fs::recursive_directory_iterator(*specs_dir, ec)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const std::string fname = entry.path().filename().string();
+        constexpr std::string_view kSuffix = ".spec.json";
+        if (fname.size() <= kSuffix.size() ||
+            fname.compare(fname.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) {
+            continue;
+        }
+        const std::string short_name = fname.substr(0, fname.size() - kSuffix.size());
+        const fs::path rel = fs::relative(entry.path().parent_path(), *specs_dir, ec);
+        const std::string cat = rel.empty() || rel == "." ? "general" : rel.generic_string();
+        out.push_back({short_name, cat, entry.path()});
+    }
+    std::sort(out.begin(), out.end(), [](const BuiltinSpecEntry& a, const BuiltinSpecEntry& b) {
+        if (a.category != b.category) {
+            return a.category < b.category;
+        }
+        return a.short_name < b.short_name;
+    });
+    return out;
+}
+
+std::string resolve_spec_path(std::string_view name_or_path) {
+    if (name_or_path.empty()) {
+        return "";
+    }
+    std::error_code ec;
+    const fs::path direct(name_or_path);
+    if (fs::exists(direct, ec) && fs::is_regular_file(direct, ec)) {
+        return std::string(name_or_path);
+    }
+    auto norm = [](std::string_view s) {
+        std::string r = to_lower_copy(s);
+        for (char& c : r) {
+            if (c == '-') {
+                c = '_';
+            }
+        }
+        return r;
+    };
+    const std::string target = norm(name_or_path);
+    for (const auto& e : list_builtin_specs()) {
+        if (norm(e.short_name) == target || norm(e.category + "/" + e.short_name) == target) {
+            return e.path.string();
+        }
+    }
+    return std::string(name_or_path);
 }
 
 } // namespace mutforge::cli

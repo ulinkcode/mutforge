@@ -17,6 +17,8 @@ struct CampaignOptions {
     std::string bin_path;
     std::string spec_path;
     std::string dict_path;
+    std::string overlay_path;
+    std::string stats_out_path;
     int duration_sec = 15;
     int jobs = 1;
     int workers = 0; // 0 means LibFuzzer auto worker selection

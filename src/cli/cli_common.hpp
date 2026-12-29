@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mutforge::cli {
@@ -40,6 +42,18 @@ std::string to_lower_copy(std::string_view sv);
 std::string trim_copy(std::string_view sv);
 std::string extract_last_nonempty_line(std::string_view text);
 
+// Cross-platform helpers for locating bundled specs/skills/libs and TTY-aware output.
+fs::path get_executable_dir();
+bool is_stdout_tty();
+std::string resolve_spec_path(std::string_view name_or_path);
+struct BuiltinSpecEntry {
+    std::string short_name;
+    std::string category;
+    fs::path path;
+};
+std::vector<BuiltinSpecEntry> list_builtin_specs();
+std::optional<fs::path> find_share_subdir(std::string_view subdir);
+
 // Subcommand entrypoints
 int cmd_extract(const std::vector<std::string>& args);
 int cmd_draft(const std::vector<std::string>& args);
@@ -53,5 +67,8 @@ int cmd_frontier(const std::vector<std::string>& args);
 int cmd_prove(const std::vector<std::string>& args);
 int cmd_verify_patch(const std::vector<std::string>& args);
 int cmd_bench(const std::vector<std::string>& args);
+int cmd_mutate(const std::vector<std::string>& args);
+int cmd_spec(const std::vector<std::string>& args);
+int cmd_setup(const std::vector<std::string>& args);
 
 } // namespace mutforge::cli

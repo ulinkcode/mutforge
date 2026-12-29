@@ -331,6 +331,7 @@ int cmd_dict(const std::vector<std::string>& args) {
     std::string out_path;
     std::string frontier_path;
     size_t max_tokens = 256;
+    bool json_output = false;
 
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "-o" || args[i] == "--out") {
@@ -340,6 +341,8 @@ int cmd_dict(const std::vector<std::string>& args) {
         } else if (args[i] == "--max-tokens") {
             max_tokens =
                 static_cast<size_t>(parse_int_strict(require_value(args, i, "--max-tokens"), "--max-tokens", 1, 4096));
+        } else if (args[i] == "--json") {
+            json_output = true;
         } else if (!args[i].empty() && args[i][0] == '-') {
             throw CliUsageError("unknown option for dict: " + args[i]);
         } else {
@@ -396,7 +399,25 @@ int cmd_dict(const std::vector<std::string>& args) {
 
     if (!out_path.empty()) {
         write_text_file(out_path, output);
-        std::cerr << "Wrote " << tokens.size() << " dictionary token(s) to " << out_path << "\n";
+        if (json_output) {
+            Json j = Json::object();
+            j["ok"] = true;
+            j["out_path"] = out_path;
+            j["token_count"] = static_cast<uint64_t>(tokens.size());
+            std::cout << j.dump(2) << "\n";
+        } else {
+            std::cerr << "Wrote " << tokens.size() << " dictionary token(s) to " << out_path << "\n";
+        }
+    } else if (json_output) {
+        Json j = Json::object();
+        j["ok"] = true;
+        j["token_count"] = static_cast<uint64_t>(tokens.size());
+        Json arr = Json::array();
+        for (const auto& t : tokens) {
+            arr.as_array().push_back(escape_dict_bytes(t));
+        }
+        j["tokens"] = std::move(arr);
+        std::cout << j.dump(2) << "\n";
     } else {
         std::cout << output;
     }
