@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
+import math
 import os
 import platform
 import shutil
@@ -39,19 +41,46 @@ def median(values: list[float]) -> float:
     return float(statistics.median(values))
 
 
+def exact_two_sided_permutation_p(a: list[float], b: list[float]) -> float:
+    """Exact two-sided permutation test on difference of group medians."""
+    n1, n2 = len(a), len(b)
+    if n1 == 0 or n2 == 0:
+        return 1.0
+    n = n1 + n2
+    if math.comb(n, n1) <= 20000:
+        combined = list(a) + list(b)
+        obs = abs(statistics.median(a) - statistics.median(b))
+        idxs = range(n)
+        extreme = 0
+        total = 0
+        for pick in itertools.combinations(idxs, n1):
+            pset = set(pick)
+            ga = [combined[i] for i in idxs if i in pset]
+            gb = [combined[i] for i in idxs if i not in pset]
+            if abs(statistics.median(ga) - statistics.median(gb)) >= obs - 1e-12:
+                extreme += 1
+            total += 1
+        return float(extreme / total) if total > 0 else 1.0
+    return 1.0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("build_dir", type=Path, help="MutForge build directory")
     parser.add_argument("output_dir", type=Path, help="Evidence output directory")
     parser.add_argument("--work-dir", type=Path, default=Path("/tmp/mutforge-cares-evidence-work"))
-    parser.add_argument("--duration", type=int, default=60)
-    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--duration", type=int, default=30)
+    parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--seed-base", type=int, default=2000)
+    parser.add_argument("--initial-seeds", type=int, default=1, help="Shared valid seed count passed to both engines")
+    parser.add_argument("--shared-dict", dest="shared_dict", action="store_true", default=True)
+    parser.add_argument("--no-shared-dict", dest="shared_dict", action="store_false")
+    parser.add_argument("--max-dict-tokens", type=int, default=64)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
-    if args.runs < 1 or args.duration < 1:
-        parser.error("--runs and --duration must be positive")
+    if args.runs < 1 or args.duration < 1 or args.initial_seeds < 0:
+        parser.error("--runs and --duration must be positive and --initial-seeds non-negative")
 
     repo = Path(__file__).resolve().parents[2]
     build_dir = args.build_dir.resolve()
@@ -83,6 +112,50 @@ def main() -> int:
     plain_bin = work / "cares_fuzzer_plain"
     mf_bin = work / "cares_fuzzer_mutforge"
     spec = repo / "benchmarks/c-ares/cares_dns.spec.json"
+
+    shared_corpus: Path | None = None
+    if args.initial_seeds > 0:
+        shared_corpus = work / f"shared_corpus_{args.initial_seeds}"
+        if shared_corpus.exists():
+            shutil.rmtree(shared_corpus)
+        sproc = run_command(
+            [str(mutforge), "spec", "seed", str(spec), "-o", str(shared_corpus), "--count", str(args.initial_seeds)],
+            cwd=repo,
+            timeout=60,
+        )
+        if sproc.returncode != 0:
+            print(sproc.stderr + sproc.stdout, file=sys.stderr)
+            return 1
+
+    shared_dict: Path | None = None
+    dict_token_count = 0
+    if args.shared_dict:
+        dns_srcs = sorted((work / "c-ares" / "src" / "lib" / "record").glob("ares_dns*.c"))
+        if not dns_srcs:
+            dns_srcs = sorted((work / "c-ares" / "src" / "lib").rglob("ares_dns*.c"))
+        if dns_srcs:
+            shared_dict = work / f"shared_dns_{args.max_dict_tokens}.dict"
+            dproc = run_command(
+                [
+                    str(mutforge),
+                    "dict",
+                    *[str(p) for p in dns_srcs],
+                    "--max-tokens",
+                    str(args.max_dict_tokens),
+                    "-o",
+                    str(shared_dict),
+                ],
+                cwd=repo,
+                timeout=60,
+            )
+            if dproc.returncode != 0:
+                print(dproc.stderr + dproc.stdout, file=sys.stderr)
+                return 1
+            dict_token_count = sum(
+                1 for ln in shared_dict.read_text(encoding="utf-8").splitlines() if ln and not ln.startswith("#")
+            )
+            shutil.copy2(shared_dict, output / "shared.dict")
+
     per_run_timeout = max(180, args.duration * 2 + 180)
     rows: list[dict[str, object]] = []
     for index in range(args.runs):
@@ -110,11 +183,21 @@ def main() -> int:
             "--out",
             str(run_dir),
         ]
+        if shared_corpus is not None:
+            argv += ["--corpus", str(shared_corpus)]
+        if shared_dict is not None:
+            argv += ["--dict", str(shared_dict)]
         proc = run_command(argv, cwd=repo, timeout=per_run_timeout)
         (output / f"run-{index + 1:02d}.stderr.log").write_text(proc.stderr, encoding="utf-8")
         (output / f"run-{index + 1:02d}.command.json").write_text(
             json.dumps(
-                {"duration_sec": args.duration, "seed": seed, "spec": "benchmarks/c-ares/cares_dns.spec.json"},
+                {
+                    "duration_sec": args.duration,
+                    "seed": seed,
+                    "initial_seeds": args.initial_seeds,
+                    "shared_dict_tokens": dict_token_count,
+                    "spec": "benchmarks/c-ares/cares_dns.spec.json",
+                },
                 indent=2,
             )
             + "\n",
@@ -155,34 +238,48 @@ def main() -> int:
             f"exec/s={int(row['plain_execs_per_sec']):,} vs {int(row['mutforge_execs_per_sec']):,}"
         )
 
-    plain_br_med = median([float(r["plain_branch_percent"]) for r in rows])
-    mf_br_med = median([float(r["mutforge_branch_percent"]) for r in rows])
+    plain_br_vals = [float(r["plain_branch_percent"]) for r in rows]
+    mf_br_vals = [float(r["mutforge_branch_percent"]) for r in rows]
+    plain_br_med = median(plain_br_vals)
+    mf_br_med = median(mf_br_vals)
+    paired_deltas = [m - p for p, m in zip(plain_br_vals, mf_br_vals)]
+    paired_delta_med = median(paired_deltas)
     plain_ln_med = median([float(r["plain_line_percent"]) for r in rows])
     mf_ln_med = median([float(r["mutforge_line_percent"]) for r in rows])
     plain_execs_med = median([float(r["plain_execs_per_sec"]) for r in rows])
     mf_execs_med = median([float(r["mutforge_execs_per_sec"]) for r in rows])
     br_delta = mf_br_med - plain_br_med
     ln_delta = mf_ln_med - plain_ln_med
-    wins = sum(float(r["mutforge_branch_percent"]) > float(r["plain_branch_percent"]) for r in rows)
+    exact_p = exact_two_sided_permutation_p(plain_br_vals, mf_br_vals)
+    wins = sum(m > p for p, m in zip(plain_br_vals, mf_br_vals))
+    ties = sum(abs(m - p) < 1e-9 for p, m in zip(plain_br_vals, mf_br_vals))
+    losses = len(rows) - wins - ties
     all_complete = all(bool(r["coverage_complete"]) for r in rows)
 
     summary = {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "target": {"name": "c-ares/c-ares", "tag": "v1.34.9", "commit": "bc91829cce983a35ec01f5dbc05465858a3df469"},
         "filter": "ares_dns_",
         "duration_sec_per_engine": args.duration,
         "runs_requested": args.runs,
+        "initial_seeds": args.initial_seeds,
+        "shared_dict_enabled": bool(shared_dict is not None),
+        "shared_dict_tokens": dict_token_count,
         "seeds": [args.seed_base + i for i in range(args.runs)],
         "all_coverage_complete": all_complete,
         "medians": {
             "plain_branch_percent": plain_br_med,
             "mutforge_branch_percent": mf_br_med,
             "branch_delta_pp": br_delta,
+            "paired_branch_delta_median_pp": paired_delta_med,
+            "exact_permutation_p_value": exact_p,
             "plain_line_percent": plain_ln_med,
             "mutforge_line_percent": mf_ln_med,
             "line_delta_pp": ln_delta,
             "mutforge_wins": wins,
+            "ties": ties,
+            "mutforge_losses": losses,
             "plain_execs_per_sec": plain_execs_med,
             "mutforge_execs_per_sec": mf_execs_med,
         },
@@ -221,23 +318,33 @@ def main() -> int:
         )
     markdown += [
         "",
-        f"Median branch delta: **{br_delta:+.2f} pp** (plain {plain_br_med:.2f}% vs mutforge {mf_br_med:.2f}%); "
+        f"Setup: **{args.initial_seeds} shared valid seed(s)** + "
+        f"**{'shared ' + str(dict_token_count) + '-token dict' if shared_dict else 'no dict'}**, "
+        f"**{args.runs}x{args.duration}s**.",
+        "",
+        f"Median branch delta: **{br_delta:+.2f} pp** (paired median **{paired_delta_med:+.2f} pp**, "
+        f"plain {plain_br_med:.2f}% vs mutforge {mf_br_med:.2f}%, exact permutation `p={exact_p:.4f}`); "
         f"median line delta: **{ln_delta:+.2f} pp** (plain {plain_ln_med:.2f}% vs mutforge {mf_ln_med:.2f}%); "
-        f"MutForge wins: **{wins}/{args.runs}**.",
+        f"record: **{wins}W / {ties}T / {losses}L**.",
         "",
         "Reproduce from the repository root on Linux/WSL2:",
         "",
         "```bash",
         "setarch x86_64 -R python3 benchmarks/c-ares/run_evidence.py \\",
         f"  ./build {documented_output} \\",
-        f"  --duration {args.duration} --runs {args.runs} --seed-base {args.seed_base} --overwrite",
+        f"  --duration {args.duration} --runs {args.runs} --seed-base {args.seed_base} "
+        f"--initial-seeds {args.initial_seeds} "
+        f"{'--shared-dict --max-dict-tokens ' + str(args.max_dict_tokens) if args.shared_dict else '--no-shared-dict'} "
+        "--overwrite",
         "```",
         "",
     ]
     (output / "README.md").write_text("\n".join(markdown), encoding="utf-8")
     print(
         f"all_complete={all_complete} median_branch_delta_pp={br_delta:+.2f} "
-        f"median_line_delta_pp={ln_delta:+.2f} wins={wins}/{args.runs}"
+        f"paired_delta_med_pp={paired_delta_med:+.2f} exact_p={exact_p:.4f} "
+        f"median_line_delta_pp={ln_delta:+.2f} record={wins}W/{ties}T/{losses}L "
+        f"execs_med={int(plain_execs_med)} vs {int(mf_execs_med)}"
     )
     return 0 if all_complete else 1
 

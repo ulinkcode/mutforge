@@ -14,6 +14,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef __APPLE__
+#include <sys/resource.h>
+#endif
 
 namespace {
 
@@ -59,6 +62,13 @@ struct CaseConfig {
 };
 
 std::optional<uint64_t> peak_rss_kib() {
+#ifdef __APPLE__
+    struct rusage ru {};
+    if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+        return static_cast<uint64_t>(ru.ru_maxrss) / 1024ULL;
+    }
+    return std::nullopt;
+#else
     std::ifstream ifs("/proc/self/status");
     std::string line;
     while (std::getline(ifs, line)) {
@@ -71,6 +81,7 @@ std::optional<uint64_t> peak_rss_kib() {
         }
     }
     return std::nullopt;
+#endif
 }
 
 } // namespace
@@ -78,17 +89,23 @@ std::optional<uint64_t> peak_rss_kib() {
 int main(int argc, char** argv) {
     const fs::path root = fs::path(MUTFORGE_SOURCE_DIR);
     const std::vector<CaseConfig> all_cases = {
-        {"modbus_rtu", root / "examples/modbus_rtu.spec.json"},
-        {"png", root / "examples/png.spec.json"},
+        {"modbus_rtu", root / "specs/network/modbus_rtu.spec.json"},
+        {"png", root / "specs/files/png.spec.json"},
         {"demo_proto", root / "targets/demo_proto/demo_proto.spec.json"},
-        {"dns", root / "examples/dns.spec.json"},
-        {"mqtt", root / "examples/mqtt.spec.json"},
+        {"dns", root / "specs/network/dns.spec.json"},
+        {"mqtt", root / "specs/network/mqtt.spec.json"},
     };
     std::string selected = "all";
     size_t iterations = 100000;
+    bool in_place = true;
+    bool adaptive = true;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--case" && i + 1 < argc) {
             selected = argv[++i];
+        } else if (std::string_view(argv[i]) == "--no-inplace") {
+            in_place = false;
+        } else if (std::string_view(argv[i]) == "--no-adaptive") {
+            adaptive = false;
         } else if (std::string_view(argv[i]) == "--iterations" && i + 1 < argc) {
             try {
                 size_t used = 0;
@@ -103,7 +120,7 @@ int main(int argc, char** argv) {
             }
         } else {
             std::cerr << "Usage: mutforge_mutator_microbench [--case modbus_rtu|png|demo_proto|dns|mqtt|all] "
-                         "[--iterations N]\n";
+                         "[--iterations N] [--no-inplace] [--no-adaptive]\n";
             return 2;
         }
     }
@@ -122,33 +139,54 @@ int main(int argc, char** argv) {
             continue;
         }
         const FrameSpec spec = FrameSpec::load_file(c.spec.string());
-        const StructureMutator mut(spec);
+        MutatorConfig mcfg;
+        mcfg.in_place_fast_path = in_place;
+        mcfg.adaptive_scheduler = adaptive;
+        const StructureMutator mut(spec, mcfg);
         const std::vector<uint8_t> initial = mut.generate_bytes(0x12345678ULL, spec.max_frame_size);
         std::vector<uint8_t> data = initial;
         data.resize(std::max<size_t>(spec.max_frame_size, 1));
         size_t size = initial.size();
         raw_state = 0x9e3779b9U;
+        const size_t sample_stride = std::max<size_t>(1, iterations / 200);
+        size_t sampled = 0;
+        size_t sampled_valid = 0;
         const double start = monotonic_sec();
         for (size_t i = 0; i < iterations; ++i) {
             size = mut.mutate(data.data(), size, spec.max_frame_size, static_cast<uint32_t>(i + 1),
                               &deterministic_raw_mutate);
         }
         const double elapsed = std::max(monotonic_sec() - start, 1e-9);
+        const auto timed_stats = mut.stats_snapshot();
 
+        const StructureMutator mut_semantic(spec, mcfg);
         data = initial;
         data.resize(std::max<size_t>(spec.max_frame_size, 1));
         size_t semantic_size = initial.size();
         raw_state = 0x9e3779b9U;
         uint64_t hash = 14695981039346656037ULL;
         for (size_t i = 0; i < iterations; ++i) {
-            semantic_size = mut.mutate(data.data(), semantic_size, spec.max_frame_size, static_cast<uint32_t>(i + 1),
-                                       &deterministic_raw_mutate);
+            semantic_size = mut_semantic.mutate(data.data(), semantic_size, spec.max_frame_size,
+                                                static_cast<uint32_t>(i + 1), &deterministic_raw_mutate);
             hash = fnv1a_update(hash, std::span<const uint8_t>(data.data(), semantic_size));
+            if (i % sample_stride == 0 && sampled < 200) {
+                ++sampled;
+                if (validate_sample_strict(spec, std::span<const uint8_t>(data.data(), semantic_size))) {
+                    ++sampled_valid;
+                }
+            }
         }
         if (semantic_size != size) {
             std::cerr << "timed/semantic final size mismatch for " << c.name << "\n";
             return 1;
         }
+
+        const double total_ops = static_cast<double>(std::max<uint64_t>(timed_stats.total_calls, 1));
+        const double inplace_pct = 100.0 * static_cast<double>(timed_stats.inplace_calls) / total_ops;
+        const double structural_pct = 100.0 * static_cast<double>(timed_stats.structural_calls) / total_ops;
+        const double raw_pct = 100.0 * static_cast<double>(timed_stats.raw_calls) / total_ops;
+        const double valid_pct =
+            sampled > 0 ? (100.0 * static_cast<double>(sampled_valid) / static_cast<double>(sampled)) : 0.0;
 
         char hex[17];
         std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash));
@@ -157,12 +195,19 @@ int main(int argc, char** argv) {
         item["ns_per_op"] = (elapsed * 1e9) / static_cast<double>(iterations);
         item["ops_per_sec"] = static_cast<double>(iterations) / elapsed;
         item["final_size"] = static_cast<uint64_t>(size);
+        item["inplace_pct"] = inplace_pct;
+        item["structural_pct"] = structural_pct;
+        item["raw_pct"] = raw_pct;
+        item["sampled_valid_pct"] = valid_pct;
+        item["sampled_count"] = static_cast<uint64_t>(sampled);
         item["trajectory_fnv1a"] = std::string(hex);
         cases_arr.as_array().push_back(std::move(item));
     }
 
     Json out = Json::object();
-    out["schema_version"] = 1;
+    out["schema_version"] = 2;
+    out["adaptive_scheduler"] = adaptive;
+    out["in_place_fast_path"] = in_place;
     out["iterations"] = static_cast<uint64_t>(iterations);
     out["cases"] = std::move(cases_arr);
     if (auto rss = peak_rss_kib()) {
