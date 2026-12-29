@@ -10,7 +10,7 @@ RUN apt-get update \
 ARG LIBMODBUS_COMMIT=5190e5e141780ae481f24be16d7b39a5f3ad8f8f
 
 WORKDIR /opt/mutforge
-COPY CMakeLists.txt ./
+COPY LICENSE NOTICE CMakeLists.txt ./
 COPY cmake ./cmake
 COPY include ./include
 COPY src ./src
@@ -18,7 +18,7 @@ COPY specs ./specs
 COPY benchmarks/libmodbus ./benchmarks/libmodbus
 
 RUN CC=clang CXX=clang++ cmake -S . -B /opt/mutforge-build -G Ninja \
-      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCMAKE_BUILD_TYPE=Release \
       -DMUTFORGE_BUILD_TESTS=OFF \
       -DMUTFORGE_BUILD_DEMO_FUZZERS=OFF \
     && cmake --build /opt/mutforge-build -j"$(nproc)"
@@ -26,7 +26,11 @@ RUN CC=clang CXX=clang++ cmake -S . -B /opt/mutforge-build -G Ninja \
 RUN git clone --depth 1 --branch v3.1.11 \
       https://github.com/stephane/libmodbus.git /opt/libmodbus-src \
     && test "$(git -C /opt/libmodbus-src rev-parse HEAD)" = "$LIBMODBUS_COMMIT" \
-    && test -z "$(git -C /opt/libmodbus-src status --porcelain)"
+    && test -z "$(git -C /opt/libmodbus-src status --porcelain)" \
+    && mkdir -p /opt/libmodbus-work \
+    && ln -sfn /opt/libmodbus-src /opt/libmodbus-work/libmodbus \
+    && MUTFORGE_MODBUS_WORK=/opt/libmodbus-work MUTFORGE_BUILD_ONLY=1 \
+       bash /opt/mutforge/benchmarks/libmodbus/run_bench.sh /opt/mutforge-build 0
 
 COPY benchmarks/libmodbus/quickstart.sh /usr/local/bin/quickstart
 RUN chmod +x /usr/local/bin/quickstart

@@ -277,6 +277,41 @@ def main() -> int:
             False,
             {"name": "bad_align", "fields": [{"name": "p", "type": "align", "alignment": 0}]},
         ),
+        (
+            "valid_v08_scale_crc32c_sha256",
+            True,
+            {
+                "name": "ok_v08",
+                "fields": [
+                    {"name": "n", "type": "length_of", "width": 1, "target": "b", "scale_div": 2},
+                    {"name": "b", "type": "bytes", "length_field": "n", "min_len": 2, "max_len": 16},
+                    {"name": "c", "type": "checksum", "algo": "crc32c", "endian": "le", "from": "b", "to": "b"},
+                    {"name": "h", "type": "checksum", "algo": "sha256", "from": "b", "to": "b"},
+                ],
+            },
+        ),
+        (
+            "invalid_v08_scale_zero",
+            False,
+            {
+                "name": "bad_v08_scale",
+                "fields": [
+                    {"name": "n", "type": "length_of", "width": 1, "target": "b", "scale_mul": 0},
+                    {"name": "b", "type": "bytes", "length_field": "n"},
+                ],
+            },
+        ),
+        (
+            "invalid_v08_bias_huge",
+            False,
+            {
+                "name": "bad_v08_bias",
+                "fields": [
+                    {"name": "n", "type": "length_of", "width": 2, "target": "b", "bias": 999999999},
+                    {"name": "b", "type": "bytes", "length_field": "n"},
+                ],
+            },
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="mf_schema_parity_") as tmp:

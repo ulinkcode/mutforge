@@ -1,4 +1,4 @@
-#include <mutforge/process.hpp>
+#include "process.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -33,7 +33,8 @@ void forward_cancel_signal(int sig) noexcept {
     g_interrupted_sig = sig;
     const pid_t pgid = static_cast<pid_t>(g_active_child_pgid);
     if (pgid > 0) {
-        kill(-pgid, SIGKILL);
+        // Send SIGTERM first so LLVM profraw / stats dumps can flush gracefully; parent escalates to SIGKILL.
+        kill(-pgid, SIGTERM);
     }
 }
 
@@ -84,11 +85,26 @@ void set_nonblocking(int fd) noexcept {
     }
 }
 
+#ifndef __linux__
 void set_cloexec(int fd) noexcept {
     int flags = fcntl(fd, F_GETFD, 0);
     if (flags >= 0) {
         (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
     }
+}
+#endif
+
+int create_cloexec_pipe(int fds[2]) noexcept {
+#ifdef __linux__
+    return pipe2(fds, O_CLOEXEC);
+#else
+    if (pipe(fds) != 0) {
+        return -1;
+    }
+    set_cloexec(fds[0]);
+    set_cloexec(fds[1]);
+    return 0;
+#endif
 }
 
 void append_capped(std::string& dst, const char* data, size_t n, size_t cap, bool& truncated) {
@@ -118,18 +134,16 @@ ProcessResult run_process(const std::vector<std::string>& argv,
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
     int exec_pipe[2] = {-1, -1};
-    if (pipe(out_pipe) != 0) {
+    if (create_cloexec_pipe(out_pipe) != 0) {
         throw std::runtime_error("run_process: pipe() failed");
     }
-    if (pipe(exec_pipe) != 0) {
+    if (create_cloexec_pipe(exec_pipe) != 0) {
         close(out_pipe[0]);
         close(out_pipe[1]);
         throw std::runtime_error("run_process: exec pipe() failed");
     }
-    set_cloexec(exec_pipe[0]);
-    set_cloexec(exec_pipe[1]);
 
-    if (!capture_stderr && pipe(err_pipe) != 0) {
+    if (!capture_stderr && create_cloexec_pipe(err_pipe) != 0) {
         close(out_pipe[0]);
         close(out_pipe[1]);
         close(exec_pipe[0]);
@@ -295,12 +309,18 @@ ProcessResult run_process(const std::vector<std::string>& argv,
 
     bool out_open = true;
     bool err_open = !capture_stderr;
+    int64_t cancel_term_sent_ms = -1;
 
     while (out_open || err_open) {
         if (g_interrupted_sig != 0) {
-            kill(-pid, SIGKILL);
-            kill(pid, SIGKILL);
-            break;
+            if (cancel_term_sent_ms < 0) {
+                cancel_term_sent_ms = monotonic_ms();
+                kill(-pid, SIGTERM);
+            } else if (monotonic_ms() - cancel_term_sent_ms >= 200) {
+                kill(-pid, SIGKILL);
+                kill(pid, SIGKILL);
+                break;
+            }
         }
         int poll_ms = 200;
         if (timeout_sec > 0) {
@@ -376,6 +396,7 @@ ProcessResult run_process(const std::vector<std::string>& argv,
     while (!reaped) {
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) {
+            g_active_child_pgid = 0; // guard against PID reuse immediately upon reap
             reaped = true;
             break;
         }
@@ -383,11 +404,17 @@ ProcessResult run_process(const std::vector<std::string>& argv,
             if (errno == EINTR) {
                 continue;
             }
+            g_active_child_pgid = 0;
             break;
         }
         if (g_interrupted_sig != 0) {
-            kill(-pid, SIGKILL);
-            kill(pid, SIGKILL);
+            if (cancel_term_sent_ms < 0) {
+                cancel_term_sent_ms = monotonic_ms();
+                kill(-pid, SIGTERM);
+            } else if (monotonic_ms() - cancel_term_sent_ms >= 200) {
+                kill(-pid, SIGKILL);
+                kill(pid, SIGKILL);
+            }
         } else if (timeout_sec > 0 && !killed_after_close) {
             const int64_t elapsed = monotonic_ms() - start_ms;
             const int64_t limit_ms = static_cast<int64_t>(timeout_sec) * 1000;

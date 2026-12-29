@@ -34,7 +34,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DMUTFORGE_ENABLE_SANITIZERS=ON \
             -DMUTFORGE_BUILD_DEMO_FUZZERS=ON \
-            -DMUTFORGE_BUILD_BENCHMARKS=ON
+            -DMUTFORGE_BUILD_BENCHMARKS=ON \
+            -DMUTFORGE_EMBED_SOURCE_DIR=ON
           cmake --build build -j"$(nproc)"
 
       - name: Run C++20 unit tests
@@ -44,6 +45,8 @@ jobs:
         run: |
           python3 -m py_compile contrib/agent/mcp/mutforge_mcp.py tests/test_mcp.py tests/test_schema_parity.py tests/test_cli_contracts.py benchmarks/run_ablation.py benchmarks/libmodbus/run_evidence.py benchmarks/c-ares/run_evidence.py
           sh -n scripts/install.sh
+          sh scripts/install.sh --help
+          sh scripts/install.sh --uninstall --prefix /tmp/mf_uninstall_smoke
           setarch x86_64 -R ./build/mutforge spec check-all
           setarch x86_64 -R python3 tests/test_schema_parity.py build/mutforge
           setarch x86_64 -R python3 tests/test_cli_contracts.py \
@@ -128,6 +131,8 @@ jobs:
 
       - name: Verify downstream find_package(mutforge) SDK (core + fuzzer_rt + combined ODR check)
         run: |
+          test -f /tmp/mf_install/share/mutforge/LICENSE
+          test -f /tmp/mf_install/share/mutforge/NOTICE
           test -f /tmp/mf_install/share/mutforge/framespec.schema.json
           test -f /tmp/mf_install/share/mutforge/specs/files/png.spec.json
           test -f /tmp/mf_install/share/mutforge/specs/files/zlib.spec.json
@@ -139,7 +144,7 @@ jobs:
           cat > /tmp/mf_consumer/CMakeLists.txt << 'EOF'
           cmake_minimum_required(VERSION 3.20)
           project(consumer LANGUAGES CXX)
-          find_package(mutforge 0.7 REQUIRED)
+          find_package(mutforge 0.8 REQUIRED)
           add_executable(consumer_rt main_rt.cpp)
           target_link_libraries(consumer_rt PRIVATE mutforge::fuzzer_rt)
           add_executable(consumer_core main_core.cpp)
@@ -234,7 +239,6 @@ jobs:
         run: |
           cmake -S . -B build-mac -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DMUTFORGE_BUILD_DEMO_FUZZERS=OFF \
             -DMUTFORGE_BUILD_TESTS=ON
           cmake --build build-mac -j"$(sysctl -n hw.ncpu)"
           ctest --test-dir build-mac --output-on-failure

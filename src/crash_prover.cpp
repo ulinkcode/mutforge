@@ -1,6 +1,6 @@
+#include "process.hpp"
 #include <mutforge/crash_prover.hpp>
 #include <mutforge/frame_spec.hpp>
-#include <mutforge/process.hpp>
 
 #include <sys/stat.h>
 
@@ -645,8 +645,10 @@ CrashReport prove_crash(const TargetInvocation& target, const std::string& input
     auto proc = run_process(argv,
                             {{"ASAN_OPTIONS", "detect_leaks=0:symbolize=1:abort_on_error=0"},
                              {"UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1"}},
-                            timeout_sec, true, true, {}, target.working_directory, stdin_file);
-    return parse_sanitizer_output(proc.output, proc.exit_code, proc.term_signal, proc.timed_out, proc.launch_failed);
+                            timeout_sec, false, true, {}, target.working_directory, stdin_file);
+    // Inspect stderr only so target stdout cannot spoof sanitizer crash signatures.
+    return parse_sanitizer_output(proc.stderr_output, proc.exit_code, proc.term_signal, proc.timed_out,
+                                  proc.launch_failed);
 }
 
 CrashReport prove_crash(const std::string& binary_path, const std::string& input_path, int timeout_sec,
@@ -698,7 +700,7 @@ bool minimize_crash_input(const TargetInvocation& target, const std::string& inp
         return false;
     }
 
-    TempFileGuard tmp_guard{abs_out + ".ddmin.tmp"};
+    TempFileGuard tmp_guard{abs_out + ".ddmin." + std::to_string(::getpid()) + ".tmp"};
     auto same_crash = [&](const std::vector<uint8_t>& cand) -> bool {
         if (!write_binary_file(tmp_guard.path, cand)) {
             return false;

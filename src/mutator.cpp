@@ -13,9 +13,45 @@
 #include <mutex>
 #include <stdexcept>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 namespace mutforge {
 
 namespace {
+
+inline void cpu_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    asm volatile("yield" ::: "memory");
+#endif
+}
+
+inline void spin_lock(std::atomic_flag& flag) noexcept {
+    while (flag.test_and_set(std::memory_order_acquire)) {
+        while (flag.test(std::memory_order_relaxed)) {
+            cpu_pause();
+        }
+    }
+}
+
+inline void spin_unlock(std::atomic_flag& flag) noexcept { flag.clear(std::memory_order_release); }
+
+double gain_factor(uint64_t g) noexcept {
+    if (g == 0) {
+        return 1.0;
+    }
+    static const auto lut = []() {
+        std::array<double, 64> t{};
+        for (size_t i = 0; i < t.size(); ++i) {
+            t[i] = 1.0 + 0.25 * std::log1p(static_cast<double>(i));
+        }
+        return t;
+    }();
+    return (g < lut.size()) ? lut[static_cast<size_t>(g)] : (1.0 + 0.25 * std::log1p(static_cast<double>(g)));
+}
 
 using internal::bit_mask;
 using internal::CompiledField;
@@ -180,7 +216,7 @@ uint64_t random_varint_for_field(const FieldSpec& f, Rng& rng, bool strict_valid
     }
     // Bias toward smaller varints during generation so frames stay compact.
     if (hi - lo > 65535ULL && rng.uniform(2) == 0) {
-        return lo + rng.uniform(std::min<uint64_t>(hi - lo + 1ULL, 4096ULL));
+        return lo + rng.uniform(4096ULL);
     }
     return rng.range(lo, hi);
 }
@@ -584,7 +620,19 @@ void generate_values_into(const CompiledSpec& plan, std::vector<FieldValue>& val
                 (f.transform == TransformKind::Zlib) ? ((f.max_len > 11) ? (f.max_len - 11) : 0) : f.max_len;
             const size_t eff_min = std::min<size_t>(f.min_len, wire_max);
             const size_t cap = std::min<size_t>(wire_max, std::max<size_t>(eff_min, base_cap));
-            const size_t len = static_cast<size_t>(rng.range(eff_min, cap));
+            size_t len = static_cast<size_t>(rng.range(eff_min, cap));
+            if (cf.length_align_step > 1 && f.transform != TransformKind::Zlib) {
+                const size_t step = cf.length_align_step;
+                const size_t down = (len / step) * step;
+                if (down >= eff_min) {
+                    len = down;
+                } else {
+                    const size_t up = ((eff_min + step - 1) / step) * step;
+                    if (up <= wire_max) {
+                        len = up;
+                    }
+                }
+            }
             val.bytes_val.resize(len);
             if (f.charset != StringCharset::Any) {
                 for (auto& b : val.bytes_val) {
@@ -741,12 +789,35 @@ bool mutate_single_field(const CompiledSpec& plan, std::vector<FieldValue>& valu
         }
         break;
     }
-    case FieldKind::Bytes:
-        mutate_bytes_vec(val.bytes_val, f.min_len, f.max_len, rng, raw_mutator, raw_scratch, dict, f.charset);
-        if (f.transform == TransformKind::Zlib) {
-            val.raw_transform_passthrough = false;
+    case FieldKind::Bytes: {
+        if (f.transform == TransformKind::Zlib && val.raw_transform_passthrough) {
+            // Preserve real compressed streams (e.g. Huffman/LZ77 deflate) without double-wrapping in stored blocks.
+            mutate_bytes_vec(val.bytes_val, f.min_len, f.max_len, rng, raw_mutator, raw_scratch, dict, f.charset);
+        } else if (f.transform == TransformKind::Zlib) {
+            const size_t wire_max = (f.max_len > 11) ? (f.max_len - 11) : 0;
+            const size_t eff_min = std::min<size_t>(f.min_len, wire_max);
+            mutate_bytes_vec(val.bytes_val, eff_min, wire_max, rng, raw_mutator, raw_scratch, dict, f.charset);
+        } else {
+            mutate_bytes_vec(val.bytes_val, f.min_len, f.max_len, rng, raw_mutator, raw_scratch, dict, f.charset);
+            if (cf.length_align_step > 1 && (val.bytes_val.size() % cf.length_align_step) != 0) {
+                const size_t step = cf.length_align_step;
+                const size_t down = (val.bytes_val.size() / step) * step;
+                const size_t target =
+                    (down >= f.min_len) ? down : std::min(f.max_len, ((val.bytes_val.size() + step - 1) / step) * step);
+                if (target < val.bytes_val.size()) {
+                    val.bytes_val.resize(target);
+                } else if (target > val.bytes_val.size()) {
+                    const size_t old = val.bytes_val.size();
+                    val.bytes_val.resize(target);
+                    for (size_t k = old; k < target; ++k) {
+                        val.bytes_val[k] = (f.charset != StringCharset::Any) ? random_charset_byte(f.charset, rng)
+                                                                             : static_cast<uint8_t>(rng.uniform(256));
+                    }
+                }
+            }
         }
         break;
+    }
     case FieldKind::JsonBlock: {
         Json doc = f.json_template.is_null() ? Json::object() : f.json_template;
         if (!val.bytes_val.empty()) {
@@ -1934,20 +2005,28 @@ Json MutatorStatsSnapshot::to_json() const {
 }
 
 namespace {
-std::mutex g_embedded_spec_mu;
-std::string g_embedded_spec_json;
+struct EmbeddedSpecStorage {
+    std::mutex mu;
+    std::string json;
+};
+EmbeddedSpecStorage& embedded_spec_storage() {
+    static EmbeddedSpecStorage s;
+    return s;
+}
 } // namespace
 
 namespace internal {
 std::string get_embedded_spec_json() {
-    std::lock_guard<std::mutex> lk(g_embedded_spec_mu);
-    return g_embedded_spec_json;
+    auto& s = embedded_spec_storage();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.json;
 }
 } // namespace internal
 
 void register_embedded_spec(std::string_view spec_json) {
-    std::lock_guard<std::mutex> lk(g_embedded_spec_mu);
-    g_embedded_spec_json.assign(spec_json.data(), spec_json.size());
+    auto& s = embedded_spec_storage();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.json.assign(spec_json.data(), spec_json.size());
 }
 
 MutatorConfig mutator_config_from_env() noexcept {
@@ -2135,11 +2214,10 @@ void StructureMutator::record_external_corpus_gain() const noexcept {
         return;
     }
     auto& st = impl_->ohcra;
-    while (st.lock.test_and_set(std::memory_order_acquire)) {
-    }
+    spin_lock(st.lock);
     const uint16_t fld = st.last_field;
     st.credit(static_cast<uint8_t>(1U << st.last_arm), &fld, 1);
-    st.lock.clear(std::memory_order_release);
+    spin_unlock(st.lock);
 }
 
 MutatorStatsSnapshot StructureMutator::stats_snapshot() const {
@@ -2148,8 +2226,7 @@ MutatorStatsSnapshot StructureMutator::stats_snapshot() const {
     }
     auto& st = impl_->ohcra;
     MutatorStatsSnapshot snap;
-    while (st.lock.test_and_set(std::memory_order_acquire)) {
-    }
+    spin_lock(st.lock);
     snap.total_calls = st.total_calls;
     snap.inplace_calls = st.inplace_calls;
     snap.structural_calls = st.structural_calls;
@@ -2164,7 +2241,7 @@ MutatorStatsSnapshot StructureMutator::stats_snapshot() const {
             ranked.emplace_back(impl_->plan->global_field_names[i], g);
         }
     }
-    st.lock.clear(std::memory_order_release);
+    spin_unlock(st.lock);
     std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     if (ranked.size() > 10) {
         ranked.resize(10);
@@ -2242,13 +2319,12 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
     const bool raw_eligible = (raw_mutator != nullptr && size > 0 && cfg.raw_fallback_percent > 0);
     uint64_t h_in = 0;
     if (use_ohcra) {
-        h_in = (size > 0) ? fast_hash64(data, size) : 0;
+        h_in = (!cfg.external_credit_only && size > 0) ? fast_hash64(data, size) : 0;
         auto& st = impl_->ohcra;
-        while (st.lock.test_and_set(std::memory_order_acquire)) {
-        }
+        spin_lock(st.lock);
         st.observe_input(h_in, cfg.external_credit_only);
         chosen_arm = st.select_arm(inplace_eligible, raw_eligible, cfg.raw_fallback_percent, rng);
-        st.lock.clear(std::memory_order_release);
+        spin_unlock(st.lock);
     } else {
         if (raw_eligible && cfg.raw_fallback_percent > 0 && rng.uniform(100) < cfg.raw_fallback_percent) {
             chosen_arm = 2;
@@ -2262,12 +2338,11 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
     if (chosen_arm == 2 && raw_eligible) {
         const size_t out_len = raw_mutator(data, size, max_size);
         if (use_ohcra) {
-            const uint64_t h_out = fast_hash64(data, out_len);
+            const uint64_t h_out = (!cfg.external_credit_only) ? fast_hash64(data, out_len) : 0;
             auto& st = impl_->ohcra;
-            while (st.lock.test_and_set(std::memory_order_acquire)) {
-            }
+            spin_lock(st.lock);
             st.observe_output(2, 0xFFFFU, h_out, false);
-            st.lock.clear(std::memory_order_release);
+            spin_unlock(st.lock);
         }
         return out_len;
     }
@@ -2279,7 +2354,10 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
         const double boost = (gid < impl_->field_boosts.size()) ? impl_->field_boosts[gid] : 1.0;
         if (use_ohcra) {
             const uint64_t g = impl_->ohcra.get_field_gain(gid);
-            return boost * (1.0 + 0.25 * std::log1p(static_cast<double>(g)));
+            if (g == 0) {
+                return boost;
+            }
+            return boost * gain_factor(g);
         }
         return boost;
     };
@@ -2346,12 +2424,11 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
                     }
                 }
                 if (use_ohcra) {
-                    const uint64_t h_out = fast_hash64(data, size);
+                    const uint64_t h_out = (!cfg.external_credit_only) ? fast_hash64(data, size) : 0;
                     auto& st = impl_->ohcra;
-                    while (st.lock.test_and_set(std::memory_order_acquire)) {
-                    }
+                    spin_lock(st.lock);
                     st.observe_output(0, picked_gid, h_out, true);
-                    st.lock.clear(std::memory_order_release);
+                    spin_unlock(st.lock);
                 }
                 if (lease.is_shared() && ((++ws.calls_since_bound & 255U) == 0U)) {
                     ws.shrink_if_oversized(spec);
@@ -2362,23 +2439,22 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
         // Record failed Arm 0 pull so D-UCB never locks permanently onto a failing fast path.
         if (use_ohcra) {
             auto& st = impl_->ohcra;
-            while (st.lock.test_and_set(std::memory_order_acquire)) {
-            }
+            spin_lock(st.lock);
             st.record_failed_inplace();
-            st.lock.clear(std::memory_order_release);
+            spin_unlock(st.lock);
         }
     }
 
     if (size == 0 || !internal::parse_values_compiled(plan, std::span<const uint8_t>(data, size), ws.inst)) {
-        if (raw_eligible && rng.uniform(2) == 0) {
+        // Keep valuable unparseable corpus entries 85% of the time when raw_mutator is enabled.
+        if (raw_eligible && rng.uniform(20) < 17) {
             const size_t out_len = raw_mutator(data, size, max_size);
             if (use_ohcra) {
-                const uint64_t h_out = fast_hash64(data, out_len);
+                const uint64_t h_out = (!cfg.external_credit_only) ? fast_hash64(data, out_len) : 0;
                 auto& st = impl_->ohcra;
-                while (st.lock.test_and_set(std::memory_order_acquire)) {
-                }
+                spin_lock(st.lock);
                 st.observe_output(2, 0xFFFFU, h_out, false);
-                st.lock.clear(std::memory_order_release);
+                spin_unlock(st.lock);
             }
             return out_len;
         }
@@ -2467,12 +2543,11 @@ size_t StructureMutator::mutate(uint8_t* data, size_t size, size_t max_size, uin
         std::memcpy(data, ws.serialized.bytes.data(), out_len);
     }
     if (use_ohcra) {
-        const uint64_t h_out = fast_hash64(data, out_len);
+        const uint64_t h_out = (!cfg.external_credit_only) ? fast_hash64(data, out_len) : 0;
         auto& st = impl_->ohcra;
-        while (st.lock.test_and_set(std::memory_order_acquire)) {
-        }
+        spin_lock(st.lock);
         st.observe_output(1, picked_gid, h_out, false);
-        st.lock.clear(std::memory_order_release);
+        spin_unlock(st.lock);
     }
     if (lease.is_shared() && ((++ws.calls_since_bound & 255U) == 0U)) {
         ws.shrink_if_oversized(spec);
@@ -2527,8 +2602,7 @@ size_t StructureMutator::crossover(std::span<const uint8_t> data1, std::span<con
         return out_bytes.size();
     }
 
-    const bool allow_shared = data1.size() <= spec.max_frame_size && data2.size() <= spec.max_frame_size;
-    WorkspaceLease lease(impl_->ws_busy, impl_->ws, allow_shared);
+    WorkspaceLease lease(impl_->ws_busy, impl_->ws, true);
     MutatorWorkspace& ws = lease.get();
 
     const bool ok_a = internal::parse_values_compiled(plan, data1, ws.inst);
@@ -2553,6 +2627,13 @@ size_t StructureMutator::crossover(std::span<const uint8_t> data1, std::span<con
     internal::serialize_values_compiled(plan, ws.child, true, ws.serialized, ws.ser_ws);
     if (ws.serialized.bytes.size() > max_out_size) {
         return 0;
+    }
+    if (impl_->cfg.adaptive_scheduler) {
+        auto& st = impl_->ohcra;
+        spin_lock(st.lock);
+        st.last_arm = 1;
+        st.last_field = 0xFFFFU;
+        spin_unlock(st.lock);
     }
     if (!ws.serialized.bytes.empty()) {
         std::memcpy(out, ws.serialized.bytes.data(), ws.serialized.bytes.size());

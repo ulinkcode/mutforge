@@ -296,4 +296,34 @@ MF_TEST(minimize_crash_input_ddmin_fallback_for_standalone_binary) {
     fs::remove_all(tmp_dir, ec);
 }
 
+MF_TEST(stdout_sanitizer_spoof_with_zero_exit_is_clean) {
+    namespace fs = std::filesystem;
+    if (!fs::exists("/bin/sh")) {
+        return;
+    }
+    const fs::path tmp_dir = fs::temp_directory_path() / "mutforge_test_spoof_stdout";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+
+    const fs::path script = tmp_dir / "echo_asan.sh";
+    {
+        std::ofstream ofs(script);
+        ofs << "#!/bin/sh\n"
+            << "echo '==1==ERROR: AddressSanitizer: heap-buffer-overflow'\n"
+            << "exit 0\n";
+    }
+    fs::permissions(script, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
+                    fs::perm_options::replace);
+    const fs::path poc = tmp_dir / "in.bin";
+    {
+        std::ofstream ofs(poc, std::ios::binary);
+        ofs << "hello";
+    }
+    auto rep = prove_crash(script.string(), poc.string(), 5);
+    MF_EXPECT(!rep.crashed);
+    MF_EXPECT_EQ(crash_outcome_name(rep.outcome), std::string_view("clean_exit"));
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() { return mutforge::test::run_all(); }

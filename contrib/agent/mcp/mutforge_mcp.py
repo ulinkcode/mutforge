@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency stdio MCP server exposing MutForge's 4 high-level workflows.
 
-For lowest token overhead, prefer the CLI-first Agent Skill (`mutforge setup skill install`).
+For lowest token overhead, prefer the CLI-first Agent Skill (`contrib/agent/skills/mutforge-fuzz/SKILL.md`).
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import time
 from collections import deque
 from typing import Any
 
-SERVER_INFO = {"name": "mutforge-mcp", "version": "0.7.0"}
+SERVER_INFO = {"name": "mutforge-mcp", "version": "0.8.0"}
 PROTOCOL_VERSION = "2024-11-05"
 MAX_CANCELLED_IDS = 1024
 

@@ -138,10 +138,47 @@ uint8_t xor8(std::span<const uint8_t> data) noexcept {
     return acc;
 }
 
+uint32_t crc32c(std::span<const uint8_t> data) noexcept {
+    static const auto tables = []() {
+        std::array<std::array<uint32_t, 256>, 4> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1U) ? (0x82F63B78U ^ (c >> 1U)) : (c >> 1U);
+            }
+            t[0][i] = c;
+        }
+        for (uint32_t i = 0; i < 256; ++i) {
+            for (size_t s = 1; s < 4; ++s) {
+                const uint32_t prev = t[s - 1][i];
+                t[s][i] = (prev >> 8U) ^ t[0][prev & 0xFFU];
+            }
+        }
+        return t;
+    }();
+    uint32_t crc = 0xFFFFFFFFU;
+    size_t i = 0;
+    const size_t n = data.size();
+    while (i + 4 <= n) {
+        const uint32_t d = static_cast<uint32_t>(data[i]) | (static_cast<uint32_t>(data[i + 1]) << 8U) |
+                           (static_cast<uint32_t>(data[i + 2]) << 16U) | (static_cast<uint32_t>(data[i + 3]) << 24U);
+        crc ^= d;
+        crc = tables[3][crc & 0xFFU] ^ tables[2][(crc >> 8U) & 0xFFU] ^ tables[1][(crc >> 16U) & 0xFFU] ^
+              tables[0][(crc >> 24U) & 0xFFU];
+        i += 4;
+    }
+    while (i < n) {
+        crc = tables[0][(crc ^ data[i++]) & 0xFFU] ^ (crc >> 8U);
+    }
+    return ~crc;
+}
+
 uint64_t compute_checksum(ChecksumKind kind, std::span<const uint8_t> data) noexcept {
     switch (kind) {
     case ChecksumKind::Crc32Ieee:
         return crc32_ieee(data);
+    case ChecksumKind::Crc32c:
+        return crc32c(data);
     case ChecksumKind::Crc16Modbus:
         return crc16_modbus(data);
     case ChecksumKind::Adler32:
@@ -152,13 +189,18 @@ uint64_t compute_checksum(ChecksumKind kind, std::span<const uint8_t> data) noex
         return inet_csum16(data);
     case ChecksumKind::Xor8:
         return xor8(data);
+    case ChecksumKind::Sha256:
+        return 0; // 32-byte digest; handled via sha256_bytes()
     }
     return 0;
 }
 
 size_t checksum_width(ChecksumKind kind) noexcept {
     switch (kind) {
+    case ChecksumKind::Sha256:
+        return 32;
     case ChecksumKind::Crc32Ieee:
+    case ChecksumKind::Crc32c:
     case ChecksumKind::Adler32:
         return 4;
     case ChecksumKind::Crc16Modbus:
@@ -174,6 +216,10 @@ size_t checksum_width(ChecksumKind kind) noexcept {
 bool parse_checksum_kind(std::string_view name, ChecksumKind& out) noexcept {
     if (name == "crc32_ieee" || name == "crc32") {
         out = ChecksumKind::Crc32Ieee;
+        return true;
+    }
+    if (name == "crc32c") {
+        out = ChecksumKind::Crc32c;
         return true;
     }
     if (name == "crc16_modbus") {
@@ -196,6 +242,10 @@ bool parse_checksum_kind(std::string_view name, ChecksumKind& out) noexcept {
         out = ChecksumKind::Xor8;
         return true;
     }
+    if (name == "sha256") {
+        out = ChecksumKind::Sha256;
+        return true;
+    }
     return false;
 }
 
@@ -203,6 +253,8 @@ std::string_view checksum_kind_name(ChecksumKind kind) noexcept {
     switch (kind) {
     case ChecksumKind::Crc32Ieee:
         return "crc32_ieee";
+    case ChecksumKind::Crc32c:
+        return "crc32c";
     case ChecksumKind::Crc16Modbus:
         return "crc16_modbus";
     case ChecksumKind::Adler32:
@@ -213,6 +265,8 @@ std::string_view checksum_kind_name(ChecksumKind kind) noexcept {
         return "inet_csum16";
     case ChecksumKind::Xor8:
         return "xor8";
+    case ChecksumKind::Sha256:
+        return "sha256";
     }
     return "crc32_ieee";
 }
@@ -242,7 +296,7 @@ class Sha256 {
         }
     }
 
-    std::string final_hex() noexcept {
+    std::array<uint8_t, 32> final_bytes() noexcept {
         buf_[buf_len_++] = 0x80U;
         if (buf_len_ > 56) {
             while (buf_len_ < 64)
@@ -257,12 +311,25 @@ class Sha256 {
         }
         transform(buf_.data());
 
-        char out[65];
+        std::array<uint8_t, 32> out{};
         for (size_t i = 0; i < 8; ++i) {
-            std::snprintf(out + i * 8, 9, "%08x", h_[i]);
+            out[i * 4] = static_cast<uint8_t>((h_[i] >> 24U) & 0xFFU);
+            out[i * 4 + 1] = static_cast<uint8_t>((h_[i] >> 16U) & 0xFFU);
+            out[i * 4 + 2] = static_cast<uint8_t>((h_[i] >> 8U) & 0xFFU);
+            out[i * 4 + 3] = static_cast<uint8_t>(h_[i] & 0xFFU);
         }
-        out[64] = '\0';
-        return std::string(out, 64);
+        return out;
+    }
+
+    std::string final_hex() noexcept {
+        const auto digest = final_bytes();
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out(64, '0');
+        for (size_t i = 0; i < 32; ++i) {
+            out[i * 2] = kHex[(digest[i] >> 4U) & 0x0FU];
+            out[i * 2 + 1] = kHex[digest[i] & 0x0FU];
+        }
+        return out;
     }
 
   private:
@@ -324,6 +391,14 @@ class Sha256 {
 };
 
 } // namespace
+
+std::array<uint8_t, 32> sha256_bytes(std::span<const uint8_t> data) noexcept {
+    Sha256 ctx;
+    if (!data.empty()) {
+        ctx.update(data.data(), data.size());
+    }
+    return ctx.final_bytes();
+}
 
 std::string sha256_hex(std::span<const uint8_t> data) {
     Sha256 ctx;

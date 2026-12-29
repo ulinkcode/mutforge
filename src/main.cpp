@@ -5,7 +5,7 @@
 #include <vector>
 
 #ifndef MUTFORGE_VERSION
-#define MUTFORGE_VERSION "0.7.0"
+#define MUTFORGE_VERSION "0.8.0"
 #endif
 
 namespace {
@@ -22,8 +22,8 @@ void print_usage() {
               << "  verify   Verify patch fixes PoC with zero --corpus regressions (alias: verify-patch)\n"
               << "  spec     Manage specs: list | infer | validate | inspect | repair | seed | scan | check-all\n"
               << "  setup    Toolchain helpers: build | init | doctor\n\n"
-              << "Analysis & Legacy Subcommands:\n"
-              << "  frontier, bench, init, extract, draft, dict, validate, inspect, seed, verify-patch\n";
+              << "Compat Aliases (prefer `spec *` / `setup *` / `verify`):\n"
+              << "  frontier, bench, init, extract, draft, dict, validate, inspect, seed\n";
 }
 
 } // namespace

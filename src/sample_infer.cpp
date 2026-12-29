@@ -105,6 +105,10 @@ std::string_view checksum_algo_name(ChecksumKind k) noexcept {
         return "inet_csum16";
     case ChecksumKind::Xor8:
         return "xor8";
+    case ChecksumKind::Crc32c:
+        return "crc32c";
+    case ChecksumKind::Sha256:
+        return "sha256";
     }
     return "crc32_ieee";
 }

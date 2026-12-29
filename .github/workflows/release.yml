@@ -20,13 +20,16 @@ jobs:
             cxx: g++
           - platform: linux-arm64
             os: ubuntu-24.04-arm
+            container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
             cc: gcc
             cxx: g++
           - platform: macos-arm64
             os: macos-latest
+            container: ""
             cc: clang
             cxx: clang++
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container || null }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -35,8 +38,8 @@ jobs:
       - name: Install toolchain (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y g++ clang ninja-build cmake
+          (command -v sudo >/dev/null 2>&1 && sudo apt-get update || apt-get update)
+          (command -v sudo >/dev/null 2>&1 && sudo apt-get install -y --no-install-recommends ca-certificates g++ clang ninja-build cmake python3 || apt-get install -y --no-install-recommends ca-certificates g++ clang ninja-build cmake python3)
 
       - name: Install toolchain (macOS)
         if: runner.os == 'macOS'
@@ -54,7 +57,7 @@ jobs:
           cmake --build build-rel -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
           ctest --test-dir build-rel --output-on-failure
           cmake --install build-rel --prefix "dist/${PKG}"
-          cp LICENSE README.md README.zh-CN.md CHANGELOG.md "dist/${PKG}/"
+          cp LICENSE NOTICE README.md README.zh-CN.md CHANGELOG.md "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           (cd dist && (sha256sum "${PKG}.tar.gz" || shasum -a 256 "${PKG}.tar.gz") > "SHA256SUMS-${{ matrix.platform }}.txt")
 

@@ -156,6 +156,7 @@ struct CompiledField {
     int switch_source_bit_part = -1;
     size_t trailing_fixed_bytes = 0;
     uint16_t global_field_id = 0;
+    uint32_t length_align_step = 1;   // LCM of scale_div across single-target LengthOf references
     uint64_t checksum_cover_mask = 0; // bit k set if pass3_checksum_fields[k] covers this top-level field
     bool is_inplace_safe = false;
 

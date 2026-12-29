@@ -1,4 +1,4 @@
-#include <mutforge/process.hpp>
+#include "process.hpp"
 #include <mutforge/proto_extract.hpp>
 
 #include <cstdlib>

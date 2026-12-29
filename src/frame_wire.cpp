@@ -48,6 +48,55 @@ void append_bytes(std::vector<uint8_t>& bytes, const uint8_t* data, size_t len) 
     std::memcpy(bytes.data() + old, data, len);
 }
 
+uint64_t encode_scaled_bias(uint64_t raw, uint32_t mul, uint32_t div, int64_t bias) noexcept {
+    if (mul == 0) {
+        mul = 1;
+    }
+    if (div == 0) {
+        div = 1;
+    }
+    uint64_t scaled = (raw > UINT64_MAX / mul) ? UINT64_MAX : (raw * mul);
+    scaled /= div;
+    if (bias >= 0) {
+        const uint64_t b = static_cast<uint64_t>(bias);
+        return (scaled > UINT64_MAX - b) ? UINT64_MAX : (scaled + b);
+    }
+    const uint64_t b = static_cast<uint64_t>(-(bias + 1)) + 1ULL;
+    return (scaled > b) ? (scaled - b) : 0ULL;
+}
+
+bool decode_scaled_bias(uint64_t wire_u, uint32_t mul, uint32_t div, int64_t bias, uint64_t& out) noexcept {
+    if (mul == 0) {
+        mul = 1;
+    }
+    if (div == 0) {
+        div = 1;
+    }
+    uint64_t unbiased = 0;
+    if (bias >= 0) {
+        const uint64_t ub = static_cast<uint64_t>(bias);
+        if (wire_u < ub) {
+            return false;
+        }
+        unbiased = wire_u - ub;
+    } else {
+        const uint64_t add = static_cast<uint64_t>(-(bias + 1)) + 1ULL;
+        if (wire_u > UINT64_MAX - add) {
+            return false;
+        }
+        unbiased = wire_u + add;
+    }
+    if (unbiased > UINT64_MAX / div) {
+        return false;
+    }
+    const uint64_t num = unbiased * div;
+    if (num % mul != 0) {
+        return false;
+    }
+    out = num / mul;
+    return true;
+}
+
 bool resolve_length_bound(const CompiledSpec& plan, std::span<const FieldValue> values, size_t cur_field_idx,
                           const CompiledField& cf, size_t remaining_bytes, size_t& out_len) noexcept {
     uint64_t raw_u = 0;
@@ -56,19 +105,16 @@ bool resolve_length_bound(const CompiledSpec& plan, std::span<const FieldValue> 
                                         raw_u, bias)) {
         return false;
     }
+    uint32_t mul = 1;
+    uint32_t div = 1;
+    if (cf.length_source_field >= 0 && cf.length_source_bit_part < 0) {
+        const auto& sf = plan.spec.fields[static_cast<size_t>(cf.length_source_field)];
+        mul = sf.scale_mul;
+        div = sf.scale_div;
+    }
     uint64_t computed = 0;
-    if (bias >= 0) {
-        const uint64_t ub = static_cast<uint64_t>(bias);
-        if (raw_u < ub) {
-            return false;
-        }
-        computed = raw_u - ub;
-    } else {
-        const uint64_t add = static_cast<uint64_t>(-(bias + 1)) + 1ULL;
-        if (raw_u > UINT64_MAX - add) {
-            return false;
-        }
-        computed = raw_u + add;
+    if (!decode_scaled_bias(raw_u, mul, div, bias, computed)) {
+        return false;
     }
     if (computed > static_cast<uint64_t>(remaining_bytes)) {
         return false;
@@ -85,19 +131,16 @@ bool resolve_count_bound(const CompiledSpec& plan, std::span<const FieldValue> v
                                         raw_u, bias)) {
         return false;
     }
+    uint32_t mul = 1;
+    uint32_t div = 1;
+    if (cf.count_source_field >= 0 && cf.count_source_bit_part < 0) {
+        const auto& sf = plan.spec.fields[static_cast<size_t>(cf.count_source_field)];
+        mul = sf.scale_mul;
+        div = sf.scale_div;
+    }
     uint64_t computed = 0;
-    if (bias >= 0) {
-        const uint64_t ub = static_cast<uint64_t>(bias);
-        if (raw_u < ub) {
-            return false;
-        }
-        computed = raw_u - ub;
-    } else {
-        const uint64_t add = static_cast<uint64_t>(-(bias + 1)) + 1ULL;
-        if (raw_u > UINT64_MAX - add) {
-            return false;
-        }
-        computed = raw_u + add;
+    if (!decode_scaled_bias(raw_u, mul, div, bias, computed)) {
+        return false;
     }
     if (computed > static_cast<uint64_t>(SIZE_MAX)) {
         return false;
@@ -353,12 +396,23 @@ bool parse_values_prefix_compiled(const CompiledSpec& plan, std::span<const uint
         }
         case FieldKind::UInt:
         case FieldKind::CountOf:
-        case FieldKind::OffsetOf:
-        case FieldKind::Checksum: {
+        case FieldKind::OffsetOf: {
             if (f.width > input.size() - pos) {
                 return false;
             }
             val.uint_val = read_uint(input, pos, f.width, f.endian);
+            pos += f.width;
+            break;
+        }
+        case FieldKind::Checksum: {
+            if (f.width > input.size() - pos) {
+                return false;
+            }
+            if (f.checksum_kind == ChecksumKind::Sha256) {
+                reuse_assign_bytes(val.bytes_val, input.data() + pos, 32);
+            } else {
+                val.uint_val = read_uint(input, pos, f.width, f.endian);
+            }
             pos += f.width;
             break;
         }
@@ -805,9 +859,20 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
         }
         case FieldKind::UInt:
         case FieldKind::CountOf:
-        case FieldKind::OffsetOf:
-        case FieldKind::Checksum: {
+        case FieldKind::OffsetOf: {
             append_uint(res.bytes, val.uint_val, f.width, f.endian);
+            break;
+        }
+        case FieldKind::Checksum: {
+            if (f.checksum_kind == ChecksumKind::Sha256) {
+                if (val.bytes_val.size() == 32) {
+                    append_bytes(res.bytes, val.bytes_val.data(), 32);
+                } else {
+                    res.bytes.insert(res.bytes.end(), 32, 0);
+                }
+            } else {
+                append_uint(res.bytes, val.uint_val, f.width, f.endian);
+            }
             break;
         }
         case FieldKind::LengthOf: {
@@ -1013,14 +1078,10 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
                     if (pass == 0 && cf.count_target_field >= 0) {
                         const size_t tidx = static_cast<size_t>(cf.count_target_field);
                         if (tidx < values.size() && tidx < spec.fields.size()) {
-                            const int64_t cnt =
-                                static_cast<int64_t>(count_field_items(values[tidx], spec.fields[tidx].kind));
-                            const int64_t computed = (f.length_bias > 0 && cnt > INT64_MAX - f.length_bias)
-                                                         ? INT64_MAX
-                                                         : (cnt + f.length_bias);
-                            const uint64_t clamped =
-                                computed < 0 ? 0 : (static_cast<uint64_t>(computed) & width_mask(f.width));
-                            write_uint(res.bytes, res.field_spans[i].first, clamped, f.width, f.endian);
+                            const uint64_t cnt = count_field_items(values[tidx], spec.fields[tidx].kind);
+                            const uint64_t encoded = encode_scaled_bias(cnt, f.scale_mul, f.scale_div, f.length_bias);
+                            write_uint(res.bytes, res.field_spans[i].first, encoded & width_mask(f.width), f.width,
+                                       f.endian);
                         }
                     }
                 } else if (f.kind == FieldKind::OffsetOf) {
@@ -1073,15 +1134,7 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
                             total_len = (total_len > UINT64_MAX - s) ? UINT64_MAX : (total_len + s);
                         }
                     }
-                    uint64_t computed_u = 0;
-                    if (f.length_bias >= 0) {
-                        const uint64_t b = static_cast<uint64_t>(f.length_bias);
-                        computed_u = (total_len > UINT64_MAX - b) ? UINT64_MAX : (total_len + b);
-                    } else {
-                        const uint64_t b = (f.length_bias == INT64_MIN) ? (static_cast<uint64_t>(INT64_MAX) + 1ULL)
-                                                                        : static_cast<uint64_t>(-f.length_bias);
-                        computed_u = (total_len > b) ? (total_len - b) : 0ULL;
-                    }
+                    const uint64_t computed_u = encode_scaled_bias(total_len, f.scale_mul, f.scale_div, f.length_bias);
                     if (f.varint_encoding != VarIntEncoding::Fixed) {
                         uint8_t encoded[10];
                         const size_t new_w = encode_varint(computed_u, f.varint_encoding, encoded);
@@ -1113,15 +1166,14 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
                             parts_buf[p] = bp.const_val;
                         } else if (cf.bit_part_length_targets[p] >= 0) {
                             const size_t tidx = static_cast<size_t>(cf.bit_part_length_targets[p]);
-                            const int64_t computed =
-                                bp.length_bias + static_cast<int64_t>(res.field_spans[tidx].second);
-                            parts_buf[p] = computed < 0 ? 0 : (static_cast<uint64_t>(computed) & bit_mask(bp.bits));
+                            const uint64_t computed = encode_scaled_bias(
+                                static_cast<uint64_t>(res.field_spans[tidx].second), 1, 1, bp.length_bias);
+                            parts_buf[p] = computed & bit_mask(bp.bits);
                         } else if (cf.bit_part_count_targets[p] >= 0) {
                             const size_t tidx = static_cast<size_t>(cf.bit_part_count_targets[p]);
-                            const int64_t computed =
-                                bp.length_bias +
-                                static_cast<int64_t>(count_field_items(values[tidx], spec.fields[tidx].kind));
-                            parts_buf[p] = computed < 0 ? 0 : (static_cast<uint64_t>(computed) & bit_mask(bp.bits));
+                            const uint64_t computed = encode_scaled_bias(
+                                count_field_items(values[tidx], spec.fields[tidx].kind), 1, 1, bp.length_bias);
+                            parts_buf[p] = computed & bit_mask(bp.bits);
                         } else {
                             parts_buf[p] = (p < val.bit_parts.size()) ? val.bit_parts[p] : 0;
                         }
@@ -1148,14 +1200,29 @@ void serialize_values_compiled(const CompiledSpec& plan, std::span<const FieldVa
         const size_t end_idx = static_cast<size_t>(cf.checksum_end_idx);
         if (start_idx <= end_idx && end_idx < res.field_spans.size()) {
             if (start_idx <= i && i <= end_idx) {
-                write_uint(res.bytes, res.field_spans[i].first, 0, f.width, f.endian);
+                if (f.checksum_kind == ChecksumKind::Sha256) {
+                    const size_t coff = res.field_spans[i].first;
+                    if (coff + 32 <= res.bytes.size()) {
+                        std::memset(res.bytes.data() + coff, 0, 32);
+                    }
+                } else {
+                    write_uint(res.bytes, res.field_spans[i].first, 0, f.width, f.endian);
+                }
             }
             const size_t byte_begin = res.field_spans[start_idx].first;
             const size_t byte_end = res.field_spans[end_idx].first + res.field_spans[end_idx].second;
             if (byte_begin <= byte_end && byte_end <= res.bytes.size()) {
-                const uint64_t csum = compute_checksum(
-                    f.checksum_kind, std::span<const uint8_t>(res.bytes.data() + byte_begin, byte_end - byte_begin));
-                write_uint(res.bytes, res.field_spans[i].first, csum, f.width, f.endian);
+                const auto span = std::span<const uint8_t>(res.bytes.data() + byte_begin, byte_end - byte_begin);
+                if (f.checksum_kind == ChecksumKind::Sha256) {
+                    const auto digest = sha256_bytes(span);
+                    const size_t coff = res.field_spans[i].first;
+                    if (coff + 32 <= res.bytes.size()) {
+                        std::memcpy(res.bytes.data() + coff, digest.data(), 32);
+                    }
+                } else {
+                    const uint64_t csum = compute_checksum(f.checksum_kind, span);
+                    write_uint(res.bytes, res.field_spans[i].first, csum, f.width, f.endian);
+                }
             }
         }
     }
@@ -1193,19 +1260,16 @@ bool resolve_tape_bound(const SpanTapeWorkspace& tape, size_t depth, const Compi
     if (!read_tape_scalar(tape, depth, plan, cur_idx, src_field, src_bit_part, raw_u, bias)) {
         return false;
     }
+    uint32_t mul = 1;
+    uint32_t div = 1;
+    if (src_field >= 0 && src_bit_part < 0) {
+        const auto& sf = plan.spec.fields[static_cast<size_t>(src_field)];
+        mul = sf.scale_mul;
+        div = sf.scale_div;
+    }
     uint64_t computed = 0;
-    if (bias >= 0) {
-        const uint64_t ub = static_cast<uint64_t>(bias);
-        if (raw_u < ub) {
-            return false;
-        }
-        computed = raw_u - ub;
-    } else {
-        const uint64_t add = static_cast<uint64_t>(-(bias + 1)) + 1ULL;
-        if (raw_u > UINT64_MAX - add) {
-            return false;
-        }
-        computed = raw_u + add;
+    if (!decode_scaled_bias(raw_u, mul, div, bias, computed)) {
+        return false;
     }
     if (computed > static_cast<uint64_t>(max_val)) {
         return false;
@@ -1259,8 +1323,7 @@ bool scan_plan_into_tape(const CompiledSpec& plan, std::span<const uint8_t> inpu
         }
         case FieldKind::UInt:
         case FieldKind::CountOf:
-        case FieldKind::OffsetOf:
-        case FieldKind::Checksum: {
+        case FieldKind::OffsetOf: {
             if (f.width > input.size() - pos) {
                 return false;
             }
@@ -1272,6 +1335,17 @@ bool scan_plan_into_tape(const CompiledSpec& plan, std::span<const uint8_t> inpu
                                         cf.global_field_id, static_cast<uint16_t>(i), eff_top, 0xFFFFU, &plan,
                                         kSpanInPlaceSafe});
                 tape.safe_indices.push_back(eidx);
+            }
+            pos += f.width;
+            break;
+        }
+        case FieldKind::Checksum: {
+            if (f.width > input.size() - pos) {
+                return false;
+            }
+            if (f.checksum_kind != ChecksumKind::Sha256) {
+                sc[i] = read_uint(input, pos, f.width, f.endian);
+                sv[i] = 1;
             }
             pos += f.width;
             break;
@@ -1623,14 +1697,22 @@ bool scan_plan_into_tape(const CompiledSpec& plan, std::span<const uint8_t> inpu
                                         target_cnt)) {
                     return false;
                 }
-                if (target_cnt < f.min_items || target_cnt > f.max_items) {
+                if (target_cnt < f.min_items || target_cnt > f.max_items || target_cnt > input.size() + 64) {
                     return false;
                 }
+                size_t zero_byte_streak = 0;
                 for (size_t k = 0; k < target_cnt; ++k) {
                     size_t sub_used = 0;
                     if (!scan_plan_into_tape(*cf.sub_plan, input.subspan(pos), base_off + pos, depth + 1, eff_top,
                                              false, cur_inplace, tape, sub_used)) {
                         return false;
+                    }
+                    if (sub_used == 0) {
+                        if (++zero_byte_streak > 64) {
+                            return false;
+                        }
+                    } else {
+                        zero_byte_streak = 0;
                     }
                     pos += sub_used;
                 }

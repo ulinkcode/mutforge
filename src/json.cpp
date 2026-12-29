@@ -191,8 +191,22 @@ void dump_impl(const Json& j, std::string& out, int indent, int depth) {
             out += "null";
         } else {
             char buf[64];
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && !defined(__APPLE__)
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), d);
+            if (ec == std::errc{}) {
+                out.append(buf, static_cast<size_t>(ptr - buf));
+            } else {
+                out += "null";
+            }
+#else
             std::snprintf(buf, sizeof(buf), "%.17g", d);
+            for (char* p = buf; *p; ++p) {
+                if (*p == ',') {
+                    *p = '.';
+                }
+            }
             out += buf;
+#endif
         }
     } else if (j.is_string()) {
         append_escaped_string(out, j.as_string());
@@ -499,14 +513,22 @@ class Parser {
                 }
             }
         }
+        double d = 0.0;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && !defined(__APPLE__)
+        auto [dptr, dec] = std::from_chars(token.data(), token.data() + token.size(), d);
+        if (dec != std::errc{} || dptr != token.data() + token.size()) {
+            fail("invalid or out-of-range numeric literal: " + std::string(token));
+        }
+#else
         std::string tmp(token);
         char* endptr = nullptr;
-        double d = std::strtod(tmp.c_str(), &endptr);
+        d = std::strtod(tmp.c_str(), &endptr);
         if (endptr != tmp.c_str() + tmp.size()) {
             fail("invalid numeric literal: " + tmp);
         }
+#endif
         if (!std::isfinite(d)) {
-            fail("numeric literal out of range: " + tmp);
+            fail("numeric literal out of range: " + std::string(token));
         }
         return Json(d);
     }

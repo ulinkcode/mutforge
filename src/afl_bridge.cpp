@@ -4,6 +4,7 @@
 #include <mutforge/mutator.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,78 @@
 #include <vector>
 
 namespace {
+
+uint64_t fnv1a_bytes(std::span<const uint8_t> d) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (uint8_t b : d) {
+        h ^= b;
+        h *= 1099511628211ULL;
+    }
+    return h == 0 ? 1ULL : h;
+}
+
+uint64_t fnv1a_file(const char* path) noexcept {
+    if (!path || !*path) {
+        return 0;
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        return 0;
+    }
+    uint64_t h = 14695981039346656037ULL;
+    char buf[4096];
+    while (ifs.read(buf, sizeof(buf)) || ifs.gcount() > 0) {
+        const auto n = static_cast<size_t>(ifs.gcount());
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint8_t>(buf[i]);
+            h *= 1099511628211ULL;
+        }
+    }
+    return h == 0 ? 1ULL : h;
+}
+
+thread_local uint32_t g_afl_raw_state = 0x9E3779B9U;
+
+size_t afl_raw_mutate(uint8_t* data, size_t size, size_t max_size) noexcept {
+    if (!data || max_size == 0) {
+        return 0;
+    }
+    uint32_t x = g_afl_raw_state;
+    x ^= x << 13U;
+    x ^= x >> 17U;
+    x ^= x << 5U;
+    g_afl_raw_state = (x == 0) ? 0x9E3779B9U : x;
+    if (size == 0) {
+        data[0] = static_cast<uint8_t>(x & 0xFFU);
+        return 1;
+    }
+    const uint32_t op = x % 4U;
+    if (op == 0U) {
+        // Bit flip
+        data[(x >> 2U) % size] ^= static_cast<uint8_t>(1U << ((x >> 11U) & 7U));
+    } else if (op == 1U) {
+        // Small arithmetic delta
+        const int delta = static_cast<int>((x >> 14U) % 35U) - 17;
+        data[(x >> 2U) % size] = static_cast<uint8_t>(static_cast<int>(data[(x >> 2U) % size]) + delta);
+    } else if (op == 2U) {
+        // Interesting byte value
+        static constexpr std::array<uint8_t, 8> kInteresting = {0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF, 'A', 0x0A};
+        data[(x >> 2U) % size] = kInteresting[(x >> 14U) % kInteresting.size()];
+    } else if (size < max_size) {
+        // Duplicate/insert byte
+        const size_t pos = (x >> 2U) % size;
+        const uint8_t b = ((x & 0x100U) != 0) ? data[pos] : static_cast<uint8_t>((x >> 16U) & 0xFFU);
+        std::memmove(data + pos + 1, data + pos, size - pos);
+        data[pos] = b;
+        ++size;
+    } else if (size > 1) {
+        // Erase byte
+        const size_t pos = (x >> 2U) % size;
+        std::memmove(data + pos, data + pos + 1, size - pos - 1);
+        --size;
+    }
+    return size;
+}
 
 unsigned int read_havoc_probability() noexcept {
     const char* env = std::getenv("MUTFORGE_AFL_HAVOC_PCT");
@@ -48,12 +121,24 @@ struct AflMutatorState {
     unsigned int havoc_pct = 50U;
     bool post_process_enabled = false;
     bool pending_external_credit = false;
+    uint64_t last_out_hash = 0;
+    size_t max_out_cap = 65536;
+    uint32_t calls_since_trim = 0;
     std::vector<uint8_t> out_buf;
     std::vector<uint8_t> post_buf;
 
     AflMutatorState(mutforge::FrameSpec spec, mutforge::MutatorConfig cfg, uint32_t s)
         : mutator(std::move(spec), cfg), stats_out_path(cfg.stats_out_path), seed(s == 0 ? 1U : s),
-          havoc_pct(read_havoc_probability()), post_process_enabled(read_post_process_enabled()) {}
+          havoc_pct(read_havoc_probability()), post_process_enabled(read_post_process_enabled()),
+          max_out_cap(std::max<size_t>(mutator.spec().max_frame_size * 4, 65536)) {
+        g_afl_raw_state = (s == 0 ? 0x9E3779B9U : s);
+    }
+
+    void maybe_shrink_out_buf() noexcept {
+        if (((++calls_since_trim & 1023U) == 0U) && out_buf.capacity() > max_out_cap) {
+            std::vector<uint8_t>().swap(out_buf);
+        }
+    }
 
     uint32_t next_seed() noexcept {
         uint32_t x = seed;
@@ -123,6 +208,7 @@ size_t afl_custom_fuzz(void* data, uint8_t* buf, size_t buf_size, uint8_t** out_
                 st->mutator.crossover({buf, buf_size}, {add_buf, add_buf_size}, st->out_buf.data(), max_size, s);
             if (n > 0) {
                 st->pending_external_credit = true;
+                st->last_out_hash = fnv1a_bytes({st->out_buf.data(), n});
                 *out_buf = st->out_buf.data();
                 return n;
             }
@@ -132,9 +218,11 @@ size_t afl_custom_fuzz(void* data, uint8_t* buf, size_t buf_size, uint8_t** out_
         if (copy_len > 0) {
             std::memcpy(st->out_buf.data(), buf, copy_len);
         }
-        const size_t mutated = st->mutator.mutate(st->out_buf.data(), copy_len, max_size, s, nullptr);
+        const size_t mutated = st->mutator.mutate(st->out_buf.data(), copy_len, max_size, s, &afl_raw_mutate);
         st->pending_external_credit = (mutated > 0);
+        st->last_out_hash = (mutated > 0) ? fnv1a_bytes({st->out_buf.data(), mutated}) : 0;
         *out_buf = st->out_buf.data();
+        st->maybe_shrink_out_buf();
         return mutated;
     } catch (...) {
         return 0;
@@ -161,9 +249,12 @@ size_t afl_custom_havoc_mutation(void* data, uint8_t* buf, size_t buf_size, uint
         if (copy_len > 0) {
             std::memcpy(st->out_buf.data(), buf, copy_len);
         }
-        const size_t mutated = st->mutator.mutate(st->out_buf.data(), copy_len, max_size, st->next_seed(), nullptr);
+        const size_t mutated =
+            st->mutator.mutate(st->out_buf.data(), copy_len, max_size, st->next_seed(), &afl_raw_mutate);
         st->pending_external_credit = (mutated > 0);
+        st->last_out_hash = (mutated > 0) ? fnv1a_bytes({st->out_buf.data(), mutated}) : 0;
         *out_buf = st->out_buf.data();
+        st->maybe_shrink_out_buf();
         return mutated;
     } catch (...) {
         return 0;
@@ -194,18 +285,23 @@ size_t afl_custom_post_process(void* data, uint8_t* buf, size_t buf_size, uint8_
     }
 }
 
-uint8_t afl_custom_queue_new_entry(void* data, const uint8_t* /*filename_new_queue*/,
-                                   const uint8_t* filename_orig_queue) {
+void afl_custom_splice_optout(void* /*data*/) {}
+
+uint8_t afl_custom_queue_new_entry(void* data, const uint8_t* filename_new_queue, const uint8_t* filename_orig_queue) {
     try {
         if (!data) {
             return 0;
         }
         auto* st = static_cast<AflMutatorState*>(data);
-        // Only credit genuine mutations (not initial seed imports where orig_queue is NULL).
-        if (filename_orig_queue != nullptr && st->pending_external_credit) {
-            st->mutator.record_external_corpus_gain();
+        // Only credit genuine mutations produced by MutForge (verify queue file hash matches last output).
+        if (filename_orig_queue != nullptr && st->pending_external_credit && st->last_out_hash != 0) {
+            const uint64_t file_hash = fnv1a_file(reinterpret_cast<const char*>(filename_new_queue));
+            if (file_hash == st->last_out_hash) {
+                st->mutator.record_external_corpus_gain();
+            }
         }
         st->pending_external_credit = false;
+        st->last_out_hash = 0;
     } catch (...) {
     }
     return 0;

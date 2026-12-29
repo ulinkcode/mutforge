@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.0 (2026-12-29)
+
+### Breaking Changes
+- **Private `process.hpp`**: moved `include/mutforge/process.hpp` to `src/process.hpp` so public SDK headers no longer expose internal signal/fork helpers.
+- **CMake target export name**: `mutforge_afl` now exports as `mutforge::afl` (previously `mutforge::mutforge_afl`).
+- **Default CMake options**: `MUTFORGE_BUILD_DEMO_FUZZERS` and `MUTFORGE_EMBED_SOURCE_DIR` now default to `OFF`. Demo fuzzers are gated by `CMAKE_CXX_COMPILER_ID STREQUAL "Clang"` plus a `check_cxx_source_compiles` `-fsanitize=fuzzer` probe so AppleClang macOS builds cleanly out of the box.
+- **CMake version compatibility**: changed `COMPATIBILITY` from `SameMajorVersion` to `SameMinorVersion` while in `0.x`.
+
+### Added
+- **FrameSpec scaling & checksums**: added `scale_mul`/`scale_div` (`1..64`) on `length_of`/`count_of` with automatic `CompiledField::length_align_step` alignment for single-target `bytes` fields (coupled Modbus FC16 `quantity` to `reg_bytes` in `specs/network/modbus_rtu.spec.json`), validated `bias` bounds `[-1048576, 1048576]`, and added `crc32c` (Castagnoli) and `sha256` (32B) checksums across engine, validator, JSON Schema, and `sample_infer.cpp`.
+- **PCAP linktypes**: added `LINKTYPE_LINUX_SLL2` (`276`, modern `tcpdump -i any`) and `LINKTYPE_CAN_SOCKETCAN` (`227`) in `src/pcap_reader.cpp`, plus a one-time stderr notice when TCP segments are extracted without stream reassembly.
+- **AFL++ bridge parity**: added internal `afl_raw_mutate()` callback so Arm 2 / `MUTFORGE_RAW_FALLBACK_PCT` works inside `libmutforge_afl.so`, exported `afl_custom_splice_optout()`, added FNV-1a verification in `afl_custom_queue_new_entry()` before crediting discoveries, and added periodic `out_buf` shrinking.
+- **Multi-job stats & SDK polish**: added `MUTFORGE_STATS_PER_PID=1` in `fuzzer_bridge.cpp`, `find_dependency(Threads)` in `mutforgeConfig.cmake.in`, `Threads::Threads PUBLIC` on `mutforge_engine`, `../lib64` AFL++ plugin discovery, `MUTFORGE_SPECS_DIR` / `/usr/local/share/mutforge/specs` / `~/.local/share/mutforge/specs` lookup in `cli_common.cpp`, `LICENSE` + `NOTICE` installation and release tarball packaging, and ARM64 release builds inside `ubuntu:22.04` (glibc 2.35).
+- **Benchmarks & TTY polish**: added side-by-side Plain LibFuzzer vs MutForge comparison in `benchmarks/real_crashes/vsomeip/run_repro.sh`, updated `benchmarks/libmodbus/run_evidence.py` (`--runs 6`, optional throughput floor), prebuilt `libmodbus` in `Release` mode in `Dockerfile` (`15s`, 1 shared seed in `quickstart.sh`), added aligned TTY table output in `mutforge bench` (no raw Markdown pipes or `N/A (corpus_only)`), and published full freshly measured `v0.8.0` results in `docs/benchmarks.md`.
+
+### Performance
+- Converted `mutator.cpp` spinlocks to TTAS with `cpu_pause()`, added a 64-entry `gain_factor()` LUT (fast-return `1.0` for `g == 0`), skipped `fast_hash64` when `external_credit_only` is true, and shared workspace memory in `crossover()` (`allow_shared = true`) while recording `ohcra.last_arm = 1`.
+
+### Fixed
+- **Safety & UB**: added `pipe2(..., O_CLOEXEC)` and graceful `SIGTERM` escalation (200 ms before `SIGKILL`) in `src/process.cpp`; replaced locale-sensitive `strtod`/`snprintf` with `std::from_chars`/`std::to_chars` (with AppleClang fallback) in `src/json.cpp`; prevented target stdout spoofing `SanitizerCrash` in `src/crash_prover.cpp` (`stderr` only) and isolated `.ddmin.<pid>.tmp`; added zero-byte `Repeat+count_field` guards in `SpanTape` (`scan_plan_into_tape`).
+- **Mutator & `zlib` correctness**: fixed VarInt `+1` wraparound on `[0..UINT64_MAX]`; preserved `raw_transform_passthrough` on real compressed `zlib` seeds to prevent double-wrapping; converted `embedded_spec_storage()` to a Meyers singleton (fixes cross-TU SIOF); preferred `raw_mutator` (85%) on parse failure instead of discarding corpora; updated `scripts/install.sh` to resolve `latest` via HTTP 302 redirect and check argument count before `shift 2`; skipped `test_proto_extract` when `clang` is unavailable; cleared all Clang/GCC `-Wall -Wextra -Wpedantic` warnings.
+- **Docs & CLI hygiene**: deduplicated `verify-patch` and grouped legacy aliases in `--help`, fixed stale references in `CONTRIBUTING.md`, `contrib/agent/mcp/mutforge_mcp.py`, and `workflows.md`, added a 6-node Mermaid diagram in `docs/architecture.md`, and replaced `docs/assets/demo.svg` with a clean native PTY capture.
+
 ## 0.7.0 (2026-12-29)
 
 ### Added
@@ -20,7 +43,7 @@
 - Updated `benchmarks/mutator_microbench.cpp` to default to production `adaptive_scheduler = true` and report per-arm shares (`inplace_pct`, `structural_pct`, `raw_pct`) and `sampled_valid_pct`.
 - Updated `benchmarks/c-ares/run_evidence.py` and `benchmarks/libmodbus/run_evidence.py` with `--initial-seeds`, `--shared-dict`, and exact two-sided permutation `p_value`, matching `benchmarks/run_ablation.py`.
 - Replaced `docs/assets/demo.svg` with verbatim native PTY capture (`script -qec`) of `demo_proto` `bench`, `prove --bundle`, and `verify`.
-- Updated CI (`.github/workflows/ci.yml`) with `clang-format --dry-run --Werror`, `mutforge spec check-all`, TSan concurrency job, `macos-14` build/test job, `setup build` mixed `.c`+`.cpp` smoke, `prove --bundle`, `verify`, `mutate`, and `setup doctor`.
+- Updated CI (`.github/workflows/ci.yml`) with `clang-format --dry-run --Werror`, `mutforge spec check-all`, TSan concurrency job, `macos-latest` build/test job, `setup build` mixed `.c`+`.cpp` smoke, `prove --bundle`, `verify`, `mutate`, and `setup doctor`.
 
 ### Fixed
 - **Thread safety**: replaced `OhcraState::field_gains` vector with `std::atomic<uint64_t>[]` (verified 0 races under Clang TSan).
