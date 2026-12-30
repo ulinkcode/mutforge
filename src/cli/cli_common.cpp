@@ -265,6 +265,7 @@ std::optional<fs::path> find_share_subdir(std::string_view subdir) {
     if (const char* home = std::getenv("HOME"); home && *home) {
         roots.emplace_back(fs::path(home) / ".local" / "share" / "mutforge");
     }
+    roots.emplace_back(exe_dir / "..");
 #ifdef MUTFORGE_SOURCE_DIR
     roots.emplace_back(MUTFORGE_SOURCE_DIR);
 #endif
