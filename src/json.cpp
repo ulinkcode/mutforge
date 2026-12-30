@@ -6,6 +6,10 @@
 #include <cstdlib>
 #include <limits>
 #include <sstream>
+#ifdef __APPLE__
+#include <clocale>
+#include <xlocale.h>
+#endif
 
 namespace mutforge {
 
@@ -137,6 +141,13 @@ Json& Json::operator[](const std::string& key) {
 
 namespace {
 
+#ifdef __APPLE__
+locale_t apple_c_locale() noexcept {
+    static locale_t loc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+    return loc;
+}
+#endif
+
 void append_escaped_string(std::string& out, std::string_view s) {
     out.push_back('"');
     for (unsigned char c : s) {
@@ -199,7 +210,15 @@ void dump_impl(const Json& j, std::string& out, int indent, int depth) {
                 out += "null";
             }
 #else
+#ifdef __APPLE__
+            if (locale_t loc = apple_c_locale()) {
+                snprintf_l(buf, sizeof(buf), loc, "%.17g", d);
+            } else {
+                std::snprintf(buf, sizeof(buf), "%.17g", d);
+            }
+#else
             std::snprintf(buf, sizeof(buf), "%.17g", d);
+#endif
             for (char* p = buf; *p; ++p) {
                 if (*p == ',') {
                     *p = '.';
@@ -522,7 +541,11 @@ class Parser {
 #else
         std::string tmp(token);
         char* endptr = nullptr;
+#ifdef __APPLE__
+        d = apple_c_locale() ? strtod_l(tmp.c_str(), &endptr, apple_c_locale()) : std::strtod(tmp.c_str(), &endptr);
+#else
         d = std::strtod(tmp.c_str(), &endptr);
+#endif
         if (endptr != tmp.c_str() + tmp.size()) {
             fail("invalid numeric literal: " + tmp);
         }
